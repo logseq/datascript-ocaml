@@ -1,0 +1,96 @@
+open Datascript
+
+let failf fmt = Printf.ksprintf failwith fmt
+
+let one =
+  { cardinality = One; unique = None; indexed = false; is_component = false
+  ; no_history = false; doc = None; value_type = None; tuple_attrs = None; tuple_types = None }
+
+let ref_one = { one with value_type = Some RefType }
+let unique_identity = { one with unique = Some Identity; indexed = true }
+let schema = [ "one", one; "friend", ref_one ]
+let force_slow ops = ops @ [ Call (fun _ -> []) ]
+
+let check label ops expect_t3 expect_facts =
+  List.iter
+    (fun (tag, ops) ->
+      let report = transact (empty_db ~schema ()) ops in
+      let t3 = match List.assoc_opt "-3" report.tempids with
+        | Some e -> e | None -> failf "%s/%s: missing -3" label tag in
+      if t3 <> expect_t3 then
+        failf "%s/%s: upstream binds -3 to %d, got %d" label tag expect_t3 t3;
+      let facts =
+        datoms report.db_after Eavt ()
+        |> List.of_seq
+        |> List.map (fun d -> d.e, d.a)
+        |> List.sort compare
+      in
+      if List.map fst facts <> expect_facts then
+        failf "%s/%s: entity ids in facts %s differ from upstream %s"
+          label tag
+          (List.map string_of_int (List.map fst facts) |> String.concat ",")
+          (List.map string_of_int expect_facts |> String.concat ","))
+    [ "fast", ops; "slow", force_slow ops ]
+
+let () =
+  (* upstream-verified (npm, ref schema): the value-position tempid resolves
+     before the op's own entity position advances max-eid, so on an empty db
+     it allocates 1 and merges with the explicit entity 1 *)
+  check "value-tempid-before-entity-advance"
+    [ Add (Entity_id 1, "friend", Ref_to (Temp_id "-3"))
+    ; Add (Temp_id "-3", "one", String "z")
+    ]
+    1 [ 1; 1 ];
+  (* upstream-verified: a materialized explicit id raises the floor first *)
+  check "explicit6-first"
+    [ Add (Entity_id 6, "one", String "x")
+    ; Add (Entity_id 1, "friend", Ref_to (Temp_id "-3"))
+    ; Add (Temp_id "-3", "one", String "z")
+    ]
+    7 [ 1; 6; 7 ];
+  (* strings are tempids upstream: a string in ref value position resolves as a
+     tempid reference, merges, and does not error *)
+  (let report =
+     transact (empty_db ~schema:[ "friend", ref_one ] ())
+       [ Add (Entity_id 1, "friend", Ref_to (Temp_id "Petr")) ]
+   in
+   (match List.assoc_opt "Petr" report.tempids with
+    | Some 1 -> ()
+    | _ -> failf "string tempid merge: expected Petr=1"));
+  (* upstream chain ordering: within each op the value tempid allocates before
+     the entity-position tempid — [[-1 friend -2] [-2 friend -3] [-3 one z]]
+     binds -2=1, -1=2, -3=3 *)
+  (let report =
+     transact (empty_db ~schema ())
+       [ Add (Temp_id "-1", "friend", Ref_to (Temp_id "-2"))
+       ; Add (Temp_id "-2", "friend", Ref_to (Temp_id "-3"))
+       ; Add (Temp_id "-3", "one", String "z")
+       ]
+   in
+   let expect = [ "-2", 1; "-1", 2; "-3", 3 ] in
+   List.iter
+     (fun (k, v) ->
+       match List.assoc_opt k report.tempids with
+       | Some actual when actual = v -> ()
+       | _ -> failf "chain ordering: expected %s=%d" k v)
+     expect);
+  (* a deferred op's discarded resolutions must not leak into value-tempid
+     validation: the lookup target is defined later, the tentative allocation
+     is rewound, and an explicit id pushes the real binding elsewhere *)
+  (match
+     try
+       let report =
+         transact (empty_db ~schema:[ "ident", unique_identity; "friend", ref_one; "one", one ] ())
+           [ Add (Lookup_ref ("ident", String "idX"), "friend", Ref_to (Temp_id "t"))
+           ; Add (Entity_id 100, "one", String "y")
+           ; Entity { db_id = Some (Temp_id "t"); attrs = [ "one", One_value (String "x") ] }
+           ; Entity { db_id = Some (Temp_id "u"); attrs = [ "ident", One_value (String "idX") ] }
+           ]
+       in
+       ignore report;
+       `Ok
+     with Invalid_argument msg -> `Error msg
+   with
+   | `Ok -> ()
+   | `Error msg -> failf "deferred value-tempid rollback: unexpected error: %s" msg);
+  print_endline "fix_wave3_tx ok"
