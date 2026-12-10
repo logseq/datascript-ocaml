@@ -525,6 +525,10 @@ and raw_tagged_value v =
     (match Js.Json.classify (Obj.magic (Raw.rep v)) with
      | JSONString text -> Uuid text
      | _ -> invalid_arg "Transit uuid tag expects a string rep")
+  | "datascript/uuid" ->
+    (match Js.Json.classify (Obj.magic (Raw.rep v)) with
+     | JSONString text -> Uuid text
+     | _ -> invalid_arg "datascript/uuid tag expects a string rep")
   | "m" ->
     (match int_of_raw_opt (Raw.rep v) with
      | Some value -> Instant (Int64.of_int value)
