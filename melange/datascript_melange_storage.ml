@@ -200,9 +200,12 @@ let rec value_to_transit = function
   | Symbol value -> Transit.Symbol value
   | Bool value -> Transit.Bool value
   | Keyword value -> Transit.Keyword value
-  | Uuid value ->
-      if Util.uuid_is_canonical value then Transit.Uuid value
-      else Transit.Tagged ("datascript/uuid", Transit.String value)
+  (* transit-js mangles non-canonical uuids in its uuid constructor, so uuids
+     are written through the tagged representation: transit-js writes tag u
+     in the same compact ~u<text> wire format as real uuid objects, and the
+     string rep is emitted verbatim. cljs readers decode it as a uuid verbatim,
+     so this stays upstream-compatible for canonical and non-canonical uuids. *)
+  | Uuid value -> Transit.Tagged ("u", Transit.String value)
   | Instant value -> Transit.Date value
   | Regex value -> Transit.Tagged ("regex", Transit.String value)
   | Ref entity_id -> Transit.Int entity_id
@@ -240,7 +243,6 @@ let rec value_of_transit = function
   | Map entries -> Map (List.map (fun (key, value) -> (value_of_transit key, value_of_transit value)) entries)
   | Set values -> Set (List.map value_of_transit values)
   | List values -> List (List.map value_of_transit values)
-  | Tagged ("datascript/uuid", Transit.String value) -> Uuid value
   | Tagged ("u", Transit.String value) -> Uuid value
   | Tagged ("m", Transit.Int value) -> Instant (Int64.of_int value)
   | Tagged ("m", Transit.Int64 value) -> Instant value
@@ -406,6 +408,15 @@ module Raw = struct
   external reader : string -> reader_options -> reader = "reader"
   [@@mel.module "transit-js"]
 
+  external tagged : string -> t -> t = "tagged" [@@mel.module "transit-js"]
+
+  type handlers
+
+  external handlers : u:(t -> t) -> unit -> handlers = "" [@@mel.obj]
+
+  external reader_options_with_handlers : preferBuffers:bool -> handlers:handlers -> unit -> reader_options = ""
+  [@@mel.obj]
+
   external read : reader -> string -> t = "read" [@@mel.send]
   external is_keyword : t -> bool = "isKeyword" [@@mel.module "transit-js"]
   external is_symbol : t -> bool = "isSymbol" [@@mel.module "transit-js"]
@@ -527,10 +538,6 @@ and raw_tagged_value v =
     (match Js.Json.classify (Obj.magic (Raw.rep v)) with
      | JSONString text -> Uuid text
      | _ -> invalid_arg "Transit uuid tag expects a string rep")
-  | "datascript/uuid" ->
-    (match Js.Json.classify (Obj.magic (Raw.rep v)) with
-     | JSONString text -> Uuid text
-     | _ -> invalid_arg "datascript/uuid tag expects a string rep")
   | "m" ->
     (match int_of_raw_opt (Raw.rep v) with
      | Some value -> Instant (Int64.of_int value)
@@ -630,9 +637,66 @@ let payload_of_raw_opt (v : Raw.t) : Ds.storage_payload option =
 
 let encode payload = payload |> payload_to_transit |> Transit.to_string ~mode:Transit.Verbose
 
-let raw_reader () = Raw.reader "json" (Raw.reader_options ~preferBuffers:false ())
+(* The default transit-js reader decodes ~u forms through its uuid constructor,
+   which canonicalizes (invalid input becomes the zero uuid, uppercase hex
+   becomes lowercase) and loses the original text. Overriding the u handler
+   keeps the verbatim string as a tagged value, matching upstream cljs where
+   uuid construction is lossless. *)
+let raw_reader () =
+  Raw.reader "json"
+    (Raw.reader_options_with_handlers ~preferBuffers:false
+       ~handlers:(Raw.handlers ~u:(fun rep -> Raw.tagged "u" rep) ())
+       ())
+
+let rec transit_of_raw (v : Raw.t) : Transit.value =
+  match Js.Json.classify (Obj.magic v) with
+  | JSONNull -> Transit.Null
+  | JSONFalse -> Transit.Bool false
+  | JSONTrue -> Transit.Bool true
+  | JSONString text -> Transit.String text
+  | JSONNumber number ->
+    if Float.equal number (floor number)
+       && number >= Float.of_int min_int
+       && number <= Float.of_int max_int
+    then Transit.Int (int_of_float number)
+    else Transit.Float number
+  | JSONArray values ->
+    Transit.Array
+      (List.map (fun item -> transit_of_raw (Obj.magic item)) (Array.to_list values))
+  | JSONObject _ ->
+    if Raw.is_keyword v then Transit.Keyword (keyword_name_of (Raw.to_string v))
+    else if Raw.is_symbol v then Transit.Symbol (Raw.to_string v)
+    else if Raw.is_uuid v then Transit.Uuid (Raw.to_string v)
+    else if Raw.is_big_int v then Transit.Big_int (Raw.to_string (Raw.rep v))
+    else if Raw.is_big_decimal v then Transit.Big_decimal (Raw.to_string (Raw.rep v))
+    else if Raw.is_binary v then Transit.Binary (raw_uint8_string v)
+    else if Raw.is_uri v then Transit.Uri (Raw.to_string (Raw.rep v))
+    else if Raw.is_map v then (
+      let entries = ref [] in
+      Raw.for_each_map v (fun value key ->
+          entries := (transit_of_raw key, transit_of_raw value) :: !entries);
+      Transit.Map (List.rev !entries))
+    else if Raw.is_set v then (
+      let values = ref [] in
+      Raw.for_each_set v (fun value _ -> values := transit_of_raw value :: !values);
+      Transit.Set (List.rev !values))
+    else if Raw.is_list v then (
+      match Js.Json.classify (Obj.magic (Raw.rep v)) with
+      | JSONArray values ->
+        Transit.List
+          (List.map (fun item -> transit_of_raw (Obj.magic item)) (Array.to_list values))
+      | _ -> invalid_arg "Transit list expects an array representation")
+    else if Raw.is_tagged_value v then Transit.Tagged (Raw.tag v, transit_of_raw (Raw.rep v))
+    else if Raw.is_integer v then Transit.Int64 (Int64.of_string (Raw.to_string v))
+    else if is_raw_date v then Transit.Date (Int64.of_float (Raw.get_time v))
+    else
+      Transit.Map
+        (List.map
+           (fun (key, value) -> (Transit.String key, transit_of_raw (Obj.magic value)))
+           (Array.to_list (Js.Dict.entries (raw_jsobject v))))
 
 let decode content =
-  match payload_of_raw_opt (Raw.read (raw_reader ()) content) with
+  let raw = Raw.read (raw_reader ()) content in
+  match payload_of_raw_opt raw with
   | Some payload -> payload
-  | None -> content |> Transit.of_string |> payload_of_transit
+  | None -> payload_of_transit (transit_of_raw raw)
