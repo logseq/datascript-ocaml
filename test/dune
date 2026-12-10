@@ -264,3 +264,25 @@
  (name test_query_bound_constants)
  (modules test_query_bound_constants)
  (libraries datascript-ocaml-native))
+
+(melange.emit
+ (target melange-avet-probe)
+ (alias melange-avet-probe)
+ (module_systems commonjs)
+ (modules avet_melange_probe)
+ (libraries datascript-ocaml-melange))
+
+(rule
+ (alias runtest)
+ (deps
+  (alias melange-avet-probe)
+  melange-avet-probe/test/avet_melange_probe.js)
+ (action
+  (run node %{dep:melange-avet-probe/test/avet_melange_probe.js})))
+
+(melange.emit
+ (target melange-replay-probe)
+ (alias melange-replay-probe)
+ (module_systems commonjs)
+ (modules avet_replay_probe)
+ (libraries datascript-ocaml-melange))
