@@ -17880,9 +17880,17 @@ let test_fast_slow_deep () =
     report.tempids
     |> List.filter (fun (k, _) -> k <> "scratch-slow")
   in
+  let seeded_db =
+    (* pre-existing entities with identities: upsert-onto-existing and
+       forward-merge shapes only occur when the db is non-empty *)
+    (transact
+       (empty_db ~schema:diff_schema ())
+       [ Entity { db_id = None; attrs = [ "ident", One_value (String "id0") ] }
+       ; Entity { db_id = None; attrs = [ "ident", One_value (String "id1"); "nick", One_value (String "seed") ] } ]).db_after
+  in
   let run ops scratch_used =
     try
-      let report = transact (empty_db ~schema:diff_schema ()) ops in
+      let report = transact seeded_db ops in
       let scratch = if scratch_used then scratch_eid_of report else None in
       `Ok (active_facts report.db_after scratch, report_facts report scratch, tempid_pairs report)
     with _ -> `Error
@@ -17920,6 +17928,44 @@ let test_fast_slow_deep () =
   done;
   Printf.printf "deep differential: %d failures in 400 seeds (first: %d)\n" !failures !first_failure;
   if !failures > 0 then failwith "deep fast/slow divergence detected"
+
+
+let test_forward_upsert_merge () =
+  (* regression: a tempid provisionally bound by an add op and then
+     upserted onto an existing entity through an entity map must merge —
+     the fast path previously threw a spurious conflicting-upsert error.
+     both paths must produce the merge. *)
+  let schema =
+    [ "ident", unique_identity
+    ; "nick", { many with cardinality = One }
+    ; "typed", { many with cardinality = One; value_type = Some StringType } ]
+  in
+  let db0 =
+    (transact (empty_db ~schema ()) [ Entity { db_id = None; attrs = [ "ident", One_value (String "id1") ] } ]).db_after
+  in
+  let ops =
+    [ Add (Temp_id "t", "nick", String "x")
+    ; Entity { db_id = Some (Temp_id "t"); attrs = [ "ident", One_value (String "id1") ] } ]
+  in
+  let slow_forcer =
+    Entity { db_id = Some (Temp_id "zz"); attrs = [ "typed", One_value (String "f") ] }
+  in
+  let check label ops =
+    let report = transact db0 ops in
+    let facts =
+      datoms report.db_after Eavt ()
+      |> List.filter (fun d -> d.a <> "typed")
+      |> List.map (fun d -> d.e, d.a, d.v)
+      |> List.sort compare
+    in
+    (* everything merges onto the pre-existing entity 1 *)
+    assert (facts = [ 1, "ident", String "id1"; 1, "nick", String "x" ]);
+    assert (List.assoc "t" report.tempids = 1);
+    Printf.printf "%s ok\n" label
+  in
+  check "forward upsert merge fast" ops;
+  check "forward upsert merge slow" (ops @ [ slow_forcer ])
+
 
 let () =
   test_datom_defaults ();
@@ -18307,6 +18353,7 @@ let () =
   test_schema_transactions_install_no_history ();
   test_schema_transactions_install_doc ();
   test_tempid_allocation_order ();
+  test_forward_upsert_merge ();
   test_fast_slow_deep ();
   test_fast_slow_differential_rich ();
   test_fast_slow_differential ();
