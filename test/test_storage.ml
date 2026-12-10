@@ -320,6 +320,26 @@ let test_storage__test_transact_after_restore_uses_index_slices () =
     []
     (datoms db_after Eavt ~e:1 ())
 
+
+let test_storage__test_with_tx_does_not_persist () =
+  let storage, writes = counting_storage () in
+  let conn = create_conn ~schema:[ "name", indexed ] ~storage () in
+  ignore (transact_conn conn [ Add (Entity_id 1, "name", String "Ivan") ]);
+  let writes_before = List.length !writes in
+  (* upstream with/db-with is a pure trial transaction: no tail persistence,
+     no compaction. A persisting trial tx commits datoms the conn never
+     applied and can compact the trial db, after which the real commit
+     rewrites every index node. *)
+  let report = with_tx (conn_db conn) [ Add (Entity_id 2, "name", String "Trial") ] in
+  assert_equal_triples
+    "with_tx trial db exposes the trial datom"
+    [ 1, "name", String "Ivan"; 2, "name", String "Trial" ]
+    (datoms report.db_after Eavt ());
+  assert_equal_int
+    "with_tx does not write to storage"
+    writes_before
+    (List.length !writes)
+
 let test_storage__test_conn () =
   let storage = memory_storage () in
   let conn = create_conn ~schema:[ "name", indexed ] ~storage () in
@@ -611,6 +631,7 @@ let () =
   test_storage__test_restore_with_tail_is_lazy ();
   test_storage__test_transact_after_restore_uses_index_slices ();
   test_storage__test_conn_repeated_transacts_store_incrementally ();
+  test_storage__test_with_tx_does_not_persist ();
   test_storage__test_conn ();
   test_storage__test_conn_tail_write_order ();
   test_storage__test_tail_datom_count ();
