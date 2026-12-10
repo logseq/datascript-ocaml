@@ -7,6 +7,7 @@ let one =
   ; no_history = false; doc = None; value_type = None; tuple_attrs = None; tuple_types = None }
 
 let ref_one = { one with value_type = Some RefType }
+let unique_identity = { one with unique = Some Identity; indexed = true }
 let schema = [ "one", one; "friend", ref_one ]
 let force_slow ops = ops @ [ Call (fun _ -> []) ]
 
@@ -73,4 +74,23 @@ let () =
        | Some actual when actual = v -> ()
        | _ -> failf "chain ordering: expected %s=%d" k v)
      expect);
+  (* a deferred op's discarded resolutions must not leak into value-tempid
+     validation: the lookup target is defined later, the tentative allocation
+     is rewound, and an explicit id pushes the real binding elsewhere *)
+  (match
+     try
+       let report =
+         transact (empty_db ~schema:[ "ident", unique_identity; "friend", ref_one; "one", one ] ())
+           [ Add (Lookup_ref ("ident", String "idX"), "friend", Ref_to (Temp_id "t"))
+           ; Add (Entity_id 100, "one", String "y")
+           ; Entity { db_id = Some (Temp_id "t"); attrs = [ "one", One_value (String "x") ] }
+           ; Entity { db_id = Some (Temp_id "u"); attrs = [ "ident", One_value (String "idX") ] }
+           ]
+       in
+       ignore report;
+       `Ok
+     with Invalid_argument msg -> `Error msg
+   with
+   | `Ok -> ()
+   | `Error msg -> failf "deferred value-tempid rollback: unexpected error: %s" msg);
   print_endline "fix_wave3_tx ok"

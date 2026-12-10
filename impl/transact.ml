@@ -651,6 +651,18 @@ let apply_tx context tx_ops db =
   let value_tempids : (entity_id, string) Hashtbl.t = Hashtbl.create 8 in
   let materialized_eids : (entity_id, unit) Hashtbl.t = Hashtbl.create 8 in
   let mark_materialized eid = Hashtbl.replace materialized_eids eid () in
+  (* deferral rolls back the immutable state tuple, but value_tempids and
+     materialized_eids are mutable transaction-local bookkeeping: a failed
+     op's partial resolutions must not survive the rollback, or validation
+     would reject the transaction for eids only the discarded attempt
+     allocated *)
+  let snapshot_tempid_bookkeeping () = Hashtbl.copy value_tempids, Hashtbl.copy materialized_eids in
+  let restore_tempid_bookkeeping (saved_value_tempids, saved_materialized) =
+    Hashtbl.reset value_tempids;
+    Hashtbl.iter (Hashtbl.replace value_tempids) saved_value_tempids;
+    Hashtbl.reset materialized_eids;
+    Hashtbl.iter (Hashtbl.replace materialized_eids) saved_materialized
+  in
   let advance_max_eid_for_tx_data max_eid datom_tx_data =
     List.fold_left
       (fun max_eid d ->
@@ -1961,6 +1973,7 @@ let apply_tx context tx_ops db =
     in
     List.fold_left
       (fun state tx_op ->
+        let saved = snapshot_tempid_bookkeeping () in
         try
           let state = apply_op state tx_op in
           let datoms, _, _, _ = state in
@@ -1969,6 +1982,7 @@ let apply_tx context tx_ops db =
         with Unresolved_lookup_ref (attr, value) ->
           (* The lookup ref target may be defined by a later op in this tx:
              queue the op and retry it once more datoms accumulate. *)
+          restore_tempid_bookkeeping saved;
           deferred_ops := (tx_op, attr, value) :: !deferred_ops;
           let datoms, max_eid, tempids, tx_data = state in
           datoms, reserve_deferred_entity_position max_eid tx_op, tempids, tx_data)
@@ -1985,6 +1999,7 @@ let apply_tx context tx_ops db =
       let state =
         List.fold_left
           (fun state (tx_op, _, _) ->
+            let saved = snapshot_tempid_bookkeeping () in
             try
               let state = apply_op state tx_op in
               let datoms, _, _, _ = state in
@@ -1992,6 +2007,7 @@ let apply_tx context tx_ops db =
               progressed := true;
               state
             with Unresolved_lookup_ref (attr', value') ->
+              restore_tempid_bookkeeping saved;
               deferred_ops := (tx_op, attr', value') :: !deferred_ops;
               state)
           state
