@@ -8,7 +8,7 @@ open Datascript
 
 let failf fmt = Printf.ksprintf failwith fmt
 
-let schema_attr ?(cardinality = One) ?unique ?(indexed = false) ?value_type () =
+let schema_attr ?(cardinality = One) ?unique ?(indexed = false) ?value_type ?tuple_attrs ?tuple_types () =
   { cardinality
   ; unique
   ; indexed
@@ -16,8 +16,8 @@ let schema_attr ?(cardinality = One) ?unique ?(indexed = false) ?value_type () =
   ; no_history = false
   ; doc = None
   ; value_type
-  ; tuple_attrs = None
-  ; tuple_types = None
+  ; tuple_attrs
+  ; tuple_types
   }
 
 let number_attr = schema_attr ~indexed:true ~value_type:NumberType ()
@@ -126,6 +126,48 @@ let test_tags_survive_compaction () =
   in
   if List.length tags <> 32 then failf "expected 32 tag datoms, got %d" (List.length tags)
 
+
+(* Regression: composite tuple holes have no representation distinct from a
+   present nil on the storage wire format, and upstream has no hole concept —
+   an absent component is simply nil. Values normalize to the canonical
+   Some Nil form, so a live db and its storage round trip agree and
+   re-asserting the same logical state stays a no-op. *)
+let test_tuple_hole_canonicalizes () =
+  let pair_schema =
+    [ "person/name", schema_attr ~indexed:true ()
+    ; "person/age2", schema_attr ~indexed:true ~value_type:NumberType ()
+    ; "person/pair", schema_attr ~indexed:true ~value_type:TupleType ~tuple_attrs:[ "person/name"; "person/age2" ] ()
+    ]
+  in
+  with_sqlite_storage "tuple-hole" (fun storage ->
+    let conn = create_conn ~schema:pair_schema ~storage () in
+    ignore (transact_conn conn [ Add (Entity_id 1, "person/name", String "partial") ]);
+    let live_value =
+      match List.of_seq (datoms (conn_db conn) Eavt ~e:1 ~a:"person/pair" ()) with
+      | [ d ] -> d.v
+      | _ -> failwith "expected the composite pair datom"
+    in
+    ignore live_value;
+    (match live_value with
+     | Tuple [ Some _; Some Nil ] -> ()
+     | Tuple [ Some _; None ] ->
+       failwith "live tuple must canonicalize the hole to Some Nil"
+     | _ -> failwith "unexpected live tuple shape");
+    ignore
+      (transact_conn conn
+         (List.init 40 (fun index -> Add (Entity_id 1, "person/name", String ("n" ^ string_of_int index)))));
+    match restore storage with
+    | Some restored ->
+      (match List.of_seq (datoms restored Eavt ~e:1 ~a:"person/pair" ()) with
+       | [ d ] ->
+         if d.v <> Tuple [ Some (String "n39"); Some Nil ] then
+           failwith "restored tuple differs from the canonical live value";
+         let report = transact restored [ Add (Entity_id 1, "person/name", String "n39") ] in
+         if List.length report.tx_data <> 0 then
+           failwith "re-asserting an unchanged source attr must not rewrite the tuple"
+       | _ -> failwith "restored pair datom missing")
+    | None -> failwith "sqlite storage should restore the db")
+
 let () =
   test_integral_float_compacted ();
   test_integral_float_tail ();
@@ -136,4 +178,5 @@ let () =
   test_non_integral_float_control ();
   test_untyped_int64_unaffected ();
   test_tags_survive_compaction ();
+  test_tuple_hole_canonicalizes ();
   print_endline "fix_wave2_storage ok"

@@ -46,7 +46,10 @@ let test_int64_values_roundtrip () =
    | _ -> failwith "negative int64 decoded to unexpected constructor")
 
 let test_int64_equality_and_ordering () =
-  expect_true "Int64 1 is not equal to Float 1.0" (not (Util.value_equal (Int64 1L) (Float 1.0)));
+  (* upstream cljs has a single number type (a double): 1 and 1.0 are the same
+     value, and the ordering below already equates them. equality must agree —
+     see the numeric-equality regression in fix_wave2_tx. *)
+  expect_true "Int64 1 equals Float 1.0 (single upstream number type)" (Util.value_equal (Int64 1L) (Float 1.0));
   expect_true "Int64 1 orders with Float 1.0" (Util.compare_value (Int64 1L) (Float 1.0) = 0);
   expect_true "Int64 5 is comparable to Instant 5" (Util.compare_value (Int64 5L) (Instant 5L) = 0);
   expect_true "Int64 5 is never equal to Instant 5" (not (Util.value_equal (Int64 5L) (Instant 5L)));

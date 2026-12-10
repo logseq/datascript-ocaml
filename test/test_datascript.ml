@@ -1126,7 +1126,8 @@ let test_tuple_attrs_track_source_attrs () =
   in
   assert_equal_triples
     "tuple attrs update when source attrs change or disappear"
-    [ 1, "a", String "A2"; 1, "a+b", Tuple [ Some (String "A2"); None ] ]
+    (* the absent b component is nil upstream; holes canonicalize to Some Nil *)
+    [ 1, "a", String "A2"; 1, "a+b", Tuple [ Some (String "A2"); Some Nil ] ]
     (datoms db Eavt ())
 
 let test_tuple_attrs_reject_direct_writes () =
