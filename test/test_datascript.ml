@@ -17815,6 +17815,112 @@ let test_tempid_allocation_order () =
   expect "fast reverse mention order" (run ops_rev) 2 1;
   expect "slow reverse mention order" (run (ops_rev @ [ slow_forcer ])) 2 1
 
+(* ---- deep differential: nastier shapes ---- *)
+let test_fast_slow_deep () =
+  let n_entities = 4 in
+  let failures = ref 0 in
+  let pick rng n = Random.State.int rng n in
+  let gen_ops rng =
+    let n_ops = 4 + pick rng 9 in
+    let eid () = 1 + pick rng n_entities in
+    let tid () = Printf.sprintf "t%d" (pick rng 4) in
+    let scalar () =
+      match pick rng 3 with
+      | 0 -> String (Printf.sprintf "v%d" (pick rng 4))
+      | 1 -> Int64 (Int64.of_int (pick rng 5))
+      | _ -> Bool (pick rng 2 = 0)
+    in
+    let ident_val () = String (Printf.sprintf "id%d" (pick rng 2)) in
+    List.init n_ops (fun _ ->
+      match pick rng 16 with
+      | 0 -> Add (Entity_id (eid ()), "nick", scalar ())
+      | 1 -> Add (Entity_id (eid ()), "tags", scalar ())
+      | 2 -> Add (Entity_id (eid ()), "friend", Ref_to (Entity_id (eid ())))
+      (* interleaved retracts of values possibly added earlier in the same tx *)
+      | 3 -> Retract (Entity_id (eid ()), "tags", Some (scalar ()))
+      | 4 -> Retract (Entity_id (eid ()), "nick", None)
+      | 5 -> Add (Entity_id (eid ()), "ident", ident_val ())
+      (* two tempid entity maps sharing the same ident -> mid-tx upsert *)
+      | 6 -> Entity { db_id = Some (Temp_id (tid ()))
+                    ; attrs = [ "ident", One_value (ident_val ()); "nick", One_value (scalar ()) ] }
+      | 7 -> Entity { db_id = Some (Temp_id (tid ()))
+                    ; attrs = [ "nick", One_value (scalar ()) ] }
+      | 8 -> Add (Temp_id (tid ()), "nick", scalar ())
+      (* lookup-ref as entity reference *)
+      | 9 -> Add (Lookup_ref ("ident", ident_val ()), "nick", scalar ())
+      (* lookup-ref in value position *)
+      | 10 -> Add (Entity_id (eid ()), "friend", Ref_to (Lookup_ref ("ident", ident_val ())))
+      (* tempid in value position — forward reference *)
+      | 11 -> Add (Entity_id (eid ()), "friend", Ref_to (Temp_id (tid ())))
+      | 12 -> Add (Temp_id (tid ()), "ident", ident_val ())
+      (* retract then re-add same attr *)
+      | 13 -> Retract (Entity_id (eid ()), "friend", None)
+      | 14 -> Entity { db_id = Some (Temp_id (tid ()))
+                     ; attrs = [ "ident", One_value (ident_val ())
+                               ; "tags", Many_values [ scalar (); scalar () ] ] }
+      | _ -> Add (Entity_id (eid ()), "friends", Ref_to (Entity_id (eid ()))))
+  in
+  let companion =
+    Entity { db_id = Some (Temp_id "scratch-slow")
+           ; attrs = [ "typed", One_value (String "force-slow") ] }
+  in
+  let scratch_eid_of report = List.assoc_opt "scratch-slow" report.tempids in
+  let active_facts db scratch =
+    datoms db Eavt ()
+    |> List.filter (fun d -> Some d.e <> scratch)
+    |> List.map (fun d -> d.e, d.a, d.v)
+    |> List.sort compare
+  in
+  let report_facts report scratch =
+    report.tx_data
+    |> List.filter (fun d -> Some d.e <> scratch)
+    |> List.map (fun d -> d.e, d.a, d.v, d.added)
+  in
+  let tempid_pairs report =
+    report.tempids
+    |> List.filter (fun (k, _) -> k <> "scratch-slow")
+  in
+  let run ops scratch_used =
+    try
+      let report = transact (empty_db ~schema:diff_schema ()) ops in
+      let scratch = if scratch_used then scratch_eid_of report else None in
+      `Ok (active_facts report.db_after scratch, report_facts report scratch, tempid_pairs report)
+    with _ -> `Error
+  in
+  let first_failure = ref 0 in
+  for seed = 1 to 400 do
+    let rng = Random.State.make [| seed |] in
+    let ops = gen_ops rng in
+    (match run ops false, run (ops @ [ companion ]) true with
+     | `Ok fast, `Ok slow ->
+       if fast <> slow then begin
+         incr failures;
+         if !first_failure = 0 then first_failure := seed;
+         if !failures <= 3 then begin
+           Printf.printf "DEEP DIVERGENCE seed=%d\n" seed;
+           (match fast, slow with
+            | (ff, fr, ft), (sf, sr, st) ->
+              if ff <> sf then begin
+                List.iter (fun (e,a,v) -> Printf.printf "  fast-only e=%d a=%s v=%s\n" e a (debug_value v))
+                  (List.filter (fun f -> not (List.mem f sf)) ff);
+                List.iter (fun (e,a,v) -> Printf.printf "  slow-only e=%d a=%s v=%s\n" e a (debug_value v))
+                  (List.filter (fun f -> not (List.mem f ff)) sf)
+              end;
+              if fr <> sr then Printf.printf "  tx_data shape differs\n";
+              if ft <> st then begin
+                Printf.printf "  tempids fast: "; List.iter (fun (k,v) -> Printf.printf "%s->%d " k v) ft;
+                Printf.printf "\n  tempids slow: "; List.iter (fun (k,v) -> Printf.printf "%s->%d " k v) st;
+                Printf.printf "\n"
+              end)
+         end
+       end
+     | `Error, `Error -> ()
+     | `Error, `Ok _ -> incr failures; Printf.printf "DEEP DIVERGENCE seed=%d: fast throws, slow ok\n" seed
+     | `Ok _, `Error -> incr failures; Printf.printf "DEEP DIVERGENCE seed=%d: fast ok, slow throws\n" seed)
+  done;
+  Printf.printf "deep differential: %d failures in 400 seeds (first: %d)\n" !failures !first_failure;
+  if !failures > 0 then failwith "deep fast/slow divergence detected"
+
 let () =
   test_datom_defaults ();
   test_empty_db ();
@@ -18201,6 +18307,7 @@ let () =
   test_schema_transactions_install_no_history ();
   test_schema_transactions_install_doc ();
   test_tempid_allocation_order ();
+  test_fast_slow_deep ();
   test_fast_slow_differential_rich ();
   test_fast_slow_differential ();
   test_nested_tx_inside_call_visibility ();
