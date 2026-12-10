@@ -17766,11 +17766,14 @@ let test_fast_slow_differential_rich () =
                                ; "tags", Many_values [ scalar (); scalar () ] ] }
       | _ -> Add (Entity_id (eid ()), "friends", Ref_to (Entity_id (eid ()))))
   in
-  let companion =
-    Entity { db_id = Some (Temp_id "scratch-slow")
-           ; attrs = [ "typed", One_value (String "force-slow") ] }
-  in
-  let scratch_eid_of report = List.assoc_opt "scratch-slow" report.tempids in
+  (* the companion must force the slow path without any allocation or
+     validation side effect: upstream retry semantics can collide a fresh
+     tempid with a value-only binding's unmaterialized eid, so an entity-map
+     companion is NOT transparent — it materializes the collided eid and the
+     value-tempid validation outcome flips. a no-op call op forces the slow
+     path while emitting nothing *)
+  let companion = Call (fun _ -> []) in
+  let scratch_eid_of _report = None in
   let active_facts db scratch =
     datoms db Eavt ()
     |> List.filter (fun d -> Some d.e <> scratch)
@@ -17897,11 +17900,14 @@ let test_fast_slow_deep () =
                                ; "tags", Many_values [ scalar (); scalar () ] ] }
       | _ -> Add (Entity_id (eid ()), "friends", Ref_to (Entity_id (eid ()))))
   in
-  let companion =
-    Entity { db_id = Some (Temp_id "scratch-slow")
-           ; attrs = [ "typed", One_value (String "force-slow") ] }
-  in
-  let scratch_eid_of report = List.assoc_opt "scratch-slow" report.tempids in
+  (* the companion must force the slow path without any allocation or
+     validation side effect: upstream retry semantics can collide a fresh
+     tempid with a value-only binding's unmaterialized eid, so an entity-map
+     companion is NOT transparent — it materializes the collided eid and the
+     value-tempid validation outcome flips. a no-op call op forces the slow
+     path while emitting nothing *)
+  let companion = Call (fun _ -> []) in
+  let scratch_eid_of _report = None in
   let active_facts db scratch =
     datoms db Eavt ()
     |> List.filter (fun d -> Some d.e <> scratch)
