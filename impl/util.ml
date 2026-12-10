@@ -54,6 +54,12 @@ let string_of_instant_millis millis =
   let ms = Int64.to_int (Int64.rem rem 1000L) in
   Printf.sprintf "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ" year month day hour minute second ms
 
+(* holes in a tuple are the same value as a present nil — upstream tuples are
+   plain vectors and an absent component is simply nil. canonicalize before
+   comparing so input positions carrying raw holes match stored tuples. *)
+let canon_tuple_elements values =
+  List.map (fun value -> match value with None -> Some Nil | Some _ -> value) values
+
 let rec entity_ref_equal left right =
   match left, right with
   | Entity_id left, Entity_id right -> left = right
@@ -70,6 +76,19 @@ and value_equal left right =
   | Int64 left, Int64 right -> Int64.equal left right
   | Float left, Float right ->
     (classify_float left = FP_nan && classify_float right = FP_nan) || left = right
+  (* upstream cljs has a single number type (a double) covering plain numbers
+     and entity ids alike, and both upstream's ordering and this port's
+     compare_value already equate numeric values across these constructors.
+     Equality must agree with that ordering: a stored Float 5.0 is the same
+     value as an input Int64 5 or Ref 5 — otherwise a storage round trip,
+     which canonicalizes integral numbers to Float, silently changes which
+     values compare-and-set, retractions, and dedup match. *)
+  | Int64 left, Float right -> Int64.to_float left = right
+  | Float left, Int64 right -> left = Int64.to_float right
+  | Ref left, Int64 right -> Int64.equal (Int64.of_int left) right
+  | Int64 left, Ref right -> Int64.equal left (Int64.of_int right)
+  | Ref left, Float right -> Float.equal (float_of_int left) right
+  | Float left, Ref right -> Float.equal left (float_of_int right)
   | String left, String right -> left = right
   | Symbol left, Symbol right -> left = right
   | Bool left, Bool right -> left = right
@@ -88,14 +107,18 @@ and value_equal left right =
       left
       right
   | Tuple left, Tuple right ->
+    (* a hole and a present nil are the same value upstream — there is no
+       hole concept, an absent component is simply nil — so they compare
+       and test equal. the db never stores raw holes (normalize_value
+       canonicalizes them), but input positions like query patterns can. *)
     list_equal_by
       (fun left right ->
          match left, right with
          | None, None -> true
          | Some left, Some right -> value_equal left right
          | None, Some _ | Some _, None -> false)
-      left
-      right
+      (canon_tuple_elements left)
+      (canon_tuple_elements right)
   | TxRef, TxRef -> true
   | Ref_to left, Ref_to right -> entity_ref_equal left right
   | _ -> false
@@ -469,12 +492,12 @@ let rec compare_value left right =
   | List left, List right -> compare_list_with compare_value left right
   | Vector left, Vector right -> compare_list_with compare_value left right
   | List left, Tuple right ->
-    compare_list_with (compare_option_with compare_value) (List.map (fun value -> Some value) left) right
+    compare_list_with (compare_option_with compare_value) (List.map (fun value -> Some value) left) (canon_tuple_elements right)
   | Set _, Set _ -> compare (clojure_hasheq left) (clojure_hasheq right)
   | Map _, Map _ -> compare (clojure_hasheq left) (clojure_hasheq right)
-  | Tuple left, Tuple right -> compare_list_with (compare_option_with compare_value) left right
+  | Tuple left, Tuple right -> compare_list_with (compare_option_with compare_value) (canon_tuple_elements left) (canon_tuple_elements right)
   | Tuple left, List right ->
-    compare_list_with (compare_option_with compare_value) left (List.map (fun value -> Some value) right)
+    compare_list_with (compare_option_with compare_value) (canon_tuple_elements left) (List.map (fun value -> Some value) right)
   | _ ->
     let rank_comparison = compare (value_type_rank left) (value_type_rank right) in
     if rank_comparison <> 0 then rank_comparison else compare left right
@@ -534,7 +557,18 @@ let rec normalize_value = function
     |> List.sort_uniq compare_value
     |> fun values -> Set values
   | Tuple values ->
-    Tuple (List.map (Option.map normalize_value) values)
+    (* the storage wire format cannot distinguish a None hole from a present
+       nil: both serialize as null. upstream has no hole concept at all — an
+       absent tuple component is simply nil — so the canonical form is
+       Some Nil, and holes normalize to it here; otherwise a storage round
+       trip would silently rewrite the value into a different tree key. *)
+    Tuple
+      (List.map
+         (fun value ->
+           match value with
+           | None -> Some Nil
+           | Some value -> Some (normalize_value value))
+         values)
   | value -> value
 
 let normalize_datom_value d =

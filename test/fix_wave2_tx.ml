@@ -1,0 +1,366 @@
+open Datascript
+
+let failf fmt = Printf.ksprintf failwith fmt
+
+let one =
+  { cardinality = One
+  ; unique = None
+  ; indexed = false
+  ; is_component = false
+  ; no_history = false
+  ; doc = None
+  ; value_type = None
+  ; tuple_attrs = None
+  ; tuple_types = None
+  }
+
+let many = { one with cardinality = Many }
+let unique_identity = { one with unique = Some Identity; indexed = true }
+let ref_one = { one with value_type = Some RefType }
+let ref_many = { many with value_type = Some RefType }
+
+let schema =
+  [ "one", one
+  ; "many", many
+  ; "ident", unique_identity
+  ; "friend", ref_one
+  ; "friends", ref_many
+  ]
+
+let force_slow ops = ops @ [ Call (fun _ -> []) ]
+
+let datom_facts db =
+  datoms db Eavt ()
+  |> List.of_seq
+  |> List.map (fun d -> d.e, d.a, d.v)
+  |> List.sort compare
+
+let assert_int label expected actual =
+  if expected <> actual then failf "%s: expected %d, got %d" label expected actual
+
+let assert_facts label expected actual =
+  if expected <> actual then begin
+    let show facts =
+      facts
+      |> List.map (fun (e, a, _) -> Printf.sprintf "(%d,%s)" e a)
+      |> String.concat " "
+    in
+    failf "%s: expected facts [%s], got [%s]" label (show expected) (show actual)
+  end
+
+let tempid report name =
+  match List.assoc_opt name report.tempids with
+  | Some entity_id -> entity_id
+  | None -> failf "missing tempid %s" name
+
+let test_t7_explicit_id_is_not_preallocated () =
+  let ops =
+    [ Add (Temp_id "x", "one", String "x")
+    ; Add (Entity_id 1, "many", String "y")
+    ]
+  in
+  List.iter
+    (fun (label, ops) ->
+      let report = transact (empty_db ~schema ()) ops in
+      assert_int (label ^ ": tempid x allocation") 1 (tempid report "x");
+      assert_int (label ^ ": max-eid") 1 report.db_after.max_eid;
+      assert_facts
+        (label ^ ": both datoms belong to the same entity")
+        [ 1, "many", String "y"; 1, "one", String "x" ]
+        (datom_facts report.db_after))
+    [ "fast", ops; "slow", force_slow ops ]
+
+let test_t8_noop_retractions_do_not_advance_max_eid () =
+  let check label ops =
+    let report = transact (empty_db ~schema ()) ops in
+    if report.tx_data <> [] then failf "%s: expected empty tx_data" label;
+    assert_int (label ^ ": max-eid") 0 report.db_after.max_eid
+  in
+  check "retract entity" [ RetractEntity (Entity_id 6) ];
+  check "retract exact value" [ Retract (Entity_id 6, "one", Some (String "x")) ];
+  check "retract attribute" [ Retract (Entity_id 6, "one", None) ];
+  check "retract exact value slow" (force_slow [ Retract (Entity_id 6, "one", Some (String "x")) ]);
+  List.iter
+    (fun (label, ops) ->
+      let report = transact (empty_db ~schema ()) ops in
+      assert_int (label ^ ": no-op retraction does not shift allocation") 1 (tempid report "x");
+      assert_int (label ^ ": final max-eid") 1 report.db_after.max_eid)
+    [ "fast", [ Retract (Entity_id 6, "one", None); Add (Temp_id "x", "one", String "x") ]
+    ; "slow", force_slow [ Retract (Entity_id 6, "one", None); Add (Temp_id "x", "one", String "x") ]
+    ]
+
+let test_materialized_explicit_ids_advance_in_mention_order () =
+  List.iter
+    (fun (label, ops) ->
+      let report = transact (empty_db ~schema ()) ops in
+      assert_int (label ^ ": tempid follows a materialized explicit id") 7 (tempid report "x");
+      assert_int (label ^ ": final max-eid") 7 report.db_after.max_eid)
+    [ "fast", [ Add (Entity_id 6, "one", String "six"); Add (Temp_id "x", "one", String "x") ]
+    ; "slow", force_slow [ Add (Entity_id 6, "one", String "six"); Add (Temp_id "x", "one", String "x") ]
+    ]
+
+let test_t9_upsert_retry_discards_provisional_allocation () =
+  let db0 =
+    (transact (empty_db ~schema ()) [ Add (Entity_id 1, "ident", String "id0") ]).db_after
+  in
+  let ops =
+    [ Add (Temp_id "x", "one", String "x")
+    ; Add (Temp_id "x", "ident", String "id0")
+    ]
+  in
+  List.iter
+    (fun (label, ops) ->
+      let report = transact db0 ops in
+      assert_int (label ^ ": upserted tempid") 1 (tempid report "x");
+      assert_int (label ^ ": max-eid after retried upsert") 1 report.db_after.max_eid;
+      assert_facts
+        (label ^ ": facts merge onto the existing entity")
+        [ 1, "ident", String "id0"; 1, "one", String "x" ]
+        (datom_facts report.db_after);
+      let next =
+        transact report.db_after [ Add (Temp_id "fresh", "one", String "fresh") ]
+      in
+      assert_int (label ^ ": next fresh tempid") 2 (tempid next "fresh"))
+    [ "direct", ops; "forced slow", force_slow ops ]
+
+let test_t9_retry_preserves_prior_bindings_like_upstream () =
+  let db0 =
+    (transact (empty_db ~schema ()) [ Add (Entity_id 1, "ident", String "id0") ]).db_after
+  in
+  let check label ops expected_max expected_bindings =
+    List.iter
+      (fun (path, ops) ->
+        let report = transact db0 ops in
+        assert_int (label ^ "/" ^ path ^ ": max-eid") expected_max report.db_after.max_eid;
+        List.iter
+          (fun (name, expected) ->
+            assert_int
+              (label ^ "/" ^ path ^ ": tempid " ^ name)
+              expected
+              (tempid report name))
+          expected_bindings)
+      [ "direct", ops; "forced slow", force_slow ops ]
+  in
+  check
+    "unrelated tempid before upserted tempid"
+    [ Add (Temp_id "a", "one", String "A")
+    ; Add (Temp_id "x", "one", String "X")
+    ; Add (Temp_id "x", "ident", String "id0")
+    ; Add (Temp_id "y", "one", String "Y")
+    ]
+    3
+    [ "a", 2; "x", 1; "y", 3 ];
+  check
+    "unrelated tempid after provisional allocation"
+    [ Add (Temp_id "x", "one", String "X")
+    ; Add (Temp_id "a", "one", String "A")
+    ; Add (Temp_id "x", "ident", String "id0")
+    ; Add (Temp_id "y", "one", String "Y")
+    ]
+    4
+    [ "x", 1; "a", 3; "y", 4 ];
+  check
+    "entity-map retry"
+    [ Entity { db_id = Some (Temp_id "x"); attrs = [ "one", One_value (String "X") ] }
+    ; Entity { db_id = Some (Temp_id "x"); attrs = [ "ident", One_value (String "id0") ] }
+    ; Entity { db_id = Some (Temp_id "y"); attrs = [ "one", One_value (String "Y") ] }
+    ]
+    2
+    [ "x", 1; "y", 2 ]
+
+let test_t9_conflicting_upsert_targets_error () =
+  let db0 =
+    (transact
+       (empty_db ~schema ())
+       [ Add (Entity_id 1, "ident", String "id0")
+       ; Add (Entity_id 2, "ident", String "id1")
+       ]).db_after
+  in
+  let ops =
+    [ Entity { db_id = Some (Temp_id "x"); attrs = [ "ident", One_value (String "id0") ] }
+    ; Entity { db_id = Some (Temp_id "x"); attrs = [ "ident", One_value (String "id1") ] }
+    ]
+  in
+  List.iter
+    (fun (path, ops) ->
+      match transact db0 ops with
+      | exception Invalid_argument message
+        when String.length message >= 18 && String.sub message 0 18 = "Conflicting upsert" -> ()
+      | exception exn -> failf "%s: expected conflicting upsert, got %s" path (Printexc.to_string exn)
+      | _ -> failf "%s: expected conflicting upsert" path)
+    [ "direct", ops; "forced slow", force_slow ops ]
+
+let test_fast_slow_allocation_differential () =
+  let seeded_db =
+    (transact
+       (empty_db ~schema ())
+       [ Add (Entity_id 1, "ident", String "id0")
+       ; Add (Entity_id 2, "ident", String "id1")
+       ]).db_after
+  in
+  let scalar rng =
+    match Random.State.int rng 3 with
+    | 0 -> String (Printf.sprintf "v%d" (Random.State.int rng 4))
+    | 1 -> Int64 (Int64.of_int (Random.State.int rng 5))
+    | _ -> Bool (Random.State.int rng 2 = 0)
+  in
+  let ident_value rng = String (Printf.sprintf "id%d" (Random.State.int rng 3)) in
+  let eid rng = 1 + Random.State.int rng 5 in
+  let tid rng = Printf.sprintf "t%d" (Random.State.int rng 4) in
+  let gen_ops rng =
+    let n_ops = 3 + Random.State.int rng 7 in
+    List.init n_ops (fun _ ->
+      match Random.State.int rng 13 with
+      | 0 -> Add (Entity_id (eid rng), "one", scalar rng)
+      | 1 -> Add (Entity_id (eid rng), "many", scalar rng)
+      | 2 -> Add (Entity_id (eid rng), "ident", ident_value rng)
+      | 3 -> Retract (Entity_id (eid rng), "many", Some (scalar rng))
+      | 4 -> Retract (Entity_id (eid rng), "one", None)
+      | 5 -> Add (Temp_id (tid rng), "one", scalar rng)
+      | 6 -> Add (Temp_id (tid rng), "ident", ident_value rng)
+      | 7 ->
+        Entity
+          { db_id = Some (Temp_id (tid rng))
+          ; attrs = [ "one", One_value (scalar rng) ]
+          }
+      | 8 ->
+        Entity
+          { db_id = Some (Temp_id (tid rng))
+          ; attrs = [ "ident", One_value (ident_value rng); "many", One_value (scalar rng) ]
+          }
+      | 9 -> Add (Entity_id (eid rng), "friend", Ref_to (Entity_id (eid rng)))
+      | 10 -> Add (Entity_id (eid rng), "friends", Ref_to (Entity_id (eid rng)))
+      | 11 -> Add (Entity_id (eid rng), "friend", Ref_to (Temp_id (tid rng)))
+      | _ -> Add (Lookup_ref ("ident", ident_value rng), "one", scalar rng))
+  in
+  let facts db =
+    datoms db Eavt ()
+    |> List.of_seq
+    |> List.map (fun d -> d.e, d.a, d.v)
+    |> List.sort compare
+  in
+  let tx_facts report =
+    report.tx_data
+    |> List.map (fun d -> d.e, d.a, d.v, d.added)
+  in
+  let observable report =
+    ( facts report.db_after
+    , tx_facts report
+    , report.db_after.max_eid
+    , report.tempids
+      |> List.filter (fun (name, _) -> name <> "db/current-tx")
+      |> List.sort compare )
+  in
+  let run ops =
+    try `Ok (observable (transact seeded_db ops))
+    with _ -> `Error
+  in
+  let failures = ref 0 in
+  for seed = 1 to 200 do
+    let rng = Random.State.make [| seed |] in
+    let ops = gen_ops rng in
+    match run ops, run (force_slow ops) with
+    | `Ok fast, `Ok slow when fast = slow -> ()
+    | `Error, `Error -> ()
+    | fast_outcome, slow_outcome ->
+      incr failures;
+      if !failures <= 3 then begin
+        (match fast_outcome, slow_outcome with
+         | `Ok _, `Error -> Printf.eprintf "seed %d: fast succeeds, slow errors\n" seed
+         | `Error, `Ok _ -> Printf.eprintf "seed %d: fast errors, slow succeeds\n" seed
+         | `Ok fast, `Ok slow ->
+           let fast_facts, fast_tx, fast_max, fast_tempids = fast in
+           let slow_facts, slow_tx, slow_max, slow_tempids = slow in
+           Printf.eprintf
+             "seed %d: facts=%B tx=%B max %d/%d tempids=%B\n"
+             seed
+             (fast_facts = slow_facts)
+             (fast_tx = slow_tx)
+             fast_max
+             slow_max
+             (fast_tempids = slow_tempids)
+         | `Error, `Error -> ())
+      end
+  done;
+  if !failures <> 0 then failf "fast/slow allocation differential: %d failures" !failures
+
+
+(* Regression for the review finding on deferred compare-and-set: when a CAS
+   op waits on a forward lookup-ref target, its explicit entity id must keep
+   its tx position. Otherwise the lookup target's tempid allocates that very
+   id, merging the two entities and writing a self-reference. *)
+let test_deferred_cas_reserves_entity_position () =
+  let db0 =
+    (transact (empty_db ~schema ())
+       [ Add (Temp_id "p", "one", String "p")
+       ; Add (Temp_id "q", "one", String "q")
+       ; Add (Temp_id "r", "one", String "r")
+       ; Add (Temp_id "s", "one", String "s")
+       ])
+      .db_after
+  in
+  let ops =
+    [ CompareAndSet (Entity_id 5, "friend", None, Ref_to (Lookup_ref ("ident", String "later")))
+    ; Entity { db_id = Some (Temp_id "t"); attrs = [ "ident", One_value (String "later") ] }
+    ]
+  in
+  List.iter
+    (fun (label, ops) ->
+      let report = transact db0 ops in
+      assert_int (label ^ ": lookup target tempid must not take the cas entity id") 6 (tempid report "t");
+      let friend =
+        datoms report.db_after Eavt ~e:5 ~a:"friend" ()
+        |> List.of_seq
+      in
+      (match friend with
+       | [ d ] ->
+         if d.v <> Ref 6 then
+           failf "%s: expected friend ref6, got a self-reference or wrong value" label
+       | _ -> failf "%s: expected exactly one friend datom" label))
+    [ "fast", ops; "slow", force_slow ops ]
+
+(* Regression for the review finding on numeric type tags: upstream cljs has a
+   single number type, and both upstream ordering and compare_value equate
+   numbers across constructors, so equality must too — otherwise a storage
+   round trip canonicalizing integral floats changes which values
+   compare-and-set matches. *)
+let test_numeric_equality_crosses_type_tags () =
+  let db0 =
+    (transact (empty_db ~schema ()) [ Add (Entity_id 1, "one", Float 5.0) ]).db_after
+  in
+  (* cas with the Int64 spelling of the same number must match the Float value *)
+  let report =
+    transact db0 [ CompareAndSet (Entity_id 1, "one", Some (Int64 5L), String "updated") ]
+  in
+  (match List.of_seq (datoms report.db_after Eavt ~e:1 ~a:"one" ()) with
+   | [ d ] when d.v = String "updated" -> ()
+   | _ -> failf "cas with Int64 5 against stored Float 5.0 must succeed");
+  (* and the reverse direction *)
+  let db1 =
+    (transact (empty_db ~schema ()) [ Add (Entity_id 1, "one", Int64 5L) ]).db_after
+  in
+  let report =
+    transact db1 [ CompareAndSet (Entity_id 1, "one", Some (Float 5.0), String "updated") ]
+  in
+  (match List.of_seq (datoms report.db_after Eavt ~e:1 ~a:"one" ()) with
+   | [ d ] when d.v = String "updated" -> ()
+   | _ -> failf "cas with Float 5.0 against stored Int64 5 must succeed");
+  (* entity ids and plain numbers are the same numbers upstream *)
+  if not (Util.value_equal (Ref 5) (Int64 5L)) then
+    failf "Ref 5 must equal Int64 5";
+  if not (Util.value_equal (Float 2.0) (Int64 2L)) then
+    failf "Float 2.0 must equal Int64 2";
+  if Util.value_equal (Float 2.5) (Int64 2L) then
+    failf "Float 2.5 must not equal Int64 2"
+
+let () =
+  test_t7_explicit_id_is_not_preallocated ();
+  test_t8_noop_retractions_do_not_advance_max_eid ();
+  test_materialized_explicit_ids_advance_in_mention_order ();
+  test_t9_upsert_retry_discards_provisional_allocation ();
+  test_t9_retry_preserves_prior_bindings_like_upstream ();
+  test_t9_conflicting_upsert_targets_error ();
+  test_deferred_cas_reserves_entity_position ();
+  test_numeric_equality_crosses_type_tags ();
+  test_fast_slow_allocation_differential ();
+  print_endline "fix_wave2_tx ok"

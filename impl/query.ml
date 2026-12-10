@@ -545,24 +545,113 @@ let match_value_term_for_datom_attr context bindings v_term datom =
     match_query_term context (QValue value) (result_of_datom_v datom) bindings
   | _ -> match_query_term context v_term (result_of_datom_v datom) bindings
 
+(* Upstream builds a pattern relation with one index per variable name.
+   When the same variable occurs more than once in a single pattern, the
+   later occurrence overwrites the earlier one in that map. Consequently
+   only the last occurrence constrains or binds the datom; earlier
+   occurrences are not equality constraints. This is surprising for
+   [?e :friend ?e], but it is the observable upstream behavior. *)
+let query_var_occurs_in term var =
+  match term with
+  | QVar other -> other = var
+  | QEntity _ | QIdent _ | QLookupRef _ | QAttr _ | QValue _ | QSource _ | QWildcard -> false
+
+let var_repeated_later term later_terms =
+  match term with
+  | QVar var -> List.exists (fun later -> query_var_occurs_in later var) later_terms
+  | QEntity _ | QIdent _ | QLookupRef _ | QAttr _ | QValue _ | QSource _ | QWildcard -> false
+
+let rec match_pattern_positions context bindings datom positions =
+  match positions with
+  | [] -> Some bindings
+  | (term, value, use_value_coercion) :: rest ->
+    let repeated_later =
+      match term with
+      | QVar var -> List.exists (fun (later, _, _) -> query_var_occurs_in later var) rest
+      | QEntity _ | QIdent _ | QLookupRef _ | QAttr _ | QValue _ | QSource _ | QWildcard -> false
+    in
+    let ( let* ) = Option.bind in
+    let* bindings =
+      if repeated_later then
+        Some bindings
+      else if use_value_coercion then
+        match_value_term_for_datom_attr context bindings term datom
+      else
+        match_query_term context term value bindings
+    in
+    match_pattern_positions context bindings datom rest
+
+let zip_pattern_positions terms values value_coercions =
+  let rec zip acc terms values value_coercions =
+    match terms, values, value_coercions with
+    | [], [], [] -> List.rev acc
+    | term :: terms, value :: values, use_value_coercion :: value_coercions ->
+      zip ((term, value, use_value_coercion) :: acc) terms values value_coercions
+    | _ -> invalid_arg "pattern position arity mismatch"
+  in
+  zip [] terms values value_coercions
+
+let list_take n values =
+  let rec take acc remaining values =
+    match remaining, values with
+    | 0, _ | _, [] -> List.rev acc
+    | remaining, value :: rest -> take (value :: acc) (remaining - 1) rest
+  in
+  take [] n values
+
+let forward_pattern_positions datom terms =
+  let values =
+    [ result_of_datom_e datom; result_of_datom_a datom; result_of_datom_v datom; result_of_datom_tx datom; result_of_datom_op datom ]
+  in
+  let value_coercions = [ false; false; true; false; false ] in
+  zip_pattern_positions terms (list_take (List.length terms) values) (list_take (List.length terms) value_coercions)
+
+let match_pattern_terms context bindings datom terms =
+  match_pattern_positions context bindings datom (forward_pattern_positions datom terms)
+
 let match_pattern_clause context bindings e_term a_term v_term datom =
-  let ( let* ) = Option.bind in
-  let* bindings = match_query_term context e_term (result_of_datom_e datom) bindings in
-  let* bindings = match_query_term context a_term (result_of_datom_a datom) bindings in
-  match_value_term_for_datom_attr context bindings v_term datom
+  match_pattern_terms context bindings datom [ e_term; a_term; v_term ]
 
 let match_pattern_tx_clause context bindings e_term a_term v_term tx_term datom =
-  let ( let* ) = Option.bind in
-  let* bindings = match_pattern_clause context bindings e_term a_term v_term datom in
-  match_query_term context tx_term (result_of_datom_tx datom) bindings
+  match_pattern_terms context bindings datom [ e_term; a_term; v_term; tx_term ]
+
+let match_pattern_tx_op_clause context bindings e_term a_term v_term tx_term op_term datom =
+  match_pattern_terms context bindings datom [ e_term; a_term; v_term; tx_term; op_term ]
 
 let match_reverse_pattern_clause context bindings e_term reverse_attr v_term datom =
   match datom.v with
   | Ref target ->
-    let ( let* ) = Option.bind in
-    let* bindings = match_query_term context e_term (Result_entity target) bindings in
-    let* bindings = match_query_term context (QAttr reverse_attr) (Result_attr reverse_attr) bindings in
-    match_query_term context v_term (Result_entity datom.e) bindings
+    let positions =
+      zip_pattern_positions
+        [ e_term; QAttr reverse_attr; v_term ]
+        [ Result_entity target; Result_attr reverse_attr; Result_entity datom.e ]
+        [ false; false; false ]
+    in
+    match_pattern_positions context bindings datom positions
+  | _ -> None
+
+let match_reverse_pattern_tx_clause context bindings e_term reverse_attr v_term tx_term datom =
+  match datom.v with
+  | Ref target ->
+    let positions =
+      zip_pattern_positions
+        [ e_term; QAttr reverse_attr; v_term; tx_term ]
+        [ Result_entity target; Result_attr reverse_attr; Result_entity datom.e; result_of_datom_tx datom ]
+        [ false; false; false; false ]
+    in
+    match_pattern_positions context bindings datom positions
+  | _ -> None
+
+let match_reverse_pattern_tx_op_clause context bindings e_term reverse_attr v_term tx_term op_term datom =
+  match datom.v with
+  | Ref target ->
+    let positions =
+      zip_pattern_positions
+        [ e_term; QAttr reverse_attr; v_term; tx_term; op_term ]
+        [ Result_entity target; Result_attr reverse_attr; Result_entity datom.e; result_of_datom_tx datom; result_of_datom_op datom ]
+        [ false; false; false; false; false ]
+    in
+    match_pattern_positions context bindings datom positions
   | _ -> None
 
 let eval_query_term context bindings = function
@@ -623,7 +712,9 @@ let match_relation_row context bindings terms row =
     | Some binding, [], _ -> Some binding
     | Some _, _ :: _, [] -> invalid_arg "source relation row arity mismatch"
     | Some binding, term :: terms, value :: row ->
-      match_terms (match_query_term context.match_context term value binding) terms row
+      let repeated_later = var_repeated_later term terms in
+      let binding = if repeated_later then Some binding else match_query_term context.match_context term value binding in
+      match_terms binding terms row
   in
   match_terms (Some bindings) terms row
 
@@ -641,31 +732,41 @@ let bound_attr_pattern_term bindings term =
   | QValue (Keyword attr | String attr | Symbol attr) -> QAttr attr
   | term -> term
 
+(* Index probing must not use an earlier repeated occurrence as a
+   constraint: only the last occurrence is represented in upstream's
+   pattern relation. Binding the earlier occurrence here would reintroduce
+   the self-equality constraint that the matcher intentionally omits. *)
+let bound_pattern_term_at bindings term later_terms =
+  if var_repeated_later term later_terms then term else bound_pattern_term bindings term
+
+let bound_attr_pattern_term_at bindings term later_terms =
+  if var_repeated_later term later_terms then term else bound_attr_pattern_term bindings term
+
 let match_query_source_pattern context _default_db source bindings terms =
   match source with
   | Db_source source_db ->
     (match terms with
      | [ e_term; a_term; v_term ] ->
-       let index_e_term = bound_pattern_term bindings e_term in
-       let index_a_term = bound_attr_pattern_term bindings a_term in
+       let index_e_term = bound_pattern_term_at bindings e_term [ a_term; v_term ] in
+       let index_a_term = bound_attr_pattern_term_at bindings a_term [ v_term ] in
        let index_v_term = bound_pattern_term bindings v_term in
        context.pattern_datoms source_db index_e_term index_a_term index_v_term None
        |> Seq.filter_map (fun datom -> context.match_data_pattern source_db bindings e_term a_term v_term datom)
        |> List.of_seq
      | [ e_term; a_term; v_term; tx_term ] ->
-       let index_e_term = bound_pattern_term bindings e_term in
-       let index_a_term = bound_attr_pattern_term bindings a_term in
-       let index_v_term = bound_pattern_term bindings v_term in
+       let index_e_term = bound_pattern_term_at bindings e_term [ a_term; v_term; tx_term ] in
+       let index_a_term = bound_attr_pattern_term_at bindings a_term [ v_term; tx_term ] in
+       let index_v_term = bound_pattern_term_at bindings v_term [ tx_term ] in
        let index_tx_term = bound_pattern_term bindings tx_term in
        context.pattern_datoms source_db index_e_term index_a_term index_v_term (Some index_tx_term)
        |> Seq.filter_map (fun datom ->
          context.match_data_pattern_tx source_db bindings e_term a_term v_term tx_term datom)
        |> List.of_seq
      | [ e_term; a_term; v_term; tx_term; op_term ] ->
-       let index_e_term = bound_pattern_term bindings e_term in
-       let index_a_term = bound_attr_pattern_term bindings a_term in
-       let index_v_term = bound_pattern_term bindings v_term in
-       let index_tx_term = bound_pattern_term bindings tx_term in
+       let index_e_term = bound_pattern_term_at bindings e_term [ a_term; v_term; tx_term; op_term ] in
+       let index_a_term = bound_attr_pattern_term_at bindings a_term [ v_term; tx_term; op_term ] in
+       let index_v_term = bound_pattern_term_at bindings v_term [ tx_term; op_term ] in
+       let index_tx_term = bound_pattern_term_at bindings tx_term [ op_term ] in
        context.pattern_datoms source_db index_e_term index_a_term index_v_term (Some index_tx_term)
        |> Seq.filter_map (fun datom ->
          context.match_data_pattern_tx_op source_db bindings e_term a_term v_term tx_term op_term datom)

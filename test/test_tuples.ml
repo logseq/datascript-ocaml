@@ -51,7 +51,9 @@ let tuple_value values =
   Tuple (List.map (fun value -> Some value) values)
 
 let tuple_opt values =
-  Tuple values
+  (* holes and present nils are the same value upstream: tuple construction in
+     tests uses the canonical form, matching what the db stores *)
+  Tuple (List.map (fun value -> match value with None -> Some Nil | some -> some) values)
 
 let scalar value = Pulled_scalar value
 

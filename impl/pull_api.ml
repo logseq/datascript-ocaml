@@ -18,6 +18,13 @@ type context =
 
 let pull_key_of_attr attr = Keyword attr
 
+(* Pull_reverse_ref carries the spelling supplied by its caller. Parsed
+   patterns retain the reverse spelling (:_friend), while older directly
+   constructed selectors may carry the forward spelling. In both cases the
+   forward spelling is the index lookup key. *)
+let forward_attr_of_reverse_ref context attr =
+  if context.is_reverse_ref attr then context.reverse_ref attr else attr
+
 let compare_pull_key context left right =
   match left, right with
   | Keyword left, Keyword right -> compare left right
@@ -388,16 +395,16 @@ and pull_selector_attrs ?visitor ~root_id ~root_reexpanded context db visited co
         | Pulled_many [] -> []
         | value -> [ pull_key_of_attr attr, value ]))
   | Pull_reverse_ref (attr, selector) ->
-    visit_pull visitor (PullVisitReverse (attr, entity.id));
+    visit_pull visitor (PullVisitReverse (forward_attr_of_reverse_ref context attr, entity.id));
     let pulled =
-      context.datoms_by_avet_ref db attr entity.id
+      context.datoms_by_avet_ref db (forward_attr_of_reverse_ref context attr) entity.id
       |> Seq.filter_map
            (fun d ->
              pull_entity_by_id_visited ?visitor ~root_id ~root_reexpanded context db visited selector selector d.e)
       |> Seq.map (fun entity -> Pulled_entity entity)
       |> List.of_seq
     in
-    (if context.is_component db attr then
+    (if context.is_component db (forward_attr_of_reverse_ref context attr) then
        match pulled with
        | [] -> []
        | value :: _ -> [ pull_key_of_attr attr, value ]
@@ -406,16 +413,16 @@ and pull_selector_attrs ?visitor ~root_id ~root_reexpanded context db visited co
        | [] -> []
        | values -> [ pull_key_of_attr attr, Pulled_many (take default_pull_limit values) ])
   | Pull_reverse_ref_default (attr, selector, default) ->
-    visit_pull visitor (PullVisitReverse (attr, entity.id));
+    visit_pull visitor (PullVisitReverse (forward_attr_of_reverse_ref context attr, entity.id));
     let pulled =
-      context.datoms_by_avet_ref db attr entity.id
+      context.datoms_by_avet_ref db (forward_attr_of_reverse_ref context attr) entity.id
       |> Seq.filter_map
            (fun d ->
              pull_entity_by_id_visited ?visitor ~root_id ~root_reexpanded context db visited selector selector d.e)
       |> Seq.map (fun entity -> Pulled_entity entity)
       |> List.of_seq
     in
-    (if context.is_component db attr then
+    (if context.is_component db (forward_attr_of_reverse_ref context attr) then
        match pulled with
        | [] -> [ pull_key_of_attr attr, Pulled_scalar default ]
        | value :: _ -> [ pull_key_of_attr attr, value ]
@@ -424,16 +431,16 @@ and pull_selector_attrs ?visitor ~root_id ~root_reexpanded context db visited co
        | [] -> [ pull_key_of_attr attr, Pulled_scalar default ]
        | values -> [ pull_key_of_attr attr, Pulled_many (take default_pull_limit values) ])
   | Pull_reverse_ref_limit (attr, selector, limit) ->
-    visit_pull visitor (PullVisitReverse (attr, entity.id));
+    visit_pull visitor (PullVisitReverse (forward_attr_of_reverse_ref context attr, entity.id));
     let pulled =
-      context.datoms_by_avet_ref db attr entity.id
+      context.datoms_by_avet_ref db (forward_attr_of_reverse_ref context attr) entity.id
       |> Seq.filter_map
            (fun d ->
              pull_entity_by_id_visited ?visitor ~root_id ~root_reexpanded context db visited selector selector d.e)
       |> Seq.map (fun entity -> Pulled_entity entity)
       |> List.of_seq
     in
-    (if context.is_component db attr then
+    (if context.is_component db (forward_attr_of_reverse_ref context attr) then
        match pulled with
        | [] -> []
        | value :: _ -> [ pull_key_of_attr attr, value ]
@@ -442,16 +449,16 @@ and pull_selector_attrs ?visitor ~root_id ~root_reexpanded context db visited co
        | [] -> []
        | values -> [ pull_key_of_attr attr, Pulled_many (take limit values) ])
   | Pull_reverse_ref_unlimited (attr, selector) ->
-    visit_pull visitor (PullVisitReverse (attr, entity.id));
+    visit_pull visitor (PullVisitReverse (forward_attr_of_reverse_ref context attr, entity.id));
     let pulled =
-      context.datoms_by_avet_ref db attr entity.id
+      context.datoms_by_avet_ref db (forward_attr_of_reverse_ref context attr) entity.id
       |> Seq.filter_map
            (fun d ->
              pull_entity_by_id_visited ?visitor ~root_id ~root_reexpanded context db visited selector selector d.e)
       |> Seq.map (fun entity -> Pulled_entity entity)
       |> List.of_seq
     in
-    (if context.is_component db attr then
+    (if context.is_component db (forward_attr_of_reverse_ref context attr) then
        match pulled with
        | [] -> []
        | value :: _ -> [ pull_key_of_attr attr, value ]
@@ -460,9 +467,9 @@ and pull_selector_attrs ?visitor ~root_id ~root_reexpanded context db visited co
        | [] -> []
        | values -> [ pull_key_of_attr attr, Pulled_many values ])
   | Pull_reverse_ref_xform (attr, selector, f) ->
-    visit_pull visitor (PullVisitReverse (attr, entity.id));
+    visit_pull visitor (PullVisitReverse (forward_attr_of_reverse_ref context attr, entity.id));
     let pulled =
-      context.datoms_by_avet_ref db attr entity.id
+      context.datoms_by_avet_ref db (forward_attr_of_reverse_ref context attr) entity.id
       |> Seq.filter_map
            (fun d ->
              pull_entity_by_id_visited ?visitor ~root_id ~root_reexpanded context db visited selector selector d.e)
@@ -470,7 +477,7 @@ and pull_selector_attrs ?visitor ~root_id ~root_reexpanded context db visited co
       |> List.of_seq
     in
     let pulled =
-      if context.is_component db attr then
+      if context.is_component db (forward_attr_of_reverse_ref context attr) then
         match pulled with
         | [] -> Pulled_scalar Nil
         | value :: _ -> value

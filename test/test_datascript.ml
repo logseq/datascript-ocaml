@@ -1126,7 +1126,8 @@ let test_tuple_attrs_track_source_attrs () =
   in
   assert_equal_triples
     "tuple attrs update when source attrs change or disappear"
-    [ 1, "a", String "A2"; 1, "a+b", Tuple [ Some (String "A2"); None ] ]
+    (* the absent b component is nil upstream; holes canonicalize to Some Nil *)
+    [ 1, "a", String "A2"; 1, "a+b", Tuple [ Some (String "A2"); Some Nil ] ]
     (datoms db Eavt ())
 
 let test_tuple_attrs_reject_direct_writes () =
@@ -1759,8 +1760,9 @@ let test_value_tempid_cleared_by_lookup_ref_e_form () =
 
 let test_value_tempid_cleared_by_entity_map_materialization () =
   (* an entity map with a tempid :db/id materializes the bound eid, clearing
-     the same tempid used as a ref value. "t" allocates 6: tempid allocation
-     starts above the tx's max explicit eid *)
+     the same tempid used as a ref value. upstream allocates tempids in
+     first-mention order with no explicit-eid pre-scan, so "t" allocates 1
+     (verified against the published datascript js build). *)
   let db =
     empty_db ~schema:[ "friend", ref_attr ] ()
     |> db_with
@@ -1773,7 +1775,7 @@ let test_value_tempid_cleared_by_entity_map_materialization () =
   in
   assert_equal_triples
     "entity map materialization clears the value tempid bound to its eid"
-    [ 5, "friend", Ref 6; 6, "name", String "Ivan" ]
+    [ 1, "name", String "Ivan"; 5, "friend", Ref 1 ]
     (datoms db Eavt ())
 
 let test_value_tempid_materializing_other_eid_still_rejected () =
@@ -3234,18 +3236,22 @@ let test_edn_reader_parses_transaction_and_schema_strings () =
         {:db/id 3 :friend 1}
         [:db/add 4 :created-at :db/current-tx]]"
   in
+  (* upstream (verified against the published datascript js build) allocates
+     negative tempids in first-mention order with no explicit-eid pre-scan:
+     -1 -> 1 and -2 -> 2, so the explicit :db/id 3 friend reference to entity
+     1 points at Ivan. *)
   assert_equal_triples
     "db_with_string resolves scalar EDN values for ref attrs"
-    [ 3, "friend", Ref 1
+    [ 1, "friend", Ref 2
+    ; 1, "name", String "Ivan"
+    ; 2, "name", String "Petr"
+    ; 3, "friend", Ref 1
     ; 4, "created-at", Ref (tx0 + 1)
-    ; 5, "friend", Ref 6
-    ; 5, "name", String "Ivan"
-    ; 6, "name", String "Petr"
     ]
     (datoms ref_report.db_after Eavt ());
   assert_equal_tempids
     "db_with_string reports tempids from scalar EDN ref values"
-    [ "db/current-tx", tx0 + 1; "-1", 5; "-2", 6 ]
+    [ "db/current-tx", tx0 + 1; "-1", 1; "-2", 2 ]
     ref_report.tempids;
   let tx_alias_report =
     transact_string
@@ -3358,13 +3364,15 @@ let test_edn_reader_parses_transaction_and_schema_strings () =
            #:person{:db/id 1
                     :profile [:person/email \"existing@example.com\"]}]"
   in
+  (* upstream (verified against the published datascript js build): the nested
+     entity map allocates entity 2 in mention order, the explicit :db/id 2 map
+     then merges into it and its email replaces the nested one, so the lookup
+     ref resolves to the same entity and no separate entity 3 exists. *)
   assert_equal_triples
     "db_with_string parses EDN namespaced maps in transactions"
     [ 1, "person/name", String "Ivan"
     ; 1, "person/profile", Ref 2
-    ; 1, "person/profile", Ref 3
     ; 2, "person/email", String "existing@example.com"
-    ; 3, "person/email", String "new@example.com"
     ]
     (datoms namespaced_map_db Eavt ());
   let special_float_db =
@@ -13302,9 +13310,13 @@ let test_q_count_distinct_aggregate () =
         ]
     }
   in
+  (* upstream dedups aggregate input rows on the projected vars when the
+     query has no :with (see the "Wrong grouping without :with" case in
+     upstream query_aggregates.cljc), so the duplicate (red, 3) row collapses
+     and count is 2, not 3. *)
   assert_equal_query
     "q count-distinct aggregates unique values within each group"
-    [ [ Result_value (String "red"); Result_value (Int64 3L); Result_value (Int64 2L) ] ]
+    [ [ Result_value (String "red"); Result_value (Int64 2L); Result_value (Int64 2L) ] ]
     (q db query)
 
 let test_q_distinct_aggregate () =
@@ -15288,9 +15300,11 @@ let test_parse_pull_pattern_expands_reverse_refs () =
   match pull db pattern (Entity_id 1) with
   | None -> failwith "expected parsed reverse pull pattern to find entity"
   | Some entity ->
+    (* upstream keys reverse pull results with the reverse attr as written
+       (e.g. {:_father [...]} in upstream pull_api.cljc tests) *)
     assert_equal_pulled_attrs
       "parse_pull_pattern parses reverse ref map specs"
-      [ kw "father", Pulled_many
+      [ kw "_father", Pulled_many
           [ Pulled_entity { pulled_id = 2; pulled_attrs = [ Keyword "name", Pulled_scalar (String "David") ] } ]
       ]
       entity
