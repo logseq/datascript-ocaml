@@ -838,14 +838,14 @@ let apply_tx context tx_ops db =
           in
           e, v, datoms, max_eid, tempids, tx_data
         | entity_ref ->
-          let e, max_eid, tempids = resolve_entity_ref context.resolve_context db datoms tx max_eid tempids entity_ref in
-          (* The entity position of an add is mentioned before its value.
-             Reserve an explicit id at that point, without reintroducing the
-             old transaction-wide pre-scan: tempids in earlier ops still
-             allocate first, while value-position tempids in this op allocate
-             after this entity id. *)
-          let max_eid = explicit_entity_position max_eid entity_ref in
+          (* upstream resolves ref-value tempids before the op's own entity
+             position produces any allocation effect: on an empty db,
+             [:db/add 1 :friend -3] binds -3 to 1 itself, merging the two.
+             so the value resolves before the entity ref and before the
+             explicit-id advance. *)
           let v, max_eid, tempids = resolve_value_for_attr ~value_tempids context.resolve_context db a datoms tx max_eid tempids v in
+          let e, max_eid, tempids = resolve_entity_ref context.resolve_context db datoms tx max_eid tempids entity_ref in
+          let max_eid = explicit_entity_position max_eid entity_ref in
           e, v, datoms, max_eid, tempids, tx_data
       in
       let d = context.datom ~tx ~e ~a ~v () in
@@ -1836,8 +1836,10 @@ let apply_tx context tx_ops db =
       in
       let build_add (facts_rev, max_eid, tempids) = function
         | Add (Entity_id entity_id, attr, value) ->
-          let max_eid = explicit_entity_position max_eid (Entity_id entity_id) in
+          (* upstream order: ref-value tempids resolve before the explicit
+             entity id advances max-eid — see the slow path note *)
           let value, max_eid, tempids = resolve_fast_value_for_attr attr value max_eid tempids in
+          let max_eid = explicit_entity_position max_eid (Entity_id entity_id) in
           let fact = context.datom ~tx ~e:entity_id ~a:attr ~v:value () in
           emit_add fact;
           Some

@@ -1701,13 +1701,29 @@ let test_tempids_are_rejected_in_non_add_ops () =
     (fun () -> ignore (db_with [ CompareAndSet (Temp_id "x", "name", None, String "Petr") ] db))
 
 let test_value_only_tempids_are_rejected () =
+  (* upstream: the check is eid-based. the value tempid resolves before the
+     explicit entity advance and merges into it, so its eid is materialized
+     and no error fires — verified: [:db/add 1 :friend -3] alone on an empty
+     db succeeds upstream with [1 :friend 1]. the error only fires when the
+     tempid's allocated entity never materializes, e.g. with a high explicit
+     id: [:db/add 5 :friend -3] errors upstream. *)
+  (match
+     try
+       ignore
+         (empty_db ~schema:[ "friend", ref_attr ] ()
+          |> db_with [ Add (Entity_id 1, "friend", Ref_to (Temp_id "missing")) ]);
+       `no_error
+     with Invalid_argument _ -> `error
+   with
+   | `no_error -> ()
+   | `error -> failwith "merged value-only tempid must not error (upstream-verified)");
   assert_raises_invalid_arg_message
     "tempids used only as ref values are rejected like upstream"
     "Tempids used only as value in transaction: (missing)"
     (fun () ->
       ignore
         (empty_db ~schema:[ "friend", ref_attr ] ()
-         |> db_with [ Add (Entity_id 1, "friend", Ref_to (Temp_id "missing")) ]));
+         |> db_with [ Add (Entity_id 5, "friend", Ref_to (Temp_id "missing")) ]));
   let report =
     transact
       (empty_db ~schema:[ "friend", ref_attr ] ())
@@ -1715,13 +1731,17 @@ let test_value_only_tempids_are_rejected () =
       ; Add (Temp_id "friend", "name", String "Petr")
       ]
   in
+  (* upstream resolves the value-position tempid before the op's own entity
+     position advances max-eid: on an empty db it allocates 1 and merges with
+     the explicit entity — verified against upstream datascript with a ref
+     schema: [[:db/add 1 :friend -3] [:db/add -3 :name "Petr"]] binds -3 to 1 *)
   assert_equal_triples
-    "tempids used as both value and entity resolve normally"
-    [ 1, "friend", Ref 2; 2, "name", String "Petr" ]
+    "value tempid resolves before the entity position advance and merges"
+    [ 1, "friend", Ref 1; 1, "name", String "Petr" ]
     (datoms report.db_after Eavt ());
   assert_equal_tempids
-    "value tempid should be reported when it is also used as an entity"
-    [ "db/current-tx", tx0 + 1; "friend", 2 ]
+    "value tempid binds to the merged entity id"
+    [ "db/current-tx", tx0 + 1; "friend", 1 ]
     report.tempids
 
 let test_value_tempid_cleared_by_upsert_redundant () =
@@ -17423,9 +17443,12 @@ let test_schema_validation_rejects_invalid_specs () =
     (fun () -> ignore (with_schema (empty_db ()) [ "profile", component_without_ref ]))
 
 let test_ref_schema_rejects_non_ref_values () =
+  (* strings are tempids upstream, not plain values: [:db/add 1 :friend
+     "Petr"] upstream resolves "Petr" as a tempid and succeeds, so the
+     non-ref rejection must use values that are never tempids — keywords *)
   assert_raises_invalid_arg
     "Add rejects non-ref values for RefType attrs"
-    (fun () -> ignore (empty_db ~schema:[ "friend", ref_attr ] () |> db_with [ Add (Entity_id 1, "friend", String "Petr") ]));
+    (fun () -> ignore (empty_db ~schema:[ "friend", ref_attr ] () |> db_with [ Add (Entity_id 1, "friend", Keyword "Petr") ]));
   assert_raises_invalid_arg
     "entity maps reject non-ref values for RefType attrs"
     (fun () ->
@@ -17434,7 +17457,7 @@ let test_ref_schema_rejects_non_ref_values () =
          |> db_with
               [ Entity
                   { db_id = Some (Entity_id 1)
-                  ; attrs = [ "friend", One_value (String "Petr") ]
+                  ; attrs = [ "friend", One_value (Keyword "Petr") ]
                   }
               ]));
   assert_equal_triples
