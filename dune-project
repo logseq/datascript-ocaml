@@ -37,10 +37,3 @@
   melange
   (melange-transit-melange (= 0.1.2))))
 
-(package
- (name datascript-ocaml-lg)
- (synopsis "Typed LG application APIs for DataScript")
- (depends
-  (ocaml (>= 5.1.1))
-  datascript_ocaml
-  lg))
