@@ -200,7 +200,7 @@ let rec value_to_transit = function
   | Symbol value -> Transit.Symbol value
   | Bool value -> Transit.Bool value
   | Keyword value -> Transit.Keyword value
-  | Uuid value -> Transit.Uuid value
+  | Uuid value -> Transit.Tagged ("datascript/uuid", Transit.String value)
   | Instant value -> Transit.Date value
   | Regex value -> Transit.Tagged ("regex", Transit.String value)
   | Ref entity_id -> Transit.Int entity_id
@@ -230,7 +230,7 @@ let rec value_of_transit = function
   | Big_decimal value -> Float (float_of_string value)
   | Big_int value -> Int64 (Int64.of_string value)
   | Date value -> Instant value
-  | Uuid value -> Uuid (Util.uuid_canonicalize value)
+  | Uuid value -> Uuid value
   | Uri value -> String value
   | Keyword value -> Keyword value
   | Symbol value -> Symbol value
@@ -238,7 +238,8 @@ let rec value_of_transit = function
   | Map entries -> Map (List.map (fun (key, value) -> (value_of_transit key, value_of_transit value)) entries)
   | Set values -> Set (List.map value_of_transit values)
   | List values -> List (List.map value_of_transit values)
-  | Tagged ("u", Transit.String value) -> Uuid (Util.uuid_canonicalize value)
+  | Tagged ("datascript/uuid", Transit.String value) -> Uuid value
+  | Tagged ("u", Transit.String value) -> Uuid value
   | Tagged ("m", Transit.Int value) -> Instant (Int64.of_int value)
   | Tagged ("m", Transit.Int64 value) -> Instant value
   | Tagged ("regex", Transit.String value) -> Regex value
@@ -488,7 +489,7 @@ let rec value_of_raw (v : Raw.t) : Ds.value =
   | JSONObject _ ->
     if Raw.is_keyword Raw.transit_module v then Keyword (keyword_name_of (Raw.to_string v))
     else if Raw.is_symbol Raw.transit_module v then Symbol (Raw.to_string v)
-    else if Raw.is_uuid Raw.transit_module v then Uuid (Util.uuid_canonicalize (Raw.to_string v))
+    else if Raw.is_uuid Raw.transit_module v then Uuid (Raw.to_string v)
     else if Raw.is_big_int Raw.transit_module v then Int64 (Int64.of_string (Raw.to_string (Raw.rep v)))
     else if Raw.is_big_decimal Raw.transit_module v then Float (float_of_string (Raw.to_string (Raw.rep v)))
     else if Raw.is_binary Raw.transit_module v then String (raw_uint8_string v)
@@ -525,7 +526,7 @@ and raw_tagged_value v =
   match Raw.tag v with
   | "u" ->
     (match Js.Json.classify (Obj.magic (Raw.rep v)) with
-     | JSONString text -> Uuid (Util.uuid_canonicalize text)
+     | JSONString text -> Uuid text
      | _ -> invalid_arg "Transit uuid tag expects a string rep")
   | "m" ->
     (match int_of_raw_opt (Raw.rep v) with
