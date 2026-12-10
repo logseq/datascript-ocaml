@@ -18020,6 +18020,46 @@ let test_two_map_upsert_conflicts () =
       Printf.printf "%s ok\n" label)
     [ "two-map conflict fast", ops_b; "two-map conflict slow", ops_b @ forcer ]
 
+
+let test_upsert_merge_waste_allocation () =
+  (* regression: when a tempid is first bound by a non-identity add and a
+     later add in the same group upsert-hits an existing entity, the slow
+     path allocates a provisional id and discards it in the merge — the
+     waste shifts every later allocation. the fast path must reproduce
+     the same observable allocation (it does so by bailing to the slow
+     path, since its atomic group resolution cannot model the waste) *)
+  let schema =
+    [ "ident", unique_identity
+    ; "nick", { many with cardinality = One }
+    ; "typed", { many with cardinality = One; value_type = Some StringType } ]
+  in
+  let db0 =
+    (transact (empty_db ~schema ()) [ Entity { db_id = None; attrs = [ "ident", One_value (String "id1") ] } ]).db_after
+  in
+  let ops =
+    [ Add (Temp_id "t1", "nick", String "x")
+    ; Add (Temp_id "t1", "ident", String "id1")
+    ; Entity { db_id = Some (Temp_id "t2"); attrs = [ "nick", One_value (String "y") ] } ]
+  in
+  let forcer = [ Entity { db_id = Some (Temp_id "zz"); attrs = [ "typed", One_value (String "f") ] } ] in
+  let outcome ops =
+    let report = transact db0 ops in
+    let facts =
+      datoms report.db_after Eavt ()
+      |> List.filter (fun d -> d.a <> "typed")
+      |> List.map (fun d -> d.e, d.a, d.v)
+      |> List.sort compare
+    in
+    facts, List.sort compare (List.filter (fun (k, _) -> k <> "zz" && k <> "db/current-tx") report.tempids)
+  in
+  let fast_facts, fast_tempids = outcome ops in
+  let slow_facts, slow_tempids = outcome (ops @ forcer) in
+  assert (fast_facts = slow_facts);
+  assert (fast_tempids = slow_tempids);
+  (* and the merge itself materialized: t1 resolves onto the existing entity *)
+  assert (List.assoc "t1" fast_tempids = 1);
+  Printf.printf "upsert merge waste allocation ok\n"
+
 let () =
   test_datom_defaults ();
   test_empty_db ();
@@ -18406,6 +18446,7 @@ let () =
   test_schema_transactions_install_no_history ();
   test_schema_transactions_install_doc ();
   test_tempid_allocation_order ();
+  test_upsert_merge_waste_allocation ();
   test_two_map_upsert_conflicts ();
   test_forward_upsert_merge ();
   test_fast_slow_deep ();
