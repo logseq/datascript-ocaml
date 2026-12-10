@@ -545,7 +545,7 @@ let datom_of_raw (v : Raw.t) : Ds.datom =
     let e = int_of_raw "datom entity" items.(0) in
     let attr = items.(1) in
     let a =
-      if Raw.is_keyword attr then keyword_name_of (Raw.to_string attr)
+      if Raw.is_keyword Raw.transit_module attr then keyword_name_of (Raw.to_string attr)
       else invalid_arg "datom attr must be a Transit keyword"
     in
     let tx = int_of_raw "datom tx" items.(3) in
