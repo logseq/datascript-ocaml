@@ -1735,7 +1735,15 @@ let apply_tx context tx_ops db =
          mention order, while upstream — and the slow path — allocate in
          tx-op order. the tempids map is observable in the tx report, so
          allocation must follow first-mention order across the tx *)
-      let resolve_tempid_add_group max_eid tempids tempid attrs =
+      (* first_op_hit: when the add op that triggered this resolution
+         itself carries a unique-identity attr hitting an existing entity,
+         the slow path direct-binds the tempid at that very op — no
+         provisional allocation, no merge. any other shape means the slow
+         path allocates provisionally first and merges (discarding the
+         id) when a later op in the group hits — the fast path's atomic
+         group resolution cannot reproduce that discarded id, and the
+         waste shifts every later allocation, so it must bail instead *)
+      let resolve_tempid_add_group max_eid tempids tempid attrs first_op_hit =
         let resolved_attrs, max_eid, tempids = resolve_tempid_add_attrs max_eid tempids attrs in
         if duplicate_cardinality_one resolved_attrs then
           None
@@ -1745,6 +1753,14 @@ let apply_tx context tx_ops db =
            | Some target ->
              let existing_tempid = tempid_map_find tempids tempid in
              (match target, existing_tempid with
+              | Some target_e, None ->
+                (match first_op_hit with
+                 | Some hit_e when hit_e = target_e ->
+                   mark_materialized target_e;
+                   Some
+                     ( context.resolve_context.max_eid_with_entity_id max_eid target_e
+                     , remember_fast_tempid tempids tempid target_e )
+                 | _ -> None)
               | Some target_e, Some old_e when old_e <> target_e && old_e > db.max_eid ->
                 (* the tempid was provisionally allocated mid-tx and now
                    upserts onto an existing entity: upstream and the slow
@@ -1928,7 +1944,14 @@ let apply_tx context tx_ops db =
               (match Hashtbl.find_opt tempid_add_group_tbl tempid with
                | None -> None
                | Some group_attrs ->
-                 (match resolve_tempid_add_group max_eid tempids tempid group_attrs with
+                 let first_op_hit =
+                   if context.is_unique_identity db attr then
+                     let resolved, _, _ = resolve_fast_value_for_attr attr value max_eid tempids in
+                     context.existing_unique_entity db attr resolved
+                   else
+                     None
+                 in
+                 (match resolve_tempid_add_group max_eid tempids tempid group_attrs first_op_hit with
                   | None -> None
                   | Some (max_eid, tempids) ->
                     (match tempid_map_find tempids tempid with
