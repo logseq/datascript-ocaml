@@ -287,6 +287,7 @@ let uuid_halves uuid =
    canonical form for any input, so a uuid value read back from storage
    is always canonical; applying the same transform at construction
    keeps in-memory and materialized values identical. *)
+
 let uuid_canonicalize uuid =
   let hex_opt ch =
     match ch with

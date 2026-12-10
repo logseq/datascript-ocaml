@@ -3039,8 +3039,64 @@ let test_all_existing_logseq_graph_datoms_support_query_and_transact () =
     | [] -> prerr_endline "Skipping all-graph Logseq datom smoke: no local graphs found"
     | db_paths -> List.iter assert_logseq_datoms_query_and_transact db_paths
 
+
+(* Non-canonical uuid values (invalid format or uppercase) must survive the
+   storage round-trip byte-for-byte. transit-js canonicalizes uuids at
+   construction, so encoding them as transit uuids corrupts the keys the tree
+   structure was built with and breaks slice-based avet navigation. *)
+let test_sqlite_storage_noncanonical_uuid_values_survive_verbatim () =
+  if not (sqlite3_available ()) then
+    prerr_endline "Skipping SQLite non-canonical uuid test: sqlite3 is not available"
+  else begin
+    let invalid = "u1" in
+    let uppercase = "AAAA0000-1111-4111-8111-111111111111" in
+    if Datascript_sqlite_codec.value_of_transit (Datascript_sqlite_codec.value_to_transit (Uuid invalid))
+       <> Uuid invalid
+    then failf "codec should round-trip invalid uuid %S verbatim" invalid;
+    if Datascript_sqlite_codec.value_of_transit (Datascript_sqlite_codec.value_to_transit (Uuid uppercase))
+       <> Uuid uppercase
+    then failf "codec should round-trip uppercase uuid %S verbatim" uppercase;
+    with_temp_db (fun db_path ->
+      let storage = Sqlite_storage.storage db_path in
+      let schema = [ "block/uuid", unique_identity ] in
+      let conn = create_conn ~schema ~storage () in
+      let uuids =
+        [ "00000002-0000-4000-8000-000000000002"
+        ; invalid
+        ; "b8db08fc-4ee4-493f-aa42-ba81e0cb7f66"
+        ; "765585e1-512b-4833-a2c3-81d0c8428233"
+        ; "66f657a9-7fe5-47ba-80d8-7cd1e6fd215e"
+        ; "8c779e6e-fc8d-4063-9e8c-e4434d11c45b"
+        ; uppercase
+        ; "a5ad0d5f-1111-4111-8111-111111111111"
+        ]
+      in
+      List.iteri
+        (fun index uuid ->
+          ignore (transact_conn conn [ Add (Entity_id (index + 1), "block/uuid", Uuid uuid) ]))
+        uuids;
+      let restored =
+        match restore_conn storage with
+        | Some conn -> conn
+        | None -> failwith "SQLite storage should restore a connection after persisted transactions"
+      in
+      List.iter
+        (fun uuid ->
+          (match entid (conn_db restored) "block/uuid" (Uuid uuid) with
+           | Some _ -> ()
+           | None -> failf "restored conn should resolve uuid %S through avet" uuid);
+          let values =
+            datoms (conn_db restored) Avet ~a:"block/uuid" ()
+            |> List.filter_map (fun d -> if d.v = Uuid uuid then Some d.v else None)
+          in
+          if values = [] then
+            failf "restored avet should contain the verbatim uuid value %S" uuid)
+        uuids)
+  end
+
 let () =
   Random.self_init ();
+  test_sqlite_storage_noncanonical_uuid_values_survive_verbatim ();
   test_sqlite_storage_validates_db_attribute_transactions ();
   test_sqlite_storage_random_property_txs ();
   test_sqlite_storage_round_trips_ocaml_payloads ();
