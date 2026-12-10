@@ -655,13 +655,17 @@ let apply_tx context tx_ops db =
      materialized_eids are mutable transaction-local bookkeeping: a failed
      op's partial resolutions must not survive the rollback, or validation
      would reject the transaction for eids only the discarded attempt
-     allocated *)
-  let snapshot_tempid_bookkeeping () = Hashtbl.copy value_tempids, Hashtbl.copy materialized_eids in
-  let restore_tempid_bookkeeping (saved_value_tempids, saved_materialized) =
-    Hashtbl.reset value_tempids;
-    Hashtbl.iter (Hashtbl.replace value_tempids) saved_value_tempids;
-    Hashtbl.reset materialized_eids;
-    Hashtbl.iter (Hashtbl.replace materialized_eids) saved_materialized
+     allocated. entries keyed at or below the rolled-back max-eid describe
+     pre-existing or already-committed entities; the deferred op recreates
+     them identically when it replays, so only the rewound allocation range
+     must be dropped — and only when a deferral actually happens, never per
+     operation *)
+  let rollback_tempid_bookkeeping max_eid =
+    let stale_eids table =
+      Hashtbl.fold (fun eid _ acc -> if eid > max_eid then eid :: acc else acc) table []
+    in
+    List.iter (Hashtbl.remove value_tempids) (stale_eids value_tempids);
+    List.iter (Hashtbl.remove materialized_eids) (stale_eids materialized_eids)
   in
   let advance_max_eid_for_tx_data max_eid datom_tx_data =
     List.fold_left
@@ -1973,7 +1977,6 @@ let apply_tx context tx_ops db =
     in
     List.fold_left
       (fun state tx_op ->
-        let saved = snapshot_tempid_bookkeeping () in
         try
           let state = apply_op state tx_op in
           let datoms, _, _, _ = state in
@@ -1982,9 +1985,9 @@ let apply_tx context tx_ops db =
         with Unresolved_lookup_ref (attr, value) ->
           (* The lookup ref target may be defined by a later op in this tx:
              queue the op and retry it once more datoms accumulate. *)
-          restore_tempid_bookkeeping saved;
-          deferred_ops := (tx_op, attr, value) :: !deferred_ops;
           let datoms, max_eid, tempids, tx_data = state in
+          rollback_tempid_bookkeeping max_eid;
+          deferred_ops := (tx_op, attr, value) :: !deferred_ops;
           datoms, reserve_deferred_entity_position max_eid tx_op, tempids, tx_data)
       state
       tx_ops
@@ -1999,7 +2002,6 @@ let apply_tx context tx_ops db =
       let state =
         List.fold_left
           (fun state (tx_op, _, _) ->
-            let saved = snapshot_tempid_bookkeeping () in
             try
               let state = apply_op state tx_op in
               let datoms, _, _, _ = state in
@@ -2007,7 +2009,8 @@ let apply_tx context tx_ops db =
               progressed := true;
               state
             with Unresolved_lookup_ref (attr', value') ->
-              restore_tempid_bookkeeping saved;
+              let _, max_eid, _, _ = state in
+              rollback_tempid_bookkeeping max_eid;
               deferred_ops := (tx_op, attr', value') :: !deferred_ops;
               state)
           state
