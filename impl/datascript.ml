@@ -946,7 +946,11 @@ let transact ?(tx_meta = []) db tx_ops =
   let db_after = persist_transact_tail ~tx_meta report.db_after report.tx_data in
   { report with db_after }
 
-let with_tx ?tx_meta db tx_ops = transact ?tx_meta db tx_ops
+(* upstream with/db-with are pure trial transactions: no tail persistence,
+   no compaction. Persisting a trial tx writes datoms the conn never committed
+   and can trigger a full store of the trial db, after which the real commit
+   rewrites every index node (its lineage never saw the trial's addresses). *)
+let with_tx ?tx_meta db tx_ops = transact_report ?tx_meta db tx_ops
 
 let transact_conn ?(tx_meta = []) conn tx_data =
   let context : Conn.transact_context =
@@ -1190,7 +1194,7 @@ let transact_string ?tx_meta db input =
   transact ?tx_meta db (parse_tx_data_string input)
 
 let with_tx_string ?tx_meta db input =
-  transact_string ?tx_meta db input
+  with_tx ?tx_meta db (parse_tx_data_string input)
 
 let transact_conn_string ?tx_meta conn input =
   transact_conn ?tx_meta conn (parse_tx_data_string input)
