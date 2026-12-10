@@ -200,7 +200,9 @@ let rec value_to_transit = function
   | Symbol value -> Transit.Symbol value
   | Bool value -> Transit.Bool value
   | Keyword value -> Transit.Keyword value
-  | Uuid value -> Transit.Tagged ("datascript/uuid", Transit.String value)
+  | Uuid value ->
+      if Util.uuid_is_canonical value then Transit.Uuid value
+      else Transit.Tagged ("datascript/uuid", Transit.String value)
   | Instant value -> Transit.Date value
   | Regex value -> Transit.Tagged ("regex", Transit.String value)
   | Ref entity_id -> Transit.Int entity_id

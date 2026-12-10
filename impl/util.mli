@@ -12,6 +12,7 @@ val first_nonzero : int list -> int
 val compare_datom : index -> datom -> datom -> int
 val normalize_value : value -> value
 val normalize_datom_value : datom -> datom
+val uuid_is_canonical : string -> bool
 val uuid_canonicalize : string -> string
 (** transit-js UUIDfromString semantics applied to the string form:
     strip dashes, parse 16 hex pairs leniently (non-hex pairs become

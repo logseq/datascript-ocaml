@@ -287,6 +287,34 @@ let uuid_halves uuid =
    canonical form for any input, so a uuid value read back from storage
    is always canonical; applying the same transform at construction
    keeps in-memory and materialized values identical. *)
+
+let uuid_is_canonical uuid =
+  let is_hex ch =
+    match ch with
+    | '0' .. '9' | 'a' .. 'f' -> true
+    | _ -> false
+  in
+  let groups = [ 8; 4; 4; 4; 12 ] in
+  let rec check pos groups =
+    match groups with
+    | [] -> pos = String.length uuid
+    | size :: rest ->
+      if pos + size > String.length uuid then false
+      else
+        let rec all_hex index =
+          index >= pos + size || (is_hex uuid.[index] && all_hex (index + 1))
+        in
+        if not (all_hex pos) then false
+        else
+          let next = pos + size in
+          (match rest with
+           | [] -> next = String.length uuid
+           | _ ->
+             if next >= String.length uuid || not (Char.equal uuid.[next] '-') then false
+             else check (next + 1) rest)
+  in
+  check 0 groups
+
 let uuid_canonicalize uuid =
   let hex_opt ch =
     match ch with
