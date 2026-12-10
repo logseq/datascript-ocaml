@@ -248,7 +248,7 @@ let ref_attr_for_value_resolution context db attr =
   else
     None
 
-let resolve_value_for_attr ?value_tempids context db attr datoms tx max_eid tempids value =
+let resolve_value_for_attr ?value_tempids ?vt_journal context db attr datoms tx max_eid tempids value =
   match ref_attr_for_value_resolution context db attr, entity_ref_of_ref_attr_value value with
   | Some _, Some entity_ref ->
     (match value with
@@ -261,6 +261,9 @@ let resolve_value_for_attr ?value_tempids context db attr datoms tx max_eid temp
        (* upstream ::value-tempids is keyed by the resolved eid: a
           value-position tempid is cleared when that eid materializes as
           :e of an added or redundant datom *)
+       (match vt_journal with
+        | Some journal -> journal := (entity_id, Hashtbl.find_opt value_tempids entity_id) :: !journal
+        | None -> ());
        Hashtbl.replace value_tempids entity_id tempid
      | _ -> ());
     Ref entity_id, max_eid, tempids
@@ -337,12 +340,12 @@ and value_of_entity_ref = function
   | Lookup_ref (attr, value) -> Vector [ Keyword attr; value ]
   | CurrentTx -> Keyword "db/current-tx"
 
-let resolve_tx_value_for_attr ?value_tempids context db attr datoms tx max_eid tempids = function
+let resolve_tx_value_for_attr ?value_tempids ?vt_journal context db attr datoms tx max_eid tempids = function
   | One_value ((List values | Vector values) as value) when attr_expands_collection context db attr && not (ref_lookup_collection_value context db value) ->
     let values, max_eid, tempids =
       List.fold_left
         (fun (values, max_eid, tempids) value ->
-          let value, max_eid, tempids = resolve_value_for_attr ?value_tempids context db attr datoms tx max_eid tempids value in
+          let value, max_eid, tempids = resolve_value_for_attr ?value_tempids ?vt_journal context db attr datoms tx max_eid tempids value in
           value :: values, max_eid, tempids)
         ([], max_eid, tempids)
         values
@@ -352,20 +355,20 @@ let resolve_tx_value_for_attr ?value_tempids context db attr datoms tx max_eid t
     let values, max_eid, tempids =
       List.fold_left
         (fun (values, max_eid, tempids) value ->
-          let value, max_eid, tempids = resolve_value_for_attr ?value_tempids context db attr datoms tx max_eid tempids value in
+          let value, max_eid, tempids = resolve_value_for_attr ?value_tempids ?vt_journal context db attr datoms tx max_eid tempids value in
           value :: values, max_eid, tempids)
         ([], max_eid, tempids)
         values
     in
     Many_values (List.rev values), max_eid, tempids
   | One_value value ->
-    let value, max_eid, tempids = resolve_value_for_attr ?value_tempids context db attr datoms tx max_eid tempids value in
+    let value, max_eid, tempids = resolve_value_for_attr ?value_tempids ?vt_journal context db attr datoms tx max_eid tempids value in
     One_value value, max_eid, tempids
   | Many_values values ->
     let values, max_eid, tempids =
       List.fold_left
         (fun (values, max_eid, tempids) value ->
-          let value, max_eid, tempids = resolve_value_for_attr ?value_tempids context db attr datoms tx max_eid tempids value in
+          let value, max_eid, tempids = resolve_value_for_attr ?value_tempids ?vt_journal context db attr datoms tx max_eid tempids value in
           value :: values, max_eid, tempids)
         ([], max_eid, tempids)
         values
@@ -374,17 +377,17 @@ let resolve_tx_value_for_attr ?value_tempids context db attr datoms tx max_eid t
   | One_entity entity -> One_entity entity, max_eid, tempids
   | Many_entities entities -> Many_entities entities, max_eid, tempids
 
-let resolve_optional_value_for_attr ?value_tempids context db attr datoms tx max_eid tempids = function
+let resolve_optional_value_for_attr ?value_tempids ?vt_journal context db attr datoms tx max_eid tempids = function
   | Some value ->
-    let value, max_eid, tempids = resolve_value_for_attr ?value_tempids context db attr datoms tx max_eid tempids value in
+    let value, max_eid, tempids = resolve_value_for_attr ?value_tempids ?vt_journal context db attr datoms tx max_eid tempids value in
     Some value, max_eid, tempids
   | None -> None, max_eid, tempids
 
-let resolve_entity_attrs ?value_tempids context db datoms tx max_eid tempids attrs =
+let resolve_entity_attrs ?value_tempids ?vt_journal context db datoms tx max_eid tempids attrs =
   let attrs, max_eid, tempids =
     List.fold_left
       (fun (attrs, max_eid, tempids) (attr, tx_value) ->
-        let tx_value, max_eid, tempids = resolve_tx_value_for_attr ?value_tempids context db attr datoms tx max_eid tempids tx_value in
+        let tx_value, max_eid, tempids = resolve_tx_value_for_attr ?value_tempids ?vt_journal context db attr datoms tx max_eid tempids tx_value in
         (attr, tx_value) :: attrs, max_eid, tempids)
       ([], max_eid, tempids)
       attrs
@@ -650,22 +653,33 @@ let apply_tx context tx_ops db =
      materialized_eids records the tx-redundant side. *)
   let value_tempids : (entity_id, string) Hashtbl.t = Hashtbl.create 8 in
   let materialized_eids : (entity_id, unit) Hashtbl.t = Hashtbl.create 8 in
-  let mark_materialized eid = Hashtbl.replace materialized_eids eid () in
   (* deferral rolls back the immutable state tuple, but value_tempids and
      materialized_eids are mutable transaction-local bookkeeping: a failed
      op's partial resolutions must not survive the rollback, or validation
      would reject the transaction for eids only the discarded attempt
-     allocated. entries keyed at or below the rolled-back max-eid describe
-     pre-existing or already-committed entities; the deferred op recreates
-     them identically when it replays, so only the rewound allocation range
-     must be dropped — and only when a deferral actually happens, never per
-     operation *)
-  let rollback_tempid_bookkeeping max_eid =
-    let stale_eids table =
-      Hashtbl.fold (fun eid _ acc -> if eid > max_eid then eid :: acc else acc) table []
-    in
-    List.iter (Hashtbl.remove value_tempids) (stale_eids value_tempids);
-    List.iter (Hashtbl.remove materialized_eids) (stale_eids materialized_eids)
+     allocated. the journals record every mutation the in-flight op makes;
+     applying them in reverse order restores the exact pre-op state, so the
+     bookkeeping is precise for nested-entity and upsert paths alike and
+     costs nothing for operations that never defer *)
+  let vt_journal : (entity_id * string option) list ref = ref [] in
+  let mat_journal : entity_id list ref = ref [] in
+  let mark_materialized eid =
+    if not (Hashtbl.mem materialized_eids eid) then mat_journal := eid :: !mat_journal;
+    Hashtbl.replace materialized_eids eid ()
+  in
+  let reset_tempid_journals () =
+    vt_journal := [];
+    mat_journal := []
+  in
+  let rollback_tempid_bookkeeping () =
+    List.iter
+      (fun (eid, previous) ->
+        match previous with
+        | Some tempid -> Hashtbl.replace value_tempids eid tempid
+        | None -> Hashtbl.remove value_tempids eid)
+      !vt_journal;
+    List.iter (Hashtbl.remove materialized_eids) !mat_journal;
+    reset_tempid_journals ()
   in
   let advance_max_eid_for_tx_data max_eid datom_tx_data =
     List.fold_left
@@ -848,7 +862,7 @@ let apply_tx context tx_ops db =
       let e, v, datoms, max_eid, tempids, tx_data =
         match e with
         | Temp_id tempid ->
-          let v, max_eid, tempids = resolve_value_for_attr ~value_tempids context.resolve_context db a datoms tx max_eid tempids v in
+          let v, max_eid, tempids = resolve_value_for_attr ~value_tempids ~vt_journal context.resolve_context db a datoms tx max_eid tempids v in
           let e, datoms, max_eid, tempids, tx_data =
             resolve_add_tempid datoms max_eid tempids tx_data tempid a v
           in
@@ -859,7 +873,7 @@ let apply_tx context tx_ops db =
              [:db/add 1 :friend -3] binds -3 to 1 itself, merging the two.
              so the value resolves before the entity ref and before the
              explicit-id advance. *)
-          let v, max_eid, tempids = resolve_value_for_attr ~value_tempids context.resolve_context db a datoms tx max_eid tempids v in
+          let v, max_eid, tempids = resolve_value_for_attr ~value_tempids ~vt_journal context.resolve_context db a datoms tx max_eid tempids v in
           let e, max_eid, tempids = resolve_entity_ref context.resolve_context db datoms tx max_eid tempids entity_ref in
           let max_eid = explicit_entity_position max_eid entity_ref in
           e, v, datoms, max_eid, tempids, tx_data
@@ -874,7 +888,7 @@ let apply_tx context tx_ops db =
       (match e with
        | None -> datoms, max_eid, tempids, tx_data
        | Some e ->
-         let value, max_eid, tempids = resolve_optional_value_for_attr ~value_tempids context.resolve_context db a datoms tx max_eid tempids value in
+         let value, max_eid, tempids = resolve_optional_value_for_attr ~value_tempids ~vt_journal context.resolve_context db a datoms tx max_eid tempids value in
          if a = "db/ident" then note_schema_ident_retraction datoms e value;
          note_schema_field_retraction datoms e a;
          let datoms, datom_tx_data = context.retract_user_attr_with_report db tx datoms e a value in
@@ -899,8 +913,8 @@ let apply_tx context tx_ops db =
     | CompareAndSet (entity_ref, a, expected, new_value) ->
       let e, max_eid, tempids = resolve_existing_entity_ref context.resolve_context db datoms tx max_eid tempids entity_ref in
       let max_eid = explicit_entity_position max_eid entity_ref in
-      let expected, max_eid, tempids = resolve_optional_value_for_attr ~value_tempids context.resolve_context db a datoms tx max_eid tempids expected in
-      let new_value, max_eid, tempids = resolve_value_for_attr ~value_tempids context.resolve_context db a datoms tx max_eid tempids new_value in
+      let expected, max_eid, tempids = resolve_optional_value_for_attr ~value_tempids ~vt_journal context.resolve_context db a datoms tx max_eid tempids expected in
+      let new_value, max_eid, tempids = resolve_value_for_attr ~value_tempids ~vt_journal context.resolve_context db a datoms tx max_eid tempids new_value in
       let tx_db = db_with_current_metadata datoms in
       if not (context.compare_and_set_matches tx_db e a expected) then
         invalid_arg (context.compare_and_set_failure_message tx_db e a expected);
@@ -1131,7 +1145,7 @@ let apply_tx context tx_ops db =
       let apply_attr (datoms, max_eid, tempids, tx_data, tuple_sources, direct_tuple_writes) (attr, tx_value) =
         let db = current_db () in
         let tx_value, max_eid, tempids =
-          resolve_tx_value_for_attr ~value_tempids context.resolve_context db attr datoms tx max_eid tempids tx_value
+          resolve_tx_value_for_attr ~value_tempids ~vt_journal context.resolve_context db attr datoms tx max_eid tempids tx_value
         in
         match tx_value with
         | One_value (List values | Vector values) when attr_expands_collection context.resolve_context db attr ->
@@ -1456,7 +1470,7 @@ let apply_tx context tx_ops db =
            Ref entity_id, context.resolve_context.max_eid_with_entity_id max_eid entity_id, tempids
          | None -> raise (Unresolved_lookup_ref (lookup_attr, lookup_value)))
       | _ ->
-        resolve_value_for_attr ~value_tempids context.resolve_context db attr db tx max_eid tempids value
+        resolve_value_for_attr ~value_tempids ~vt_journal context.resolve_context db attr db tx max_eid tempids value
     in
     let resolve_fast_tx_value attr max_eid tempids = function
       | One_value value ->
@@ -1977,6 +1991,7 @@ let apply_tx context tx_ops db =
     in
     List.fold_left
       (fun state tx_op ->
+        reset_tempid_journals ();
         try
           let state = apply_op state tx_op in
           let datoms, _, _, _ = state in
@@ -1985,8 +2000,8 @@ let apply_tx context tx_ops db =
         with Unresolved_lookup_ref (attr, value) ->
           (* The lookup ref target may be defined by a later op in this tx:
              queue the op and retry it once more datoms accumulate. *)
+          rollback_tempid_bookkeeping ();
           let datoms, max_eid, tempids, tx_data = state in
-          rollback_tempid_bookkeeping max_eid;
           deferred_ops := (tx_op, attr, value) :: !deferred_ops;
           datoms, reserve_deferred_entity_position max_eid tx_op, tempids, tx_data)
       state
@@ -2002,6 +2017,7 @@ let apply_tx context tx_ops db =
       let state =
         List.fold_left
           (fun state (tx_op, _, _) ->
+            reset_tempid_journals ();
             try
               let state = apply_op state tx_op in
               let datoms, _, _, _ = state in
@@ -2009,8 +2025,7 @@ let apply_tx context tx_ops db =
               progressed := true;
               state
             with Unresolved_lookup_ref (attr', value') ->
-              let _, max_eid, _, _ = state in
-              rollback_tempid_bookkeeping max_eid;
+              rollback_tempid_bookkeeping ();
               deferred_ops := (tx_op, attr', value') :: !deferred_ops;
               state)
           state
@@ -2035,6 +2050,7 @@ let apply_tx context tx_ops db =
     current_tx_fns := db.tx_fns;
     Hashtbl.clear value_tempids;
     Hashtbl.clear materialized_eids;
+    reset_tempid_journals ();
     deferred_ops := [];
     max_tx_seen := tx;
     Hashtbl.reset tx_memo.datoms;
@@ -2049,6 +2065,7 @@ let apply_tx context tx_ops db =
          materialized eids; the slow path re-derives them *)
       Hashtbl.clear value_tempids;
       Hashtbl.clear materialized_eids;
+      reset_tempid_journals ();
       let upserted_tempids = Hashtbl.create 4 in
       let rec run_slow initial_tempids =
         (* upstream retry-with-tempid restarts from the initial report.  The
