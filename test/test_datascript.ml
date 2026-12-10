@@ -17548,6 +17548,273 @@ let test_schema_transactions_install_uuid_and_instant_value_types () =
     "schema-installed uuid valueType rejects mismatched values"
     (fun () -> ignore (db_with [ Add (Entity_id 1, "uuid", String "not-a-uuid-value") ] db))
 
+
+let test_nested_tx_inside_call_visibility () =
+  (* a nested transact inside a Call tx fn is fully isolated from the
+     outer tx: its datoms never enter the outer db. entities it allocated
+     are still usable as plain explicit ids in outer ops — the outer tx
+     only sees what the Call fn actually returns *)
+  let card_one = { many with cardinality = One } in
+  let nested_eid = ref 0 in
+  let report =
+    transact
+      (empty_db ~schema:[ "liking", card_one ] ())
+      [ Call
+          (fun db ->
+            let nested = transact db [ Add (Temp_id "n", "liking", String "x") ] in
+            let n = List.assoc "n" nested.tempids in
+            nested_eid := n;
+            [ Add (Entity_id n, "liking", String "y") ])
+      ]
+  in
+  let n = !nested_eid in
+  let liking_datoms =
+    datoms report.db_after Eavt ()
+    |> List.filter (fun d -> d.e = n && d.a = "liking")
+  in
+  (* the nested tx's "x" datom is invisible; only the outer "y" exists *)
+  assert (List.length liking_datoms = 1);
+  (match liking_datoms with
+   | [ d ] -> assert (d.v = String "y")
+   | _ -> assert false);
+  Printf.printf "nested tx isolation ok\n"
+
+let test_nested_tx_isolated_branch () =
+  (* a nested transact whose results the Call fn does not propagate
+     leaves no trace in the outer db at all *)
+  let report =
+    transact
+      (empty_db ())
+      [ Call
+          (fun db ->
+            let _nested = transact db [ Add (Temp_id "n", "branch", String "x") ] in
+            [])
+      ]
+  in
+  assert (datoms report.db_after Eavt () = []);
+  Printf.printf "nested tx branch isolation ok\n"
+
+let diff_schema =
+  [ "nick", { many with cardinality = One }
+  ; "tags", many
+  ; "ident", unique_identity
+  ; "friend", ref_attr
+  ; "friends", ref_many
+  ; "typed", { many with cardinality = One; value_type = Some StringType } ]
+
+let string_of_op = function
+  | Add (_, a, v) -> Printf.sprintf "Add(%s,%s)" a (debug_value v)
+  | Retract (_, a, _) -> Printf.sprintf "Retract(%s)" a
+  | Entity _ -> "Entity"
+  | _ -> "other"
+
+let random_ops rng n_entities n_ops =
+  let pick_eid () = 1 + Random.State.int rng n_entities in
+  let scalar () =
+    match Random.State.int rng 3 with
+    | 0 -> String (Printf.sprintf "v%d" (Random.State.int rng 4))
+    | 1 -> Int64 (Int64.of_int (Random.State.int rng 5))
+    | _ -> Bool (Random.State.int rng 2 = 0)
+  in
+  let rec build acc = function
+    | 0 -> List.rev acc
+    | n ->
+      let op =
+        match Random.State.int rng 10 with
+        | 0 -> Add (Entity_id (pick_eid ()), "nick", scalar ())
+        | 1 -> Add (Entity_id (pick_eid ()), "tags", scalar ())
+        | 2 -> Add (Entity_id (pick_eid ()), "friend", Ref_to (Entity_id (pick_eid ())))
+        | 3 -> Add (Entity_id (pick_eid ()), "friends", Ref_to (Entity_id (pick_eid ())))
+        | 4 -> Retract (Entity_id (pick_eid ()), "nick", None)
+        | 5 -> Add (Entity_id (pick_eid ()), "ident", String (Printf.sprintf "id%d" (Random.State.int rng 3)))
+        | 6 -> Retract (Entity_id (pick_eid ()), "tags", Some (scalar ()))
+        | 7 -> Add (Entity_id (pick_eid ()), "nick", scalar ())
+        | 8 -> Add (Entity_id (pick_eid ()), "friends", Ref_to (Entity_id (pick_eid ())))
+        | _ -> Add (Entity_id (pick_eid ()), "tags", scalar ())
+      in
+      build (op :: acc) (n - 1)
+  in
+  build [] n_ops
+
+let active_facts db scratch_eid =
+  datoms db Eavt ()
+  |> List.filter (fun d -> d.e <> scratch_eid)
+  |> List.map (fun d -> d.e, d.a, d.v)
+  |> List.sort compare
+
+let slow_companion scratch_eid =
+  Add (Entity_id scratch_eid, "typed", String "force-slow")
+
+let test_fast_slow_differential () =
+  let scratch_eid = 999 in
+  let n_entities = 4 in
+  let failures = ref 0 in
+  for seed = 1 to 60 do
+    let rng = Random.State.make [| seed |] in
+    let n_ops = 3 + Random.State.int rng 8 in
+    let ops = random_ops rng n_entities n_ops in
+    let outcome_fast =
+      try
+        let report = transact (empty_db ~schema:diff_schema ()) ops in
+        `Ok (active_facts report.db_after scratch_eid)
+      with _ -> `Error
+    in
+    let outcome_slow =
+      try
+        let report = transact (empty_db ~schema:diff_schema ()) (ops @ [ slow_companion scratch_eid ]) in
+        `Ok (active_facts report.db_after scratch_eid)
+      with _ -> `Error
+    in
+    (match outcome_fast, outcome_slow with
+     | `Ok fast_facts, `Ok slow_facts ->
+       if fast_facts <> slow_facts then begin
+         incr failures;
+         Printf.printf "DIVERGENCE seed=%d\n" seed;
+         List.iter (fun op -> Printf.printf "  op %s\n" (string_of_op op)) ops;
+         Printf.printf "  fast: %d facts, slow: %d facts\n" (List.length fast_facts) (List.length slow_facts);
+         List.iter (fun (e,a,v) -> Printf.printf "    fast-only/e=%d a=%s v=%s\n" e a (debug_value v))
+           (List.filter (fun f -> not (List.mem f slow_facts)) fast_facts);
+         List.iter (fun (e,a,v) -> Printf.printf "    slow-only/e=%d a=%s v=%s\n" e a (debug_value v))
+           (List.filter (fun f -> not (List.mem f fast_facts)) slow_facts)
+       end
+     | `Error, `Error -> ()
+     | `Error, `Ok _ ->
+       incr failures;
+       Printf.printf "DIVERGENCE seed=%d: fast throws, slow succeeds\n" seed
+     | `Ok _, `Error ->
+       incr failures;
+       Printf.printf "DIVERGENCE seed=%d: fast succeeds, slow throws\n" seed)
+  done;
+  Printf.printf "differential: %d failures in 60 seeds\n" !failures;
+  if !failures > 0 then failwith "fast/slow path divergence detected"
+
+
+let test_fast_slow_differential_rich () =
+  (* richer op space: tempid entity maps, tempid adds, lookup-ref values,
+     upsert shapes. the slow-forcing companion is a tempid entity with a
+     typed attr (unsupported on the fast path) appended LAST — it neither
+     inflates the explicit-eid allocation base nor shifts earlier tempid
+     allocations, so both runs should produce byte-identical observable
+     results modulo the companion's own footprint. *)
+  let n_entities = 4 in
+  let failures = ref 0 in
+  let pick rng n = Random.State.int rng n in
+  let gen_ops rng =
+    let n_ops = 3 + pick rng 8 in
+    let eid () = 1 + pick rng n_entities in
+    let tid () = Printf.sprintf "t%d" (pick rng 3) in
+    let scalar () =
+      match pick rng 3 with
+      | 0 -> String (Printf.sprintf "v%d" (pick rng 4))
+      | 1 -> Int64 (Int64.of_int (pick rng 5))
+      | _ -> Bool (pick rng 2 = 0)
+    in
+    let ident_val () = String (Printf.sprintf "id%d" (pick rng 3)) in
+    List.init n_ops (fun _ ->
+      match pick rng 12 with
+      | 0 -> Add (Entity_id (eid ()), "nick", scalar ())
+      | 1 -> Add (Entity_id (eid ()), "tags", scalar ())
+      | 2 -> Add (Entity_id (eid ()), "friend", Ref_to (Entity_id (eid ())))
+      | 3 -> Retract (Entity_id (eid ()), "nick", None)
+      | 4 -> Add (Entity_id (eid ()), "ident", ident_val ())
+      | 5 -> Retract (Entity_id (eid ()), "tags", Some (scalar ()))
+      | 6 -> Entity { db_id = Some (Temp_id (tid ()))
+                    ; attrs = [ "nick", One_value (scalar ()) ] }
+      | 7 -> Entity { db_id = Some (Temp_id (tid ()))
+                    ; attrs = [ "ident", One_value (ident_val ()); "nick", One_value (scalar ()) ] }
+      | 8 -> Add (Temp_id (tid ()), "nick", scalar ())
+      | 9 -> Add (Entity_id (eid ()), "friend", Ref_to (Lookup_ref ("ident", ident_val ())))
+      | 10 -> Entity { db_id = Some (Temp_id (tid ()))
+                     ; attrs = [ "ident", One_value (ident_val ())
+                               ; "tags", Many_values [ scalar (); scalar () ] ] }
+      | _ -> Add (Entity_id (eid ()), "friends", Ref_to (Entity_id (eid ()))))
+  in
+  let companion =
+    Entity { db_id = Some (Temp_id "scratch-slow")
+           ; attrs = [ "typed", One_value (String "force-slow") ] }
+  in
+  let scratch_eid_of report = List.assoc_opt "scratch-slow" report.tempids in
+  let active_facts db scratch =
+    datoms db Eavt ()
+    |> List.filter (fun d -> Some d.e <> scratch)
+    |> List.map (fun d -> d.e, d.a, d.v)
+    |> List.sort compare
+  in
+  let report_facts report scratch =
+    report.tx_data
+    |> List.filter (fun d -> Some d.e <> scratch)
+    |> List.map (fun d -> d.e, d.a, d.v, d.added)
+    |> List.sort compare
+  in
+  let tempid_pairs report =
+    report.tempids
+    |> List.filter (fun (k, _) -> k <> "scratch-slow")
+    |> List.sort compare
+  in
+  let run ops scratch_used =
+    try
+      let report = transact (empty_db ~schema:diff_schema ()) ops in
+      let scratch = if scratch_used then scratch_eid_of report else None in
+      `Ok (active_facts report.db_after scratch, report_facts report scratch, tempid_pairs report)
+    with _ -> `Error
+  in
+  for seed = 1 to 120 do
+    let rng = Random.State.make [| seed |] in
+    let ops = gen_ops rng in
+    (match run ops false, run (ops @ [ companion ]) true with
+     | `Ok fast, `Ok slow ->
+       if fast <> slow then begin
+         incr failures;
+         Printf.printf "RICH DIVERGENCE seed=%d\n" seed;
+         (match fast, slow with
+          | (ff, fr, ft), (sf, sr, st) ->
+            if ff <> sf then begin
+              Printf.printf "  facts differ:\n";
+              List.iter (fun (e,a,v) -> Printf.printf "    fast-only e=%d a=%s v=%s\n" e a (debug_value v))
+                (List.filter (fun f -> not (List.mem f sf)) ff);
+              List.iter (fun (e,a,v) -> Printf.printf "    slow-only e=%d a=%s v=%s\n" e a (debug_value v))
+                (List.filter (fun f -> not (List.mem f ff)) sf)
+            end;
+            if fr <> sr then Printf.printf "  tx_data differs: fast %d slow %d\n" (List.length fr) (List.length sr);
+            if ft <> st then Printf.printf "  tempids differ: fast %d slow %d\n" (List.length ft) (List.length st))
+       end
+     | `Error, `Error -> ()
+     | `Error, `Ok _ -> incr failures; Printf.printf "RICH DIVERGENCE seed=%d: fast throws\n" seed
+     | `Ok _, `Error -> incr failures; Printf.printf "RICH DIVERGENCE seed=%d: slow throws\n" seed)
+  done;
+  Printf.printf "rich differential: %d failures in 120 seeds\n" !failures;
+  if !failures > 0 then failwith "rich fast/slow divergence detected"
+
+
+let test_tempid_allocation_order () =
+  (* regression: tempids must allocate entity ids in first-mention order
+     across the tx, in both fast and slow paths. the fast path previously
+     pre-resolved tempid-add groups in an upfront pass, allocating add
+     tempids before earlier-mentioned entity-map tempids *)
+  let slow_forcer =
+    Entity { db_id = Some (Temp_id "zz"); attrs = [ "typed", One_value (String "f") ] }
+  in
+  let run ops = (transact (empty_db ~schema:diff_schema ()) ops).tempids in
+  let expect label tempids a_id b_id =
+    assert (List.assoc "a" tempids = a_id);
+    assert (List.assoc "b" tempids = b_id);
+    Printf.printf "%s ok\n" label
+  in
+  let ops =
+    [ Entity { db_id = Some (Temp_id "a"); attrs = [ "nick", One_value (String "x") ] }
+    ; Add (Temp_id "b", "nick", String "y") ]
+  in
+  (* a is mentioned before b: a must get the lower id on both paths *)
+  expect "fast mention order" (run ops) 1 2;
+  expect "slow mention order" (run (ops @ [ slow_forcer ])) 1 2;
+  let ops_rev =
+    [ Add (Temp_id "b", "nick", String "y")
+    ; Entity { db_id = Some (Temp_id "a"); attrs = [ "nick", One_value (String "x") ] } ]
+  in
+  (* reversed mention order: b first *)
+  expect "fast reverse mention order" (run ops_rev) 2 1;
+  expect "slow reverse mention order" (run (ops_rev @ [ slow_forcer ])) 2 1
+
 let () =
   test_datom_defaults ();
   test_empty_db ();
@@ -17933,6 +18200,11 @@ let () =
   test_schema_accepts_db_type_alias ();
   test_schema_transactions_install_no_history ();
   test_schema_transactions_install_doc ();
+  test_tempid_allocation_order ();
+  test_fast_slow_differential_rich ();
+  test_fast_slow_differential ();
+  test_nested_tx_inside_call_visibility ();
+  test_nested_tx_isolated_branch ();
   test_schema_transactions_install_tuple_types ();
   test_schema_transactions_install_tuple_attrs ();
   test_schema_transactions_affect_same_transaction ();
