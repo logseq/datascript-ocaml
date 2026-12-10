@@ -396,29 +396,32 @@ module Raw = struct
   type t
   type reader
   type reader_options
+  type transit_module
+
+  external transit_module : transit_module = "default" [@@mel.module "transit-js"]
 
   external reader_options : preferBuffers:bool -> unit -> reader_options = ""
   [@@mel.obj]
 
-  external reader : string -> reader_options -> reader = "reader"
-  [@@mel.module "transit-js"]
+  external reader : transit_module -> string -> reader_options -> reader = "reader"
+  [@@mel.send]
 
   external read : reader -> string -> t = "read" [@@mel.send]
-  external is_keyword : t -> bool = "isKeyword" [@@mel.module "transit-js"]
-  external is_symbol : t -> bool = "isSymbol" [@@mel.module "transit-js"]
-  external is_uuid : t -> bool = "isUUID" [@@mel.module "transit-js"]
-  external is_big_int : t -> bool = "isBigInt" [@@mel.module "transit-js"]
-  external is_big_decimal : t -> bool = "isBigDec" [@@mel.module "transit-js"]
-  external is_binary : t -> bool = "isBinary" [@@mel.module "transit-js"]
-  external is_uri : t -> bool = "isURI" [@@mel.module "transit-js"]
-  external is_map : t -> bool = "isMap" [@@mel.module "transit-js"]
-  external is_set : t -> bool = "isSet" [@@mel.module "transit-js"]
-  external is_list : t -> bool = "isList" [@@mel.module "transit-js"]
+  external is_keyword : transit_module -> t -> bool = "isKeyword" [@@mel.send]
+  external is_symbol : transit_module -> t -> bool = "isSymbol" [@@mel.send]
+  external is_uuid : transit_module -> t -> bool = "isUUID" [@@mel.send]
+  external is_big_int : transit_module -> t -> bool = "isBigInt" [@@mel.send]
+  external is_big_decimal : transit_module -> t -> bool = "isBigDec" [@@mel.send]
+  external is_binary : transit_module -> t -> bool = "isBinary" [@@mel.send]
+  external is_uri : transit_module -> t -> bool = "isURI" [@@mel.send]
+  external is_map : transit_module -> t -> bool = "isMap" [@@mel.send]
+  external is_set : transit_module -> t -> bool = "isSet" [@@mel.send]
+  external is_list : transit_module -> t -> bool = "isList" [@@mel.send]
 
-  external is_tagged_value : t -> bool = "isTaggedValue"
-  [@@mel.module "transit-js"]
+  external is_tagged_value : transit_module -> t -> bool = "isTaggedValue"
+  [@@mel.send]
 
-  external is_integer : t -> bool = "isInteger" [@@mel.module "transit-js"]
+  external is_integer : transit_module -> t -> bool = "isInteger" [@@mel.send]
   external to_string : t -> string = "toString" [@@mel.send]
   external tag : t -> string = "tag" [@@mel.get]
   external rep : t -> t = "rep" [@@mel.get]
@@ -460,7 +463,7 @@ let int_of_raw_opt (v : Raw.t) =
          && number >= Float.of_int min_int
          && number <= Float.of_int max_int ->
     Some (int_of_float number)
-  | _ when Raw.is_integer v -> int_of_string_opt (Raw.to_string v)
+  | _ when Raw.is_integer Raw.transit_module v -> int_of_string_opt (Raw.to_string v)
   | _ -> None
 
 let int_of_raw label v =
@@ -483,18 +486,18 @@ let rec value_of_raw (v : Raw.t) : Ds.value =
   | JSONArray values ->
     Vector (List.map (fun item -> value_of_raw (Obj.magic item)) (Array.to_list values))
   | JSONObject _ ->
-    if Raw.is_keyword v then Keyword (keyword_name_of (Raw.to_string v))
-    else if Raw.is_symbol v then Symbol (Raw.to_string v)
-    else if Raw.is_uuid v then Uuid (Util.uuid_canonicalize (Raw.to_string v))
-    else if Raw.is_big_int v then Int64 (Int64.of_string (Raw.to_string (Raw.rep v)))
-    else if Raw.is_big_decimal v then Float (float_of_string (Raw.to_string (Raw.rep v)))
-    else if Raw.is_binary v then String (raw_uint8_string v)
-    else if Raw.is_uri v then String (Raw.to_string (Raw.rep v))
-    else if Raw.is_map v then raw_map_value v
-    else if Raw.is_set v then raw_set_value v
-    else if Raw.is_list v then raw_list_value v
-    else if Raw.is_tagged_value v then raw_tagged_value v
-    else if Raw.is_integer v then Int64 (Int64.of_string (Raw.to_string v))
+    if Raw.is_keyword Raw.transit_module v then Keyword (keyword_name_of (Raw.to_string v))
+    else if Raw.is_symbol Raw.transit_module v then Symbol (Raw.to_string v)
+    else if Raw.is_uuid Raw.transit_module v then Uuid (Util.uuid_canonicalize (Raw.to_string v))
+    else if Raw.is_big_int Raw.transit_module v then Int64 (Int64.of_string (Raw.to_string (Raw.rep v)))
+    else if Raw.is_big_decimal Raw.transit_module v then Float (float_of_string (Raw.to_string (Raw.rep v)))
+    else if Raw.is_binary Raw.transit_module v then String (raw_uint8_string v)
+    else if Raw.is_uri Raw.transit_module v then String (Raw.to_string (Raw.rep v))
+    else if Raw.is_map Raw.transit_module v then raw_map_value v
+    else if Raw.is_set Raw.transit_module v then raw_set_value v
+    else if Raw.is_list Raw.transit_module v then raw_list_value v
+    else if Raw.is_tagged_value Raw.transit_module v then raw_tagged_value v
+    else if Raw.is_integer Raw.transit_module v then Int64 (Int64.of_string (Raw.to_string v))
     else if is_raw_date v then Instant (Int64.of_float (Raw.get_time v))
     else
       Map
@@ -560,13 +563,13 @@ let raw_address_of (v : Raw.t) : storage_address =
   | JSONString address -> address
   | JSONNumber number when Float.equal number (floor number) ->
     string_of_int (int_of_float number)
-  | _ when Raw.is_integer v -> Raw.to_string v
+  | _ when Raw.is_integer Raw.transit_module v -> Raw.to_string v
   | _ -> invalid_arg "storage node :children must contain addresses"
 
 (* transit-js map keys are keyword objects; verbose JSON-map keys carry the
    "~:name" tag prefix. Both normalize to the bare name. *)
 let raw_map_entries (v : Raw.t) : (string * Raw.t) list =
-  if Raw.is_map v then (
+  if Raw.is_map Raw.transit_module v then (
     let entries = ref [] in
     Raw.for_each_map v (fun value key ->
         entries := (keyword_name_of (Raw.to_string key), value) :: !entries);
@@ -623,7 +626,7 @@ let payload_of_raw_opt (v : Raw.t) : Ds.storage_payload option =
 
 let encode payload = payload |> payload_to_transit |> Transit.to_string ~mode:Transit.Verbose
 
-let raw_reader () = Raw.reader "json" (Raw.reader_options ~preferBuffers:false ())
+let raw_reader () = Raw.reader Raw.transit_module "json" (Raw.reader_options ~preferBuffers:false ())
 
 let decode content =
   match payload_of_raw_opt (Raw.read (raw_reader ()) content) with
