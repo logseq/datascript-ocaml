@@ -93,4 +93,23 @@ let () =
    with
    | `Ok -> ()
    | `Error msg -> failf "deferred value-tempid rollback: unexpected error: %s" msg);
+  (* upsert retry does not reserve the ids of bindings carried into the
+     retry: a value-only tempid's unmaterialized eid can be reallocated to a
+     later fresh tempid, merging them — upstream binds both "st3" and -4 to
+     the same entity and validation passes because that eid materializes *)
+  (let report =
+     transact
+       (transact (empty_db ~schema:[ "ident", unique_identity; "friend", ref_one; "one", one; "num", one ] ())
+          [ Entity { db_id = Some (Temp_id "-100"); attrs = [ "ident", One_value (String "id-a") ] } ]).db_after
+       [ Add (Temp_id "-3", "friend", Ref_to (Temp_id "st3"))
+       ; Entity { db_id = Some (Temp_id "-3"); attrs = [ "ident", One_value (String "id-a") ] }
+       ; Entity { db_id = Some (Temp_id "-4"); attrs = [ "one", One_value (String "y") ] }
+       ]
+   in
+   (match List.assoc_opt "st3" report.tempids, List.assoc_opt "-4" report.tempids with
+    | Some a, Some b when a = b -> ()
+    | a, b ->
+      failf "retry collision: expected st3 and -4 at the same eid, got st3=%s -4=%s"
+        (match a with Some n -> string_of_int n | None -> "none")
+        (match b with Some n -> string_of_int n | None -> "none")));
   print_endline "fix_wave3_tx ok"

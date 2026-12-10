@@ -2074,18 +2074,16 @@ let apply_tx context tx_ops db =
            transaction-local mutable bookkeeping has to be reset explicitly. *)
         reset_transaction_state ();
         try
-          (* Bindings carried into a retry have already consumed their entity
-             ids. The upserted tempid itself is rebound before this point, so
-             its discarded provisional id is not included here; unrelated
-             preserved bindings remain consumed. *)
-          let retry_initial_max_eid =
-            tempid_map_order initial_tempids
-            |> List.fold_left
-                 (fun max_eid (_, entity_id) ->
-                   context.resolve_context.max_eid_with_entity_id max_eid entity_id)
-                 initial_max_eid
-          in
-          let state = apply_ops (db, retry_initial_max_eid, initial_tempids, []) tx_ops in
+          (* upstream retry-with-tempid restarts from the initial report with
+             ONLY the tempids map carried over — max-eid is not advanced for
+             the preserved bindings. entity-position bindings are covered
+             naturally because re-emitted datoms advance max-eid through
+             with-datom, but a value-only binding's id is not reserved: a
+             later fresh tempid can allocate the same eid, merging with it —
+             verified against upstream datascript, where [[-3 friend "st"]
+             [-3 :ident <existing>] [-4 one "y"]] binds both "st" and -4 to
+             the same entity. *)
+          let state = apply_ops (db, initial_max_eid, initial_tempids, []) tx_ops in
           drain_deferred_ops state
         with Retry_upsert (tempid, _old_e, target_e, tempids_at_conflict) ->
           (match Hashtbl.find_opt upserted_tempids tempid with
