@@ -17967,6 +17967,59 @@ let test_forward_upsert_merge () =
   check "forward upsert merge slow" (ops @ [ slow_forcer ])
 
 
+
+let test_two_map_upsert_conflicts () =
+  (* two entity maps sharing one tempid: merging onto a fresh provisional
+     allocation must succeed identically on both paths; resolving to two
+     distinct pre-existing entities must throw the conflicting-upsert
+     error identically on both paths *)
+  let schema =
+    [ "ident", unique_identity
+    ; "nick", { many with cardinality = One }
+    ; "typed", { many with cardinality = One; value_type = Some StringType } ]
+  in
+  let db0 =
+    (transact (empty_db ~schema ()) [ Entity { db_id = None; attrs = [ "ident", One_value (String "id1") ] } ]).db_after
+  in
+  let ops_a =
+    [ Entity { db_id = Some (Temp_id "t"); attrs = [ "nick", One_value (String "x") ] }
+    ; Entity { db_id = Some (Temp_id "t"); attrs = [ "ident", One_value (String "id1") ] } ]
+  in
+  let db1 =
+    (transact db0 [ Entity { db_id = None; attrs = [ "ident", One_value (String "id2") ] } ]).db_after
+  in
+  let ops_b =
+    [ Entity { db_id = Some (Temp_id "t"); attrs = [ "ident", One_value (String "id1") ] }
+    ; Entity { db_id = Some (Temp_id "t"); attrs = [ "ident", One_value (String "id2") ] } ]
+  in
+  let forcer = [ Entity { db_id = Some (Temp_id "zz"); attrs = [ "typed", One_value (String "f") ] } ] in
+  (* case A: fresh provisional then upsert-hit — merge on both paths *)
+  List.iter
+    (fun (label, ops) ->
+      let report = transact db0 ops in
+      let facts =
+        datoms report.db_after Eavt ()
+        |> List.filter (fun d -> d.a <> "typed")
+        |> List.map (fun d -> d.e, d.a, d.v)
+        |> List.sort compare
+      in
+      assert (facts = [ 1, "ident", String "id1"; 1, "nick", String "x" ]);
+      assert (List.assoc "t" report.tempids = 1);
+      Printf.printf "%s ok\n" label)
+    [ "two-map merge fast", ops_a; "two-map merge slow", ops_a @ forcer ];
+  (* case B: two distinct pre-existing targets — throw on both paths *)
+  List.iter
+    (fun (label, ops) ->
+      let threw =
+        try
+          let _ = transact db1 ops in
+          false
+        with Invalid_argument msg -> String.sub msg 0 18 = "Conflicting upsert"
+      in
+      assert threw;
+      Printf.printf "%s ok\n" label)
+    [ "two-map conflict fast", ops_b; "two-map conflict slow", ops_b @ forcer ]
+
 let () =
   test_datom_defaults ();
   test_empty_db ();
@@ -18353,6 +18406,7 @@ let () =
   test_schema_transactions_install_no_history ();
   test_schema_transactions_install_doc ();
   test_tempid_allocation_order ();
+  test_two_map_upsert_conflicts ();
   test_forward_upsert_merge ();
   test_fast_slow_deep ();
   test_fast_slow_differential_rich ();
