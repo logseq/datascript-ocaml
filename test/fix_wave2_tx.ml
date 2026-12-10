@@ -284,6 +284,75 @@ let test_fast_slow_allocation_differential () =
   done;
   if !failures <> 0 then failf "fast/slow allocation differential: %d failures" !failures
 
+
+(* Regression for the review finding on deferred compare-and-set: when a CAS
+   op waits on a forward lookup-ref target, its explicit entity id must keep
+   its tx position. Otherwise the lookup target's tempid allocates that very
+   id, merging the two entities and writing a self-reference. *)
+let test_deferred_cas_reserves_entity_position () =
+  let db0 =
+    (transact (empty_db ~schema ())
+       [ Add (Temp_id "p", "one", String "p")
+       ; Add (Temp_id "q", "one", String "q")
+       ; Add (Temp_id "r", "one", String "r")
+       ; Add (Temp_id "s", "one", String "s")
+       ])
+      .db_after
+  in
+  let ops =
+    [ CompareAndSet (Entity_id 5, "friend", None, Ref_to (Lookup_ref ("ident", String "later")))
+    ; Entity { db_id = Some (Temp_id "t"); attrs = [ "ident", One_value (String "later") ] }
+    ]
+  in
+  List.iter
+    (fun (label, ops) ->
+      let report = transact db0 ops in
+      assert_int (label ^ ": lookup target tempid must not take the cas entity id") 6 (tempid report "t");
+      let friend =
+        datoms report.db_after Eavt ~e:5 ~a:"friend" ()
+        |> List.of_seq
+      in
+      (match friend with
+       | [ d ] ->
+         if d.v <> Ref 6 then
+           failf "%s: expected friend ref6, got a self-reference or wrong value" label
+       | _ -> failf "%s: expected exactly one friend datom" label))
+    [ "fast", ops; "slow", force_slow ops ]
+
+(* Regression for the review finding on numeric type tags: upstream cljs has a
+   single number type, and both upstream ordering and compare_value equate
+   numbers across constructors, so equality must too — otherwise a storage
+   round trip canonicalizing integral floats changes which values
+   compare-and-set matches. *)
+let test_numeric_equality_crosses_type_tags () =
+  let db0 =
+    (transact (empty_db ~schema ()) [ Add (Entity_id 1, "one", Float 5.0) ]).db_after
+  in
+  (* cas with the Int64 spelling of the same number must match the Float value *)
+  let report =
+    transact db0 [ CompareAndSet (Entity_id 1, "one", Some (Int64 5L), String "updated") ]
+  in
+  (match List.of_seq (datoms report.db_after Eavt ~e:1 ~a:"one" ()) with
+   | [ d ] when d.v = String "updated" -> ()
+   | _ -> failf "cas with Int64 5 against stored Float 5.0 must succeed");
+  (* and the reverse direction *)
+  let db1 =
+    (transact (empty_db ~schema ()) [ Add (Entity_id 1, "one", Int64 5L) ]).db_after
+  in
+  let report =
+    transact db1 [ CompareAndSet (Entity_id 1, "one", Some (Float 5.0), String "updated") ]
+  in
+  (match List.of_seq (datoms report.db_after Eavt ~e:1 ~a:"one" ()) with
+   | [ d ] when d.v = String "updated" -> ()
+   | _ -> failf "cas with Float 5.0 against stored Int64 5 must succeed");
+  (* entity ids and plain numbers are the same numbers upstream *)
+  if not (Util.value_equal (Ref 5) (Int64 5L)) then
+    failf "Ref 5 must equal Int64 5";
+  if not (Util.value_equal (Float 2.0) (Int64 2L)) then
+    failf "Float 2.0 must equal Int64 2";
+  if Util.value_equal (Float 2.5) (Int64 2L) then
+    failf "Float 2.5 must not equal Int64 2"
+
 let () =
   test_t7_explicit_id_is_not_preallocated ();
   test_t8_noop_retractions_do_not_advance_max_eid ();
@@ -291,5 +360,7 @@ let () =
   test_t9_upsert_retry_discards_provisional_allocation ();
   test_t9_retry_preserves_prior_bindings_like_upstream ();
   test_t9_conflicting_upsert_targets_error ();
+  test_deferred_cas_reserves_entity_position ();
+  test_numeric_equality_crosses_type_tags ();
   test_fast_slow_allocation_differential ();
   print_endline "fix_wave2_tx ok"

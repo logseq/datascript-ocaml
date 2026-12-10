@@ -1951,9 +1951,10 @@ let apply_tx context tx_ops db =
          transaction even while its lookup-ref value waits for a target. *)
       match tx_op with
       | Add (entity_ref, _, _) -> explicit_entity_position max_eid entity_ref
+      | CompareAndSet (entity_ref, _, _, _) -> explicit_entity_position max_eid entity_ref
       | Entity { db_id = Some entity_ref; attrs = _ :: _ } -> explicit_entity_position max_eid entity_ref
       | Raw_datom d when d.added -> advance_max_eid_for_raw_datom max_eid d
-      | Retract _ | RetractEntity _ | RetractAttr _ | CompareAndSet _ | Entity _
+      | Retract _ | RetractEntity _ | RetractAttr _ | Entity _
       | Raw_datom _ | InstallTxFn _ | CallIdent _ | Call _ -> max_eid
     in
     List.fold_left
