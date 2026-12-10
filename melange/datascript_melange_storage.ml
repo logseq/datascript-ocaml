@@ -644,7 +644,10 @@ let payload_of_raw_opt (v : Raw.t) : Ds.storage_payload option =
            | _ -> invalid_arg "storage node :children must be a Transit array")))
   | _ -> None
 
-let encode payload = payload |> payload_to_transit |> Transit.to_string ~mode:Transit.Verbose
+(* upstream cljs storage writes compact transit; the write cache deduplicates repeated
+   keywords and strings. verbose output would not parse for cljs clients reading
+   snapshots with a compact json reader. *)
+let encode payload = payload |> payload_to_transit |> Transit.to_string ~mode:Transit.Normal
 
 (* The default transit-js reader decodes ~u forms through its uuid constructor,
    which canonicalizes (invalid input becomes the zero uuid, uppercase hex
