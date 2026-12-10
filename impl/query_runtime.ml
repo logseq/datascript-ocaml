@@ -126,8 +126,6 @@ end) = struct
   
   let resolve_dynamic_aggregate = Query.resolve_dynamic_aggregate
   
-  let aggregate_param_vars = Query.aggregate_param_vars
-  
   let query_term_vars = Query.query_term_vars
   
   let aggregate_extra_args db sources group_bindings terms =
@@ -148,9 +146,55 @@ end) = struct
   
   let group_by_key = Query.group_by_key
   
-  let grouping_vars_of_find = Query.grouping_vars_of_find
+  (* Grouping keys contain only non-aggregate output variables. Unlike
+     Query.grouping_vars_of_find (a legacy helper that also reports dynamic
+     pull-pattern inputs), this matches upstream's find projection. *)
+  let grouping_vars_of_find find =
+    find
+    |> List.concat_map (function
+      | Find_var var
+      | Find_pull (var, _)
+      | Find_pull_form (var, _)
+      | Find_pull_source (_, var, _)
+      | Find_pull_source_form (_, var, _) ->
+        [ var ]
+      | Find_pull_var (var, _) | Find_pull_source_var (_, var, _) ->
+        [ var ]
+      | Find_aggregate _ -> [])
+    |> List.sort_uniq compare
+
+  (* Upstream collects only the variables visible in :find (for an
+     aggregate, the final/input argument) plus any :with vars, and turns
+     that projection into a set before aggregating. Hence duplicate source
+     rows collapse unless a distinguishing var is explicitly retained with
+     :with. Pull-pattern variables are inputs to the pull expression, not
+     visible find projection columns. *)
+  let find_projection_vars find =
+    find
+    |> List.concat_map (function
+      | Find_var var
+      | Find_pull (var, _)
+      | Find_pull_form (var, _)
+      | Find_pull_source (_, var, _)
+      | Find_pull_source_form (_, var, _) ->
+        [ var ]
+      | Find_pull_var (var, _) | Find_pull_source_var (_, var, _) ->
+        [ var ]
+      | Find_aggregate (_, terms) ->
+        let _, value_term = Query.split_aggregate_terms terms in
+        query_term_vars [ value_term ])
+    |> List.sort_uniq compare
+
+  let dedupe_bindings_for_aggregation find with_vars bindings =
+    let projection_vars = find_projection_vars find @ with_vars |> List.sort_uniq compare in
+    bindings
+    |> List.filter_map (fun binding ->
+      Query.collect_find_vars binding projection_vars
+      |> Option.map (fun key -> key, binding))
+    |> List.sort_uniq (fun (left, _) (right, _) -> compare left right)
+    |> List.map snd
   
-  let aggregate_rows ?(callables = empty_query_callables) db sources bindings find =
+  let aggregate_rows_projected ?(callables = empty_query_callables) db sources bindings find =
     let group_vars = grouping_vars_of_find find in
     let memo_selector, collect_pull_memo = pull_memo_context () in
     bindings
@@ -181,9 +225,10 @@ end) = struct
            | None -> None)
         | Find_pull_var (var, pattern_var) :: rest ->
           let pull_db = source_db db sources "$" in
+          let runtime_binding = match group_bindings with first :: _ -> first | [] -> group_binding in
           (match
              Option.bind (List.assoc_opt var group_binding) (query_result_entity_id pull_db),
-             List.assoc_opt pattern_var group_binding
+             List.assoc_opt pattern_var runtime_binding
            with
            | Some entity_id, Some pattern ->
              (match pull pull_db (pull_pattern_of_result pattern) (Entity_id entity_id) with
@@ -205,9 +250,10 @@ end) = struct
            | None -> None)
         | Find_pull_source_var (source, var, pattern_var) :: rest ->
           let pull_db = source_db db sources source in
+          let runtime_binding = match group_bindings with first :: _ -> first | [] -> group_binding in
           (match
              Option.bind (List.assoc_opt var group_binding) (query_result_entity_id pull_db),
-             List.assoc_opt pattern_var group_binding
+             List.assoc_opt pattern_var runtime_binding
            with
            | Some entity_id, Some pattern ->
              (match pull pull_db (pull_pattern_of_result pattern) (Entity_id entity_id) with
@@ -225,34 +271,12 @@ end) = struct
       in
       build_row [] find)
     |> List.sort_uniq compare
+
+  let aggregate_rows ?(callables = empty_query_callables) db sources bindings find =
+    aggregate_rows_projected ~callables db sources (dedupe_bindings_for_aggregation find [] bindings) find
   
   let aggregate_rows_with ?(callables = empty_query_callables) db sources bindings find with_vars =
-    let group_vars = grouping_vars_of_find find in
-    let aggregate_vars =
-      List.concat_map
-        (function
-          | Find_aggregate (aggregate, terms) ->
-            query_term_vars terms @ aggregate_param_vars aggregate
-          | Find_var _
-          | Find_pull _
-          | Find_pull_form _
-          | Find_pull_var _
-          | Find_pull_source _
-          | Find_pull_source_form _
-          | Find_pull_source_var _ ->
-            [])
-        find
-    in
-    let dedupe_vars = group_vars @ aggregate_vars @ with_vars |> List.sort_uniq compare in
-    let bindings =
-      bindings
-      |> List.filter_map (fun binding ->
-        Query.collect_find_vars binding dedupe_vars
-        |> Option.map (fun key -> key, binding))
-      |> List.sort_uniq (fun (left, _) (right, _) -> compare left right)
-      |> List.map snd
-    in
-    aggregate_rows ~callables db sources bindings find
+    aggregate_rows_projected ~callables db sources (dedupe_bindings_for_aggregation find with_vars bindings) find
   
   let collect_query_row_with_vars db sources find with_vars binding =
     match collect_find_specs db sources binding find, Query.collect_find_vars binding with_vars with

@@ -71,6 +71,18 @@ let remember_tempid tempids tempid eid =
     ; rev_order = (tempid, eid) :: tempids.rev_order
     }
 
+let rebind_tempid tempids tempid eid =
+  if String_map.mem tempid tempids.tbl then
+    { tbl = String_map.add tempid eid tempids.tbl
+    ; rev_order =
+        List.map
+          (fun (key, entity_id) ->
+            if key = tempid then tempid, eid else key, entity_id)
+          tempids.rev_order
+    }
+  else
+    remember_tempid tempids tempid eid
+
 let remember_current_tx tempids tx =
   remember_tempid tempids "db/current-tx" tx
 
@@ -109,6 +121,13 @@ let remember_current_tx_alias tempids tx alias =
    sequential behavior for genuinely missing targets). *)
 exception Unresolved_lookup_ref of attr * value
 
+(* A unique-identity hit after a tempid was provisionally allocated restarts
+   the transaction with that tempid prebound, exactly like upstream's
+   retry-with-tempid.  The carried map is the tempid table at the point the
+   conflict was discovered; upstream preserves those earlier bindings while
+   discarding the partially-built database state. *)
+exception Retry_upsert of string * entity_id * entity_id * tempid_map
+
 let rec resolve_entity_ref context db datoms tx max_eid tempids = function
   | Entity_id e when e < 0 ->
     (* upstream datascript: a negative integer :db/id is a tempid *)
@@ -116,11 +135,11 @@ let rec resolve_entity_ref context db datoms tx max_eid tempids = function
       (Temp_id (string_of_int e))
   | Entity_id e ->
     let e = context.validate_entity_id e in
-    e, context.max_eid_with_entity_id max_eid e, tempids
+    e, max_eid, tempids
   | CurrentTx -> tx, max_eid, remember_current_tx tempids tx
   | Ident ident ->
     (match context.entid datoms context.ident_attr (Keyword ident) with
-     | Some e -> e, context.max_eid_with_entity_id max_eid e, tempids
+     | Some e -> e, max_eid, tempids
      | None -> invalid_arg "ident did not resolve")
   | Temp_id tempid ->
     if is_current_tx_alias tempid then
@@ -134,14 +153,14 @@ let rec resolve_entity_ref context db datoms tx max_eid tempids = function
   | Lookup_ref (attr, value) ->
     let value, max_eid, tempids = resolve_value context db datoms tx max_eid tempids value in
     (match context.lookup_ref_entity_id ~strict_missing:false datoms attr value with
-     | Some e -> e, context.max_eid_with_entity_id max_eid e, tempids
+     | Some e -> e, max_eid, tempids
      | None -> raise (Unresolved_lookup_ref (attr, value)))
 
 and resolve_value context db datoms tx max_eid tempids = function
   | TxRef -> Ref tx, max_eid, remember_current_tx tempids tx
   | Ref e ->
     let e = context.validate_entity_id e in
-    Ref e, context.max_eid_with_entity_id max_eid e, tempids
+    Ref e, max_eid, tempids
   | Ref_to entity_ref ->
     let e, max_eid, tempids = resolve_entity_ref context db datoms tx max_eid tempids entity_ref in
     Ref e, max_eid, tempids
@@ -271,13 +290,13 @@ let resolve_optional_existing_entity_ref context db datoms tx max_eid tempids = 
   | Lookup_ref (attr, value) ->
     let value, max_eid, tempids = resolve_value context db datoms tx max_eid tempids value in
     (match context.lookup_ref_entity_id ~strict_missing:false datoms attr value with
-     | Some e -> Some e, context.max_eid_with_entity_id max_eid e, tempids
+     | Some e -> Some e, max_eid, tempids
      | None -> None, max_eid, tempids)
   | Ident ident ->
     (* upstream retract ops resolve e through non-strict entid and skip the op
        when it returns nil — a missing :db/ident is a no-op, not an error *)
     (match context.entid datoms context.ident_attr (Keyword ident) with
-     | Some e -> Some e, context.max_eid_with_entity_id max_eid e, tempids
+     | Some e -> Some e, max_eid, tempids
      | None -> None, max_eid, tempids)
   | entity_ref ->
     let e, max_eid, tempids = resolve_entity_ref context db datoms tx max_eid tempids entity_ref in
@@ -417,7 +436,6 @@ let remap_tempid_entity old_e new_e tempids =
           if entity_id = old_e then tempid, new_e else tempid, entity_id)
         tempids.rev_order
   }
-
 
 (* Per-transaction memo of datoms added to entities allocated inside this
    transaction (base_max_eid < e <= max_allocatable_entity_id): they cannot
@@ -619,61 +637,10 @@ let apply_tx context tx_ops db =
               !current_schema
               datoms)
   in
-  (* pre-scan entity positions only (db_id, add/retract entity, raw datom e)
-     so tempid allocation cannot collide with explicit entity ids; refs in
-     value positions are deliberately excluded — upstream datascript resolves
-     tempids sequentially and lets forward value refs point at eids minted
-     later in the same tx *)
-  let rec max_explicit_entity_ref max_eid = function
-    | Entity_id e when e < 0 -> max_eid
-    | Entity_id e -> context.resolve_context.max_eid_with_entity_id max_eid e
-    | Lookup_ref (_, value) -> max_explicit_lookup_value max_eid value
-    | _ -> max_eid
-  and max_explicit_lookup_value max_eid = function
-    | Ref entity_id -> context.resolve_context.max_eid_with_entity_id max_eid entity_id
-    | Ref_to entity_ref -> max_explicit_entity_ref max_eid entity_ref
-    | List values | Vector values | Set values ->
-      List.fold_left max_explicit_lookup_value max_eid values
-    | Tuple values ->
-      List.fold_left
-        (fun max_eid -> function
-          | None -> max_eid
-          | Some value -> max_explicit_lookup_value max_eid value)
-        max_eid
-        values
-    | Map entries ->
-      List.fold_left
-        (fun max_eid (key, value) ->
-          max_explicit_lookup_value (max_explicit_lookup_value max_eid key) value)
-        max_eid
-        entries
-    | _ -> max_eid
-  and max_explicit_tx_value max_eid = function
-    | One_entity entity -> max_explicit_tx_entity max_eid entity
-    | Many_entities entities -> List.fold_left max_explicit_tx_entity max_eid entities
-    | _ -> max_eid
-  and max_explicit_tx_entity max_eid entity =
-    (* a db_id only reserves an entity id when the entity map materializes
-       datoms; an attribute-less nested entity is just a ref wrapper *)
-    let max_eid =
-      match entity.db_id, entity.attrs with
-      | Some entity_ref, _ :: _ -> max_explicit_entity_ref max_eid entity_ref
-      | _ -> max_eid
-    in
-    entity.attrs
-    |> List.fold_left (fun max_eid (_, tx_value) -> max_explicit_tx_value max_eid tx_value) max_eid
-  and max_explicit_tx_op max_eid = function
-    | Add (entity_ref, _, _) -> max_explicit_entity_ref max_eid entity_ref
-    | Retract (entity_ref, _, _) -> max_explicit_entity_ref max_eid entity_ref
-    | RetractEntity entity_ref | RetractAttr (entity_ref, _) -> max_explicit_entity_ref max_eid entity_ref
-    | CompareAndSet (entity_ref, _, _, _) -> max_explicit_entity_ref max_eid entity_ref
-    | Entity entity -> max_explicit_tx_entity max_eid entity
-    | Raw_datom d -> context.resolve_context.max_eid_with_entity_id max_eid d.e
-    | InstallTxFn (entity_ref, _) -> max_explicit_entity_ref max_eid entity_ref
-    | CallIdent (entity_ref, _) -> max_explicit_entity_ref max_eid entity_ref
-    | Call _ -> max_eid
-  in
-  let initial_max_eid = List.fold_left max_explicit_tx_op db.max_eid tx_ops in
+  (* upstream resolves a transaction strictly in mention order: explicit
+     entity ids do not reserve ids before their datoms materialize, so a
+     tempid may allocate the same id that a later explicit datom uses. *)
+  let initial_max_eid = db.max_eid in
   let max_tx_seen = ref tx in
   let deferred_ops = ref [] in
   (* upstream ::value-tempids, keyed by resolved eid: a value-position
@@ -684,6 +651,28 @@ let apply_tx context tx_ops db =
   let value_tempids : (entity_id, string) Hashtbl.t = Hashtbl.create 8 in
   let materialized_eids : (entity_id, unit) Hashtbl.t = Hashtbl.create 8 in
   let mark_materialized eid = Hashtbl.replace materialized_eids eid () in
+  let advance_max_eid_for_tx_data max_eid datom_tx_data =
+    List.fold_left
+      (fun max_eid d ->
+        if d.added then
+          context.resolve_context.max_eid_with_entity_id max_eid d.e
+        else
+          max_eid)
+      max_eid
+      datom_tx_data
+  in
+  let explicit_entity_position max_eid = function
+    | Entity_id e when e >= 0 -> context.resolve_context.max_eid_with_entity_id max_eid e
+    | _ -> max_eid
+  in
+  let advance_max_eid_for_raw_datom max_eid d =
+    if d.added then
+      context.resolve_context.max_eid_in_value
+        (context.resolve_context.max_eid_with_entity_id max_eid d.e)
+        d.v
+    else
+      max_eid
+  in
   let validate_tempid_usage tx_data =
     (* no value-position tempid ever appeared, so there is nothing to
        materialize or report — skip the tx_data scan entirely *)
@@ -747,105 +736,13 @@ let apply_tx context tx_ops db =
        records it in ::tx-redundant, which still clears the value-tempid
        bound to the emitted datom's e *)
     if datom_tx_data = [] then mark_materialized emitted_e;
+    let max_eid = advance_max_eid_for_tx_data max_eid datom_tx_data in
     let tx_data = append_tx_data tx_data datom_tx_data in
     (* upstream updates the schema after each schema-field datom, so later
        datoms of the same entity see it *)
     (if attr = "db/ident" || List.mem attr context.schema_fields then
        refresh_schema datoms);
     datoms, max_eid, tempids, tx_data
-  in
-  let merge_tempid_entity tempid old_e target_e datoms tempids tx_data =
-    let db = current_db () in
-    (* the tempid's allocated eid remaps onto the existing entity: upstream
-       records (datom upserted-eid nil nil tx0) in ::tx-redundant, clearing
-       any value-tempid bound to it *)
-    mark_materialized target_e;
-    (match Hashtbl.find_opt value_tempids old_e with
-     | Some tempid ->
-       Hashtbl.remove value_tempids old_e;
-       Hashtbl.replace value_tempids target_e tempid
-     | None -> ());
-    if old_e <= db.max_eid then
-      invalid_arg
-        ("Conflicting upsert: "
-         ^ tempid
-         ^ " resolves both to "
-         ^ string_of_int old_e
-         ^ " and "
-         ^ string_of_int target_e);
-    let old_datoms = context.existing_entity_datoms datoms old_e in
-    let referring_datoms =
-      context.datoms_referencing_entity datoms old_e
-      |> List.filter (fun datom -> datom.e <> old_e)
-    in
-    let dedupe_facts datoms =
-      let buckets : (entity_id * attr, datom list) Hashtbl.t =
-        Hashtbl.create (List.length datoms)
-      in
-      List.filter
-        (fun d ->
-          let key = (d.e, d.a) in
-          match Hashtbl.find_opt buckets key with
-          | Some bucket when List.exists (context.same_fact d) bucket -> false
-          | Some bucket ->
-            Hashtbl.replace buckets key (d :: bucket);
-            true
-          | None ->
-            Hashtbl.replace buckets key [ d ];
-            true)
-        datoms
-      (* the old fold accumulated reversed — keep that output order *)
-      |> List.rev
-    in
-    let remapped_ref_datoms =
-      referring_datoms
-      |> List.map (remap_datom_entity context.resolve_context old_e target_e)
-      |> dedupe_facts
-    in
-    let remove_existing datom = { datom with added = false } in
-    let datoms =
-      context.refresh_db_indexes_with_tx_data
-        datoms
-        (List.map remove_existing (old_datoms @ referring_datoms))
-    in
-    let datoms =
-      context.refresh_db_indexes_with_tx_data datoms remapped_ref_datoms
-    in
-    let datoms, moved_tx_data_rev =
-      old_datoms
-      |> List.fold_left
-           (fun (datoms, moved_tx_data_rev) d ->
-             if context.is_tuple_attr db d.a then
-               datoms, moved_tx_data_rev
-             else
-               let d = remap_datom_entity context.resolve_context old_e target_e d in
-               let datoms, datom_tx_data = context.add_user_datom_with_report db tx datoms d in
-               datoms, append_tx_data moved_tx_data_rev datom_tx_data)
-           (datoms, [])
-    in
-    let tx_data =
-      tx_data
-      |> List.filter_map (fun d ->
-        if d.e = old_e then None else Some (remap_datom_entity context.resolve_context old_e target_e d))
-    in
-    let tx_data = moved_tx_data_rev @ tx_data in
-    (* the tx_data entries of old_e were just remapped onto target_e; keep
-       the incremental schema bookkeeping aligned with them *)
-    (match Hashtbl.find_opt inc_tx_schema old_e with
-     | Some ds ->
-       Hashtbl.remove inc_tx_schema old_e;
-       let remapped = List.map (fun d -> { d with e = target_e }) ds in
-       let existing =
-         Option.value (Hashtbl.find_opt inc_tx_schema target_e) ~default:[]
-       in
-       Hashtbl.replace inc_tx_schema target_e (remapped @ existing)
-     | None -> ());
-    pending_schema_rev
-    := List.map
-         (fun d -> if d.e = old_e then { d with e = target_e } else d)
-         !pending_schema_rev;
-    let tempids = remap_tempid_entity old_e target_e tempids in
-    datoms, tempids, tx_data
   in
   let tuple_identity_target_for_add datoms e attr value =
     let db = current_db () in
@@ -873,8 +770,7 @@ let apply_tx context tx_ops db =
     if context.is_unique_identity db attr then
       match context.resolve_context.entid datoms attr value, tempid_map_find tempids tempid with
       | Some target_e, Some old_e when old_e <> target_e ->
-        let datoms, tempids, tx_data = merge_tempid_entity tempid old_e target_e datoms tempids tx_data in
-        target_e, datoms, context.resolve_context.max_eid_with_entity_id max_eid target_e, remember_tempid tempids tempid target_e, tx_data
+        raise (Retry_upsert (tempid, old_e, target_e, tempids))
       | Some target_e, _ ->
         mark_materialized target_e;
         target_e, datoms, context.resolve_context.max_eid_with_entity_id max_eid target_e, remember_tempid tempids tempid target_e, tx_data
@@ -885,8 +781,7 @@ let apply_tx context tx_ops db =
       let e, max_eid, tempids = resolve_entity_ref context.resolve_context db datoms tx max_eid tempids (Temp_id tempid) in
       match tuple_identity_target_for_add datoms e attr value with
       | Some target_e ->
-        let datoms, tempids, tx_data = merge_tempid_entity tempid e target_e datoms tempids tx_data in
-        target_e, datoms, context.resolve_context.max_eid_with_entity_id max_eid target_e, remember_tempid tempids tempid target_e, tx_data
+        raise (Retry_upsert (tempid, e, target_e, tempids))
       | None -> e, datoms, max_eid, tempids, tx_data
   in
   let is_forward_nested_attr = function
@@ -942,14 +837,21 @@ let apply_tx context tx_ops db =
             resolve_add_tempid datoms max_eid tempids tx_data tempid a v
           in
           e, v, datoms, max_eid, tempids, tx_data
-        | _ ->
-          let e, max_eid, tempids = resolve_entity_ref context.resolve_context db datoms tx max_eid tempids e in
+        | entity_ref ->
+          let e, max_eid, tempids = resolve_entity_ref context.resolve_context db datoms tx max_eid tempids entity_ref in
+          (* The entity position of an add is mentioned before its value.
+             Reserve an explicit id at that point, without reintroducing the
+             old transaction-wide pre-scan: tempids in earlier ops still
+             allocate first, while value-position tempids in this op allocate
+             after this entity id. *)
+          let max_eid = explicit_entity_position max_eid entity_ref in
           let v, max_eid, tempids = resolve_value_for_attr ~value_tempids context.resolve_context db a datoms tx max_eid tempids v in
           e, v, datoms, max_eid, tempids, tx_data
       in
       let d = context.datom ~tx ~e ~a ~v () in
       let datoms, datom_tx_data = context.add_user_datom_with_report db tx datoms d in
       if datom_tx_data = [] then mark_materialized e;
+      let max_eid = advance_max_eid_for_tx_data max_eid datom_tx_data in
       datoms, max_eid, tempids, append_tx_data tx_data datom_tx_data
     | Retract (e, a, value) ->
       let e, max_eid, tempids = resolve_optional_existing_entity_ref context.resolve_context db datoms tx max_eid tempids e in
@@ -978,8 +880,9 @@ let apply_tx context tx_ops db =
          note_schema_field_retraction datoms e a;
          let datoms, datom_tx_data = context.retract_user_attr_with_report db tx datoms e a None in
          datoms, max_eid, tempids, append_tx_data tx_data datom_tx_data)
-    | CompareAndSet (e, a, expected, new_value) ->
-      let e, max_eid, tempids = resolve_existing_entity_ref context.resolve_context db datoms tx max_eid tempids e in
+    | CompareAndSet (entity_ref, a, expected, new_value) ->
+      let e, max_eid, tempids = resolve_existing_entity_ref context.resolve_context db datoms tx max_eid tempids entity_ref in
+      let max_eid = explicit_entity_position max_eid entity_ref in
       let expected, max_eid, tempids = resolve_optional_value_for_attr ~value_tempids context.resolve_context db a datoms tx max_eid tempids expected in
       let new_value, max_eid, tempids = resolve_value_for_attr ~value_tempids context.resolve_context db a datoms tx max_eid tempids new_value in
       let tx_db = db_with_current_metadata datoms in
@@ -988,16 +891,23 @@ let apply_tx context tx_ops db =
       let d = context.datom ~tx ~e ~a ~v:new_value () in
       let datoms, datom_tx_data = context.add_user_datom_with_report db tx datoms d in
       if datom_tx_data = [] then mark_materialized e;
+      let max_eid = advance_max_eid_for_tx_data max_eid datom_tx_data in
       datoms, max_eid, tempids, append_tx_data tx_data datom_tx_data
     | Raw_datom d ->
       let d = context.normalize_datom_for_schema db.schema d in
       max_tx_seen := max !max_tx_seen d.tx;
       if d.added then
+        (* Raw datoms are the init/restore representation: like init-max-eid
+           upstream, processing one covers both its entity position and entity
+           ids in ref values. Do this whether or not the fact was redundant;
+           a raw mention is part of the restore allocation base. *)
+        let max_eid = advance_max_eid_for_raw_datom max_eid d in
         let datoms, datom_tx_data =
           context.add_active_datom_with_report ~allow_tuple:true ~validate_value:false db d.tx datoms d
         in
         if datom_tx_data = [] then mark_materialized d.e;
-        datoms, context.resolve_context.max_eid_in_value (context.resolve_context.max_eid_with_entity_id max_eid d.e) d.v, tempids, append_tx_data tx_data datom_tx_data
+        let max_eid = advance_max_eid_for_tx_data max_eid datom_tx_data in
+        datoms, max_eid, tempids, append_tx_data tx_data datom_tx_data
       else
         begin
         if d.a = "db/ident" then note_schema_ident_retraction datoms d.e (Some d.v);
@@ -1009,7 +919,7 @@ let apply_tx context tx_ops db =
           context.retract_user_attr_with_report db d.tx datoms d.e d.a
             (match d.v with Nil -> None | v -> Some v)
         in
-        datoms, context.resolve_context.max_eid_in_value (context.resolve_context.max_eid_with_entity_id max_eid d.e) d.v, tempids, append_tx_data tx_data datom_tx_data
+        datoms, max_eid, tempids, append_tx_data tx_data datom_tx_data
         end
     | Call f ->
       let db_for_call = { (db_with_current_metadata datoms) with max_eid } in
@@ -1086,7 +996,7 @@ let apply_tx context tx_ops db =
              let datoms, tempids, tx_data =
                match tempid_map_find tempids tempid with
                | Some old_e when old_e <> target_e ->
-                 merge_tempid_entity tempid old_e target_e datoms tempids tx_data
+                 raise (Retry_upsert (tempid, old_e, target_e, tempids))
                | Some _ -> datoms, tempids, tx_data
                | None -> datoms, remember_tempid tempids tempid target_e, tx_data
              in
@@ -1095,16 +1005,23 @@ let apply_tx context tx_ops db =
              mark_materialized target_e;
              target_e, datoms, context.resolve_context.max_eid_with_entity_id max_eid target_e, tempids, tx_data
            | None ->
+             let max_eid_for_allocation =
+               match tempid_map_find tempids tempid with
+               | Some _ -> max_eid
+               | None -> max_eid
+             in
              let e, max_eid, tempids =
-               resolve_entity_ref context.resolve_context db datoms tx max_eid tempids (Temp_id tempid)
+               resolve_entity_ref context.resolve_context db datoms tx max_eid_for_allocation tempids (Temp_id tempid)
              in
              e, datoms, max_eid, tempids, tx_data)
         | Some entity_ref ->
           let e, max_eid, tempids = resolve_entity_ref context.resolve_context db datoms tx max_eid tempids entity_ref in
+          let max_eid = explicit_entity_position max_eid entity_ref in
           context.validate_explicit_upsert_target db datoms e probe_attrs;
           e, datoms, max_eid, tempids, tx_data
         | None ->
-          let e = context.resolve_context.allocate_entity_id max_eid in
+          let max_eid_for_allocation = max_eid in
+          let e = context.resolve_context.allocate_entity_id max_eid_for_allocation in
           (match context.entity_unique_identity db datoms probe_attrs with
            | Some e ->
              mark_materialized e;
@@ -1150,6 +1067,7 @@ let apply_tx context tx_ops db =
             context.add_active_datom_with_report db tx datoms (context.datom ~tx ~e:actual_e ~a:actual_attr ~v:actual_value ())
           in
           if datom_tx_data = [] then mark_materialized actual_e;
+          let max_eid = advance_max_eid_for_tx_data max_eid datom_tx_data in
           ( datoms
           , max_eid
           , tempids
@@ -1293,7 +1211,8 @@ let apply_tx context tx_ops db =
           mark_materialized e;
           e, context.resolve_context.max_eid_with_entity_id max_eid e
         | None ->
-          let e = context.resolve_context.allocate_entity_id max_eid in
+          let max_eid_for_allocation = max_eid in
+          let e = context.resolve_context.allocate_entity_id max_eid_for_allocation in
           e, context.resolve_context.max_eid_with_entity_id max_eid e
       in
       let apply_attr (datoms, max_eid, tempids, tx_data) (attr, tx_value) =
@@ -1672,7 +1591,8 @@ let apply_tx context tx_ops db =
                      match tempid_map_find tempids_rev tempid with
                      | Some entity_id -> entity_id, max_eid, tempids_rev
                      | None ->
-                       let entity_id = context.resolve_context.allocate_entity_id max_eid in
+                       let max_eid_for_allocation = max_eid in
+                       let entity_id = context.resolve_context.allocate_entity_id max_eid_for_allocation in
                        ( entity_id
                        , context.resolve_context.max_eid_with_entity_id max_eid entity_id
                        , remember_tempid tempids_rev tempid entity_id )
@@ -1738,11 +1658,11 @@ let apply_tx context tx_ops db =
       (* first_op_hit: when the add op that triggered this resolution
          itself carries a unique-identity attr hitting an existing entity,
          the slow path direct-binds the tempid at that very op — no
-         provisional allocation, no merge. any other shape means the slow
-         path allocates provisionally first and merges (discarding the
-         id) when a later op in the group hits — the fast path's atomic
-         group resolution cannot reproduce that discarded id, and the
-         waste shifts every later allocation, so it must bail instead *)
+         provisional allocation and no retry. any other shape means the
+         slow path allocates provisionally first and then retries the whole
+         transaction with the tempid prebound when a later op in the group
+         hits. the fast path's atomic group resolution cannot reproduce
+         that control flow, so it must bail instead *)
       let resolve_tempid_add_group max_eid tempids tempid attrs first_op_hit =
         let resolved_attrs, max_eid, tempids = resolve_tempid_add_attrs max_eid tempids attrs in
         if duplicate_cardinality_one resolved_attrs then
@@ -1764,10 +1684,10 @@ let apply_tx context tx_ops db =
               | Some target_e, Some old_e when old_e <> target_e && old_e > db.max_eid ->
                 (* the tempid was provisionally allocated mid-tx and now
                    upserts onto an existing entity: upstream and the slow
-                   path merge the provisional id onto the target, rewriting
-                   already-emitted datoms. the fast path emits facts as it
-                   goes and cannot rewrite them — bail so the whole tx runs
-                   on the slow path, which implements the merge *)
+                   path retry the transaction with the tempid prebound. the
+                   fast path emits facts as it goes and cannot restart — bail
+                   so the whole tx runs on the slow path, which implements
+                   the retry *)
                 None
               | Some target_e, Some old_e when old_e <> target_e ->
                 invalid_arg
@@ -1860,6 +1780,7 @@ let apply_tx context tx_ops db =
             None
           else
             let entity_id = context.resolve_context.validate_entity_id entity_id in
+            let max_eid = explicit_entity_position max_eid (Entity_id entity_id) in
             let resolved_attrs, max_eid, tempids = resolve_fast_attrs max_eid tempids attrs in
             let entity_facts = facts_for_resolved_attrs entity_id resolved_attrs in
             List.iter emit_add entity_facts;
@@ -1880,10 +1801,10 @@ let apply_tx context tx_ops db =
                (match target, existing_tempid with
                 | Some target_e, Some old_e when old_e <> target_e && old_e > db.max_eid ->
                   (* provisional mid-tx allocation that now upserts onto an
-                     existing entity: upstream and the slow path merge the
-                     provisional id onto the target, rewriting already-emitted
-                     datoms. the fast path cannot rewrite the facts it already
-                     emitted — bail so the whole tx runs on the slow path *)
+                     existing entity: upstream and the slow path retry the
+                     transaction with the tempid prebound. the fast path cannot
+                     restart after the facts it already emitted — bail so the
+                     whole tx runs on the slow path *)
                   None
                 | _ ->
                   let entity_id, max_eid =
@@ -1901,7 +1822,8 @@ let apply_tx context tx_ops db =
                       entity_id, context.resolve_context.max_eid_with_entity_id max_eid entity_id
                     | None, Some entity_id -> entity_id, max_eid
                     | None, None ->
-                      let entity_id = context.resolve_context.allocate_entity_id max_eid in
+                      let max_eid_for_allocation = max_eid in
+                      let entity_id = context.resolve_context.allocate_entity_id max_eid_for_allocation in
                       entity_id, context.resolve_context.max_eid_with_entity_id max_eid entity_id
                   in
                   let entity_facts = facts_for_resolved_attrs entity_id resolved_attrs in
@@ -1914,6 +1836,7 @@ let apply_tx context tx_ops db =
       in
       let build_add (facts_rev, max_eid, tempids) = function
         | Add (Entity_id entity_id, attr, value) ->
+          let max_eid = explicit_entity_position max_eid (Entity_id entity_id) in
           let value, max_eid, tempids = resolve_fast_value_for_attr attr value max_eid tempids in
           let fact = context.datom ~tx ~e:entity_id ~a:attr ~v:value () in
           emit_add fact;
@@ -2012,7 +1935,7 @@ let apply_tx context tx_ops db =
            let tx_data = List.rev !tx_data_rev in
            let max_eid =
              List.fold_left
-               (fun max_eid d -> context.resolve_context.max_eid_in_value (context.resolve_context.max_eid_with_entity_id max_eid d.e) d.v)
+               (fun max_eid d -> context.resolve_context.max_eid_with_entity_id max_eid d.e)
                max_eid
                facts
            in
@@ -2022,6 +1945,17 @@ let apply_tx context tx_ops db =
              , tempids
              , tx_data ))
   and apply_ops state tx_ops =
+    let reserve_deferred_entity_position max_eid tx_op =
+      (* Deferred execution must not move an explicit entity mention after
+         later tempid allocations: the op keeps its original position in the
+         transaction even while its lookup-ref value waits for a target. *)
+      match tx_op with
+      | Add (entity_ref, _, _) -> explicit_entity_position max_eid entity_ref
+      | Entity { db_id = Some entity_ref; attrs = _ :: _ } -> explicit_entity_position max_eid entity_ref
+      | Raw_datom d when d.added -> advance_max_eid_for_raw_datom max_eid d
+      | Retract _ | RetractEntity _ | RetractAttr _ | CompareAndSet _ | Entity _
+      | Raw_datom _ | InstallTxFn _ | CallIdent _ | Call _ -> max_eid
+    in
     List.fold_left
       (fun state tx_op ->
         try
@@ -2033,7 +1967,8 @@ let apply_tx context tx_ops db =
           (* The lookup ref target may be defined by a later op in this tx:
              queue the op and retry it once more datoms accumulate. *)
           deferred_ops := (tx_op, attr, value) :: !deferred_ops;
-          state)
+          let datoms, max_eid, tempids, tx_data = state in
+          datoms, reserve_deferred_entity_position max_eid tx_op, tempids, tx_data)
       state
       tx_ops
   in
@@ -2066,6 +2001,23 @@ let apply_tx context tx_ops db =
       else
         drain_deferred_ops state
   in
+  let reset_transaction_state () =
+    pending_schema_rev := [];
+    Hashtbl.reset inc_tx_schema;
+    applied_removed_attrs := [];
+    applied_removed_fields := [];
+    removed_schema_attrs := [];
+    removed_schema_fields := [];
+    ignored_schema_entities := [];
+    current_schema := db.schema;
+    current_tx_fns := db.tx_fns;
+    Hashtbl.clear value_tempids;
+    Hashtbl.clear materialized_eids;
+    deferred_ops := [];
+    max_tx_seen := tx;
+    Hashtbl.reset tx_memo.datoms;
+    tx_memo.base_max_eid <- db.max_eid
+  in
   let datoms, max_eid, tempids, tx_data, fast_tx_data =
     match (try try_apply_bulk_explicit_entities () with Unresolved_lookup_ref _ -> None) with
     | Some (datoms, max_eid, tempids, tx_data) ->
@@ -2075,8 +2027,42 @@ let apply_tx context tx_ops db =
          materialized eids; the slow path re-derives them *)
       Hashtbl.clear value_tempids;
       Hashtbl.clear materialized_eids;
-      let state = apply_ops (db, initial_max_eid, empty_tempid_map, []) tx_ops in
-      let datoms, max_eid, tempids, tx_data = drain_deferred_ops state in
+      let upserted_tempids = Hashtbl.create 4 in
+      let rec run_slow initial_tempids =
+        (* upstream retry-with-tempid restarts from the initial report.  The
+           database value is persistent, so reinstalling [db] discards every
+           datom and index update produced by the abandoned attempt; the
+           transaction-local mutable bookkeeping has to be reset explicitly. *)
+        reset_transaction_state ();
+        try
+          (* Bindings carried into a retry have already consumed their entity
+             ids. The upserted tempid itself is rebound before this point, so
+             its discarded provisional id is not included here; unrelated
+             preserved bindings remain consumed. *)
+          let retry_initial_max_eid =
+            tempid_map_order initial_tempids
+            |> List.fold_left
+                 (fun max_eid (_, entity_id) ->
+                   context.resolve_context.max_eid_with_entity_id max_eid entity_id)
+                 initial_max_eid
+          in
+          let state = apply_ops (db, retry_initial_max_eid, initial_tempids, []) tx_ops in
+          drain_deferred_ops state
+        with Retry_upsert (tempid, _old_e, target_e, tempids_at_conflict) ->
+          (match Hashtbl.find_opt upserted_tempids tempid with
+           | Some previous_e ->
+             invalid_arg
+               ("Conflicting upsert: "
+                ^ tempid
+                ^ " resolves both to "
+                ^ string_of_int target_e
+                ^ " and "
+                ^ string_of_int previous_e)
+           | None ->
+             Hashtbl.replace upserted_tempids tempid target_e;
+             run_slow (rebind_tempid tempids_at_conflict tempid target_e))
+      in
+      let datoms, max_eid, tempids, tx_data = run_slow empty_tempid_map in
       datoms, max_eid, tempids, tx_data, None
   in
   let tx_data =

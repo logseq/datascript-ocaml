@@ -1219,9 +1219,6 @@ let parse_pull_pattern db form =
 let parse_pull_pattern_string db input =
   Pull_parser_impl.parse_pattern_string pull_parser_context db input
 
-let result_of_datom_tx = Query.result_of_datom_tx
-let result_of_datom_op = Query.result_of_datom_op
-
 let resolve_query_value db value = resolve_ref_value ~preserve_vector:true db value
 
 let query_result_context db : Query.result_resolution_context =
@@ -1506,9 +1503,30 @@ let pattern_comparison_datoms db terms predicate threshold =
       Some attr
     | _ -> None
   in
+  let entity_constraint =
+    match terms with
+    | e_term :: _ -> query_entity_id_term db e_term
+    | [] -> No_eid_constraint
+  in
+  let tx_constraint =
+    match terms with
+    | [ _; _; _; tx_term ] | [ _; _; _; tx_term; _ ] -> query_tx_term (Some tx_term)
+    | _ -> None
+  in
+  let matches_constraints datom =
+    (match entity_constraint with
+     | Resolved_eid entity_id -> datom.e = entity_id
+     | Unresolved_eid -> false
+     | No_eid_constraint -> true)
+    &&
+    match tx_constraint with
+    | Some tx -> datom.tx = tx
+    | None -> true
+  in
+  let constrain datoms = Seq.filter matches_constraints datoms in
   match attr, predicate with
-  | Some attr, GreaterThan | Some attr, GreaterOrEqual -> Some (index_range db attr ~start:threshold ())
-  | Some attr, LessThan | Some attr, LessOrEqual -> Some (index_range db attr ~stop:threshold ())
+  | Some attr, GreaterThan | Some attr, GreaterOrEqual -> Some (constrain (index_range db attr ~start:threshold ()))
+  | Some attr, LessThan | Some attr, LessOrEqual -> Some (constrain (index_range db attr ~stop:threshold ()))
   | _ -> None
 
 let match_data_pattern_with_context context bindings e_term a_term v_term datom =
@@ -1520,15 +1538,14 @@ let match_data_pattern_with_context context bindings e_term a_term v_term datom 
 let match_data_pattern_tx_with_context context bindings e_term a_term v_term tx_term datom =
   match a_term with
   | QAttr attr when is_reverse_ref attr ->
-    let ( let* ) = Option.bind in
-    let* bindings = Query.match_reverse_pattern_clause context bindings e_term attr v_term datom in
-    Query.match_query_term context tx_term (result_of_datom_tx datom) bindings
+    Query.match_reverse_pattern_tx_clause context bindings e_term attr v_term tx_term datom
   | _ -> Query.match_pattern_tx_clause context bindings e_term a_term v_term tx_term datom
 
 let match_data_pattern_tx_op_with_context context bindings e_term a_term v_term tx_term op_term datom =
-  let ( let* ) = Option.bind in
-  let* bindings = match_data_pattern_tx_with_context context bindings e_term a_term v_term tx_term datom in
-  Query.match_query_term context op_term (result_of_datom_op datom) bindings
+  match a_term with
+  | QAttr attr when is_reverse_ref attr ->
+    Query.match_reverse_pattern_tx_op_clause context bindings e_term attr v_term tx_term op_term datom
+  | _ -> Query.match_pattern_tx_op_clause context bindings e_term a_term v_term tx_term op_term datom
 
 let query_source_context db : Query.source_context =
   let match_context = query_match_context db in

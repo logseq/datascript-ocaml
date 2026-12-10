@@ -66,13 +66,14 @@ let rec pull_limit_attr context = function
   | Pull_ref_default (attr, _, _)
   | Pull_ref_limit (attr, _, _)
   | Pull_ref_unlimited (attr, _)
-  | Pull_ref_xform (attr, _, _)
+  | Pull_ref_xform (attr, _, _) ->
+    Some attr
   | Pull_reverse_ref (attr, _)
   | Pull_reverse_ref_default (attr, _, _)
   | Pull_reverse_ref_limit (attr, _, _)
   | Pull_reverse_ref_unlimited (attr, _)
   | Pull_reverse_ref_xform (attr, _, _) ->
-    Some attr
+    Some (pull_ref_attr context attr)
   | Pull_as (selector, _) -> pull_limit_attr context selector
   | Pull_id | Pull_wildcard | Pull_recursive_ref _ -> None
 
@@ -190,29 +191,29 @@ let rec with_pull_ref_pattern context db selector pattern =
   match selector with
   | Pull_attr attr ->
     let name = checked_pull_ref_attr context db attr in
-    if context.is_reverse_ref attr then Pull_reverse_ref (name, pattern) else Pull_ref (name, pattern)
+    if context.is_reverse_ref attr then Pull_reverse_ref (attr, pattern) else Pull_ref (name, pattern)
   | Pull_attr_default (attr, default) ->
     let name = checked_pull_ref_attr context db attr in
     if context.is_reverse_ref attr then
-      Pull_reverse_ref_default (name, pattern, default)
+      Pull_reverse_ref_default (attr, pattern, default)
     else
       Pull_ref_default (name, pattern, default)
   | Pull_attr_limit (attr, limit) ->
     let name = checked_pull_ref_attr context db attr in
     if context.is_reverse_ref attr then
-      Pull_reverse_ref_limit (name, pattern, limit)
+      Pull_reverse_ref_limit (attr, pattern, limit)
     else
       Pull_ref_limit (name, pattern, limit)
   | Pull_attr_unlimited attr ->
     let name = checked_pull_ref_attr context db attr in
     if context.is_reverse_ref attr then
-      Pull_reverse_ref_unlimited (name, pattern)
+      Pull_reverse_ref_unlimited (attr, pattern)
     else
       Pull_ref_unlimited (name, pattern)
   | Pull_attr_xform (attr, f) ->
     let name = checked_pull_ref_attr context db attr in
     if context.is_reverse_ref attr then
-      Pull_reverse_ref_xform (name, pattern, f)
+      Pull_reverse_ref_xform (attr, pattern, f)
     else
       Pull_ref_xform (name, pattern, f)
   | Pull_as (selector, alias) -> Pull_as (with_pull_ref_pattern context db selector pattern, alias)
@@ -220,7 +221,9 @@ let rec with_pull_ref_pattern context db selector pattern =
 
 let rec with_pull_recursive_ref context db selector depth =
   match selector with
-  | Pull_attr attr -> Pull_recursive_ref (checked_pull_ref_attr context db attr, [], depth)
+  | Pull_attr attr ->
+    validate_pull_ref_attr context db attr;
+    Pull_recursive_ref (attr, [], depth)
   | Pull_as (selector, alias) -> Pull_as (with_pull_recursive_ref context db selector depth, alias)
   | _ -> invalid_arg "recursive pull applies only to attr selectors"
 

@@ -75,6 +75,20 @@ let normalize_stored_datom_with attr_by_name datom =
     (* older databases stored plain ints under instant attrs as Instant *)
     { datom with v = Instant millis }
   | Some { value_type = Some InstantType; _ }, Instant _ -> datom
+  | Some { value_type = Some NumberType; _ }, Int64 value ->
+    (* transit-json writes integral floats as bare JSON numbers and its
+       reader normalizes them back to integers, so the Float tag of an
+       integral float is lost on the wire. Upstream cljs has a single
+       number type (a double), so the canonical representation of a
+       number-typed value is Float; rebuild it when the round trip is
+       exact. Genuinely large ints that float64 cannot represent exactly
+       keep their Int64 tag - converting them would corrupt the value
+       itself, not just the tag. *)
+    let float = Int64.to_float value in
+    if Float.abs float < 9.223372036854775808e18 && Int64.equal (Int64.of_float float) value then
+      { datom with v = Float float }
+    else
+      datom
   | Some { value_type = Some TupleType; _ }, Vector values ->
     { datom with v = Tuple (List.map (fun value -> Some value) values) }
   | Some { value_type = Some TupleType; _ }, List values ->

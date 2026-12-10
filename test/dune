@@ -264,3 +264,19 @@
  (name test_query_bound_constants)
  (modules test_query_bound_constants)
  (libraries datascript-ocaml-native))
+
+(test
+ (name fix_wave2_storage)
+ (modules fix_wave2_storage)
+ (libraries datascript-ocaml-native datascript-ocaml-native.sqlite melange-transit-native unix))
+
+(test
+ (name fix_wave2_query)
+ (modules fix_wave2_query)
+ (libraries datascript-ocaml-native datascript-ocaml-native.sqlite melange-transit-native unix))
+
+(test
+ (name fix_wave2_tx)
+ (modules fix_wave2_tx)
+ (libraries datascript-ocaml-native datascript-ocaml-native.sqlite melange-transit-native unix))
+

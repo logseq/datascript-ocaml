@@ -164,11 +164,12 @@ end) = struct
     | QVar _ | QEntity _ | QAttr _ | QValue _ | QWildcard -> true
     | QIdent _ | QLookupRef _ | QSource _ -> false
 
+  let pattern_vars_unique terms =
+    let var_count = List.length (List.filter_map (function QVar var -> Some var | _ -> None) terms) in
+    List.length (unique_vars terms) = var_count
+
   let direct_pattern_terms terms =
-    List.for_all direct_pattern_term terms
-    &&
-    let vars = unique_vars terms in
-    List.length vars = List.length (List.filter_map (function QVar var -> Some var | _ -> None) terms)
+    List.for_all direct_pattern_term terms && pattern_vars_unique terms
 
   let result_of_pattern_position datom position =
     match position with
@@ -308,7 +309,7 @@ end) = struct
       (* Rows are provably unique when every pattern position is either
          projected (a var) or constant: each datom then yields at most one
          row, and distinct datoms cannot collapse onto the same row. *)
-      let unique_rows = List.for_all (fun term -> term <> QWildcard) terms in
+      let unique_rows = List.for_all (fun term -> term <> QWildcard) terms && pattern_vars_unique terms in
       Some { attrs; rows; lookup_vars; unique_rows }
 
   let reverse_comparison_predicate = function
@@ -1116,7 +1117,7 @@ end) = struct
       let attrs = unique_vars terms in
       let lookup_vars = relation_lookup_vars source_db terms in
       let rows = relation_rows_of_pattern_datoms source_context source_db attrs terms datoms in
-      let unique_rows = List.for_all (fun term -> term <> QWildcard) terms in
+      let unique_rows = List.for_all (fun term -> term <> QWildcard) terms && pattern_vars_unique terms in
       Some { attrs; rows; lookup_vars; unique_rows }
     | _ -> None
 
