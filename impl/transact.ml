@@ -1744,27 +1744,37 @@ let apply_tx context tx_ops db =
            | None -> None
            | Some target ->
              let existing_tempid = tempid_map_find tempids tempid in
-             let entity_id, max_eid =
-               match target, existing_tempid with
-               | Some target_e, Some old_e when old_e <> target_e ->
-                 invalid_arg
-                   ("Conflicting upsert: "
-                    ^ tempid
-                    ^ " resolves both to "
-                    ^ string_of_int old_e
-                    ^ " and "
-                    ^ string_of_int target_e)
-               | Some entity_id, _ ->
-                 (* unique-identity upsert hit: cljs emits
-                    ::tx-redundant which clears value tempids *)
-                 mark_materialized entity_id;
-                 entity_id, context.resolve_context.max_eid_with_entity_id max_eid entity_id
-               | None, Some entity_id -> entity_id, max_eid
-               | None, None ->
-                 let entity_id = context.resolve_context.allocate_entity_id max_eid in
-                 entity_id, context.resolve_context.max_eid_with_entity_id max_eid entity_id
-             in
-             Some (max_eid, remember_fast_tempid tempids tempid entity_id))
+             (match target, existing_tempid with
+              | Some target_e, Some old_e when old_e <> target_e && old_e > db.max_eid ->
+                (* the tempid was provisionally allocated mid-tx and now
+                   upserts onto an existing entity: upstream and the slow
+                   path merge the provisional id onto the target, rewriting
+                   already-emitted datoms. the fast path emits facts as it
+                   goes and cannot rewrite them — bail so the whole tx runs
+                   on the slow path, which implements the merge *)
+                None
+              | Some target_e, Some old_e when old_e <> target_e ->
+                invalid_arg
+                  ("Conflicting upsert: "
+                   ^ tempid
+                   ^ " resolves both to "
+                   ^ string_of_int old_e
+                   ^ " and "
+                   ^ string_of_int target_e)
+              | _ ->
+                let entity_id, max_eid =
+                  match target, existing_tempid with
+                  | Some entity_id, _ ->
+                    (* unique-identity upsert hit: cljs emits
+                       ::tx-redundant which clears value tempids *)
+                    mark_materialized entity_id;
+                    entity_id, context.resolve_context.max_eid_with_entity_id max_eid entity_id
+                  | None, Some entity_id -> entity_id, max_eid
+                  | None, None ->
+                    let entity_id = context.resolve_context.allocate_entity_id max_eid in
+                    entity_id, context.resolve_context.max_eid_with_entity_id max_eid entity_id
+                in
+                Some (max_eid, remember_fast_tempid tempids tempid entity_id)))
       in
       let tempid_add_group_tbl = Hashtbl.create 16 in
       List.iter
@@ -1851,30 +1861,39 @@ let apply_tx context tx_ops db =
              | None -> None
              | Some target ->
                let existing_tempid = tempid_map_find tempids tempid in
-               let entity_id, max_eid =
-                 match target, existing_tempid with
-                 | Some target_e, Some old_e when old_e <> target_e ->
-                   invalid_arg
-                     ("Conflicting upsert: "
-                      ^ tempid
-                      ^ " resolves both to "
-                      ^ string_of_int old_e
-                      ^ " and "
-                      ^ string_of_int target_e)
-                 | Some entity_id, _ ->
-                   mark_materialized entity_id;
-                   entity_id, context.resolve_context.max_eid_with_entity_id max_eid entity_id
-                 | None, Some entity_id -> entity_id, max_eid
-                 | None, None ->
-                   let entity_id = context.resolve_context.allocate_entity_id max_eid in
-                   entity_id, context.resolve_context.max_eid_with_entity_id max_eid entity_id
-               in
-               let entity_facts = facts_for_resolved_attrs entity_id resolved_attrs in
-               List.iter emit_add entity_facts;
-               Some
-                 ( List.rev_append entity_facts facts_rev
-                 , max_eid
-                 , remember_fast_tempid tempids tempid entity_id ))
+               (match target, existing_tempid with
+                | Some target_e, Some old_e when old_e <> target_e && old_e > db.max_eid ->
+                  (* provisional mid-tx allocation that now upserts onto an
+                     existing entity: upstream and the slow path merge the
+                     provisional id onto the target, rewriting already-emitted
+                     datoms. the fast path cannot rewrite the facts it already
+                     emitted — bail so the whole tx runs on the slow path *)
+                  None
+                | _ ->
+                  let entity_id, max_eid =
+                    match target, existing_tempid with
+                    | Some target_e, Some old_e when old_e <> target_e ->
+                      invalid_arg
+                        ("Conflicting upsert: "
+                         ^ tempid
+                         ^ " resolves both to "
+                         ^ string_of_int old_e
+                         ^ " and "
+                         ^ string_of_int target_e)
+                    | Some entity_id, _ ->
+                      mark_materialized entity_id;
+                      entity_id, context.resolve_context.max_eid_with_entity_id max_eid entity_id
+                    | None, Some entity_id -> entity_id, max_eid
+                    | None, None ->
+                      let entity_id = context.resolve_context.allocate_entity_id max_eid in
+                      entity_id, context.resolve_context.max_eid_with_entity_id max_eid entity_id
+                  in
+                  let entity_facts = facts_for_resolved_attrs entity_id resolved_attrs in
+                  List.iter emit_add entity_facts;
+                  Some
+                    ( List.rev_append entity_facts facts_rev
+                    , max_eid
+                    , remember_fast_tempid tempids tempid entity_id )))
         | _ -> None
       in
       let build_add (facts_rev, max_eid, tempids) = function
