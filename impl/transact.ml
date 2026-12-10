@@ -1729,45 +1729,47 @@ let apply_tx context tx_ops db =
         |> List.map (fun (attr, value) -> attr, One_value value)
         |> resolve_fast_attrs max_eid tempids
       in
-      let prepare_tempid_adds max_eid =
-        let rec loop max_eid tempids = function
-          | [] -> Some (max_eid, tempids)
-          | (tempid, attrs) :: rest ->
-            let resolved_attrs, max_eid, tempids = resolve_tempid_add_attrs max_eid tempids attrs in
-            if duplicate_cardinality_one resolved_attrs then
-              None
-            else
-              (match unique_identity_target resolved_attrs with
-               | None -> None
-               | Some target ->
-                 let existing_tempid = tempid_map_find tempids tempid in
-                 let entity_id, max_eid =
-                   match target, existing_tempid with
-                   | Some target_e, Some old_e when old_e <> target_e ->
-                     invalid_arg
-                       ("Conflicting upsert: "
-                        ^ tempid
-                        ^ " resolves both to "
-                        ^ string_of_int old_e
-                        ^ " and "
-                        ^ string_of_int target_e)
-                   | Some entity_id, _ ->
-                     (* unique-identity upsert hit: cljs emits
-                        ::tx-redundant which clears value tempids *)
-                     mark_materialized entity_id;
-                     entity_id, context.resolve_context.max_eid_with_entity_id max_eid entity_id
-                   | None, Some entity_id -> entity_id, max_eid
-                   | None, None ->
-                     let entity_id = context.resolve_context.allocate_entity_id max_eid in
-                     entity_id, context.resolve_context.max_eid_with_entity_id max_eid entity_id
-                 in
-                 loop
-                   max_eid
-                   (remember_fast_tempid tempids tempid entity_id)
-                   rest)
-        in
-        loop max_eid empty_tempid_map tempid_add_groups
+      (* resolve one tempid-add group lazily at its first op encounter:
+         resolving every group upfront (like a prepass) allocated entity
+         ids for add-tempids before entity-map tempids regardless of
+         mention order, while upstream — and the slow path — allocate in
+         tx-op order. the tempids map is observable in the tx report, so
+         allocation must follow first-mention order across the tx *)
+      let resolve_tempid_add_group max_eid tempids tempid attrs =
+        let resolved_attrs, max_eid, tempids = resolve_tempid_add_attrs max_eid tempids attrs in
+        if duplicate_cardinality_one resolved_attrs then
+          None
+        else
+          (match unique_identity_target resolved_attrs with
+           | None -> None
+           | Some target ->
+             let existing_tempid = tempid_map_find tempids tempid in
+             let entity_id, max_eid =
+               match target, existing_tempid with
+               | Some target_e, Some old_e when old_e <> target_e ->
+                 invalid_arg
+                   ("Conflicting upsert: "
+                    ^ tempid
+                    ^ " resolves both to "
+                    ^ string_of_int old_e
+                    ^ " and "
+                    ^ string_of_int target_e)
+               | Some entity_id, _ ->
+                 (* unique-identity upsert hit: cljs emits
+                    ::tx-redundant which clears value tempids *)
+                 mark_materialized entity_id;
+                 entity_id, context.resolve_context.max_eid_with_entity_id max_eid entity_id
+               | None, Some entity_id -> entity_id, max_eid
+               | None, None ->
+                 let entity_id = context.resolve_context.allocate_entity_id max_eid in
+                 entity_id, context.resolve_context.max_eid_with_entity_id max_eid entity_id
+             in
+             Some (max_eid, remember_fast_tempid tempids tempid entity_id))
       in
+      let tempid_add_group_tbl = Hashtbl.create 16 in
+      List.iter
+        (fun (tempid, attrs) -> Hashtbl.replace tempid_add_group_tbl tempid attrs)
+        tempid_add_groups;
       let tx_data_rev = ref [] in
       (* txs without retract ops emit facts through the plain per-fact
          path; txs with retracts need a staged effective view so an op
@@ -1897,9 +1899,26 @@ let apply_tx context tx_ops db =
              emit_add fact;
              Some (fact :: facts_rev, max_eid, tempids))
         | Add (Temp_id tempid, attr, value) ->
-          (match tempid_map_find tempids tempid with
+          let binding =
+            match tempid_map_find tempids tempid with
+            | Some entity_id -> Some (entity_id, max_eid, tempids)
+            | None ->
+              (* first mention of this tempid is an add op: resolve its
+                 whole group now — not in an upfront prepass — so entity
+                 ids allocate in first-mention order across the tx *)
+              (match Hashtbl.find_opt tempid_add_group_tbl tempid with
+               | None -> None
+               | Some group_attrs ->
+                 (match resolve_tempid_add_group max_eid tempids tempid group_attrs with
+                  | None -> None
+                  | Some (max_eid, tempids) ->
+                    (match tempid_map_find tempids tempid with
+                     | None -> None
+                     | Some entity_id -> Some (entity_id, max_eid, tempids))))
+          in
+          (match binding with
            | None -> None
-           | Some entity_id ->
+           | Some (entity_id, max_eid, tempids) ->
              let value, max_eid, tempids = resolve_fast_value_for_attr attr value max_eid tempids in
              let fact = context.datom ~tx ~e:entity_id ~a:attr ~v:value () in
              emit_add fact;
@@ -1935,10 +1954,7 @@ let apply_tx context tx_ops db =
            | None -> None
            | Some state -> build state rest)
       in
-      (match prepare_tempid_adds initial_max_eid with
-       | None -> None
-       | Some (initial_max_eid, tempids) ->
-      (match build ([], initial_max_eid, tempids) tx_ops with
+      (match build ([], initial_max_eid, empty_tempid_map) tx_ops with
        | None -> None
        | Some (facts_rev, max_eid, tempids) ->
          let facts = List.rev facts_rev in
@@ -1962,8 +1978,7 @@ let apply_tx context tx_ops db =
              ( db
              , max_eid
              , tempids
-             
-             , tx_data )))
+             , tx_data ))
   and apply_ops state tx_ops =
     List.fold_left
       (fun state tx_op ->
