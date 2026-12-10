@@ -482,18 +482,27 @@ let int_of_raw label v =
   | Some value -> value
   | None -> invalid_arg (label ^ " must be a Transit integer")
 
+let integral_int64 number =
+  if Float.equal number (floor number)
+     && number >= Int64.to_float Int64.min_int
+     && number <= Int64.to_float Int64.max_int
+  then
+    let int64 = Int64.of_float number in
+    if Float.equal (Int64.to_float int64) number then Some int64 else None
+  else None
+
+let int64_or_float number =
+  match integral_int64 number with
+  | Some int64 -> Int64 int64
+  | None -> Float number
+
 let rec value_of_raw (v : Raw.t) : Ds.value =
   match Js.Json.classify (Obj.magic v) with
   | JSONNull -> Nil
   | JSONFalse -> Bool false
   | JSONTrue -> Bool true
   | JSONString text -> String text
-  | JSONNumber number ->
-    if Float.equal number (floor number)
-       && number >= Float.of_int min_int
-       && number <= Float.of_int max_int
-    then Int64 (Int64.of_float number)
-    else Float number
+  | JSONNumber number -> int64_or_float number
   | JSONArray values ->
     Vector (List.map (fun item -> value_of_raw (Obj.magic item)) (Array.to_list values))
   | JSONObject _ ->
@@ -655,11 +664,15 @@ let rec transit_of_raw (v : Raw.t) : Transit.value =
   | JSONTrue -> Transit.Bool true
   | JSONString text -> Transit.String text
   | JSONNumber number ->
-    if Float.equal number (floor number)
-       && number >= Float.of_int min_int
-       && number <= Float.of_int max_int
-    then Transit.Int (int_of_float number)
-    else Transit.Float number
+    (match integral_int64 number with
+     | Some int64 when number < Float.of_int min_int || number > Float.of_int max_int ->
+       Transit.Int64 int64
+     | _ ->
+       if Float.equal number (floor number)
+          && number >= Float.of_int min_int
+          && number <= Float.of_int max_int
+       then Transit.Int (int_of_float number)
+       else Transit.Float number)
   | JSONArray values ->
     Transit.Array
       (List.map (fun item -> transit_of_raw (Obj.magic item)) (Array.to_list values))
