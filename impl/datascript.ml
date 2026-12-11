@@ -458,29 +458,11 @@ let tuple_direct_write_matches_sources_db schema_db db d =
 
 let validate_datom_value db d =
   if d.v = Nil then invalid_arg "Cannot store nil as a value";
-  let value_matches_type value value_type =
-    match value_type, value with
-    | RefType, Ref _ -> true
-    | TupleType, Tuple _ -> true
-    | StringType, String _ -> true
-    | KeywordType, Keyword _ -> true
-    | NumberType, (Int64 _ | Float _) -> true
-    | UuidType, Uuid _ -> true
-    | InstantType, Instant _ -> true
-    | _ -> false
-  in
   let validate_tuple_types attr values types =
+    (* upstream validates tuple arity only — element types are advisory
+       and wrong-typed values are stored as given *)
     if List.length values <> List.length types then
-      invalid_arg ("tuple attribute value arity mismatch: " ^ attr);
-    List.iter2
-      (fun value value_type ->
-        match value with
-        | None -> ()
-        | Some value ->
-          if not (value_matches_type value value_type) then
-            invalid_arg ("tuple attribute element type mismatch: " ^ attr))
-      values
-      types
+      invalid_arg ("tuple attribute value arity mismatch: " ^ attr)
   in
   match schema_attr db d.a with
   | Some { value_type = Some RefType; _ } ->
@@ -661,18 +643,22 @@ let rec retract_user_attr_with_report_db schema_db tx db e a value =
   in
   refresh_tuple_attrs_for_source_db schema_db tx db e a tx_data
 
-and tuple_value_db db e source_attrs =
-  Tuple (List.map (current_attr_value_db db e) source_attrs)
-
 and refresh_tuple_attrs_for_source_db schema_db tx db e source_attr tx_data =
   tuple_attrs_for_source schema_db source_attr
   |> List.fold_left
        (fun (db, tx_data) (tuple_attr, source_attrs) ->
-         let datom = datom ~tx ~e ~a:tuple_attr ~v:(tuple_value_db db e source_attrs) () in
-         let db, tuple_tx_data =
-           add_active_datom_with_report_db ~allow_tuple:true schema_db tx db datom
-         in
-         db, tx_data @ tuple_tx_data)
+         let slots = List.map (current_attr_value_db db e) source_attrs in
+         (* upstream drops the composite datom entirely once no source
+            component remains; a partial tuple keeps its nil holes *)
+         if List.for_all (fun slot -> slot = None) slots then
+           let db, tuple_tx_data = retract_active_datom_with_report_db tx db e tuple_attr None in
+           db, tx_data @ tuple_tx_data
+         else
+           let datom = datom ~tx ~e ~a:tuple_attr ~v:(Tuple slots) () in
+           let db, tuple_tx_data =
+             add_active_datom_with_report_db ~allow_tuple:true schema_db tx db datom
+           in
+           db, tx_data @ tuple_tx_data)
        (db, tx_data)
 
 let add_user_datom_with_report_db schema_db tx db d =
@@ -1432,8 +1418,6 @@ let pattern_datoms db e_term a_term v_term tx_term =
     | None -> true
   in
   match a_term, v with
-  | QAttr attr, _ when is_reverse_ref attr ->
-    query_attr_datoms_seq db Aevt ~a:(reverse_ref attr) ?tx ()
   | QAttr attr, Some value when not (pattern_value_needs_attr_resolution db attr value) ->
     if query_value_uses_avet value && query_attr_uses_avet db attr then
       query_attr_datoms_seq db Avet ?e ~a:attr ~v:value ?tx ()
@@ -1480,8 +1464,6 @@ let fold_pattern_datoms db e_term a_term v_term tx_term ~init ~f =
     | None -> true
   in
   match a_term, v with
-  | QAttr attr, _ when is_reverse_ref attr ->
-    fold_datoms f init db Aevt ~a:(reverse_ref attr) ?tx ()
   | QAttr attr, Some value when not (pattern_value_needs_attr_resolution db attr value) ->
     if query_value_uses_avet value && query_attr_uses_avet db attr then
       fold_datoms f init db Avet ?e ~a:attr ~v:value ?tx ()
@@ -1534,22 +1516,13 @@ let pattern_comparison_datoms db terms predicate threshold =
   | _ -> None
 
 let match_data_pattern_with_context context bindings e_term a_term v_term datom =
-  match a_term with
-  | QAttr attr when is_reverse_ref attr ->
-    Query.match_reverse_pattern_clause context bindings e_term attr v_term datom
-  | _ -> Query.match_pattern_clause context bindings e_term a_term v_term datom
+  Query.match_pattern_clause context bindings e_term a_term v_term datom
 
 let match_data_pattern_tx_with_context context bindings e_term a_term v_term tx_term datom =
-  match a_term with
-  | QAttr attr when is_reverse_ref attr ->
-    Query.match_reverse_pattern_tx_clause context bindings e_term attr v_term tx_term datom
-  | _ -> Query.match_pattern_tx_clause context bindings e_term a_term v_term tx_term datom
+  Query.match_pattern_tx_clause context bindings e_term a_term v_term tx_term datom
 
 let match_data_pattern_tx_op_with_context context bindings e_term a_term v_term tx_term op_term datom =
-  match a_term with
-  | QAttr attr when is_reverse_ref attr ->
-    Query.match_reverse_pattern_tx_op_clause context bindings e_term attr v_term tx_term op_term datom
-  | _ -> Query.match_pattern_tx_op_clause context bindings e_term a_term v_term tx_term op_term datom
+  Query.match_pattern_tx_op_clause context bindings e_term a_term v_term tx_term op_term datom
 
 let query_source_context db : Query.source_context =
   let match_context = query_match_context db in
@@ -2235,13 +2208,6 @@ module Query = struct
       None
 
   let entity_ids_with_attr db attr =
-    match reverse_base_attr attr with
-    | Some base ->
-      primary_attr_datoms db Aevt base
-      |> List.filter_map (fun (datom : datom) ->
-             (match datom.v with Ref id -> Some id | _ -> None))
-      |> List.sort_uniq compare
-    | None ->
     let rec collect previous acc = function
       | [] -> List.rev acc
       | datom :: rest ->
@@ -2252,19 +2218,18 @@ module Query = struct
     in
     collect None [] (primary_attr_datoms db Aevt attr)
 
-  let exact_attr_value_entity_ids db attr value =
+  (* missing? keeps reverse navigation upstream: a reverse missing attr
+     holds on entities referenced inbound through the base ref attr *)
+  let entity_ids_with_missing_attr db attr =
     match reverse_base_attr attr with
     | Some base ->
-      (* ?e :_a v — (v, a, ?e): entities referenced by src through base *)
-      (match resolve_query_value_for_attr db base value with
-       | Some (Ref src) ->
-         datoms db Eavt ~e:src ~a:base ()
-         |> Seq.filter_map (fun (datom : datom) ->
-                (match datom.v with Ref id -> Some id | _ -> None))
-         |> List.of_seq
-         |> List.sort_uniq compare
-       | _ -> [])
-    | None ->
+      primary_attr_datoms db Aevt base
+      |> List.filter_map (fun (datom : datom) ->
+             (match datom.v with Ref id -> Some id | _ -> None))
+      |> List.sort_uniq compare
+    | None -> entity_ids_with_attr db attr
+
+  let exact_attr_value_entity_ids db attr value =
     match resolve_query_value_for_attr db attr value with
     | None -> []
     | Some value ->
@@ -2581,28 +2546,21 @@ module Query = struct
   (* ground checks after ident resolution: a clause left with no
      variables is evaluated directly against the index *)
   let clause_bool db =
+    (* patterns treat _-prefixed attrs literally, matching upstream; only
+       missing? keeps reverse navigation (upstream supports it there) *)
     let attr_present e a =
-      match reverse_base_attr a with
-      | Some base ->
-        (* ?e :_a — some other entity references e through base *)
-        primary_attr_datoms db Aevt base
-        |> List.exists (fun (datom : datom) -> datom.v = Ref e)
-      | None ->
       match datoms db Eavt ~e ~a () () with
       | Seq.Cons _ -> true
       | Seq.Nil -> false
     in
-    let value_present e a v =
+    let attr_present_missing e a =
       match reverse_base_attr a with
       | Some base ->
-        (* e :_a v — (v, a, e): v is the source entity referencing e *)
-        (match resolve_query_value_for_attr db base v with
-         | Some (Ref src) ->
-           (match datoms db Eavt ~e:src ~a:base ~v:(Ref e) () () with
-            | Seq.Cons _ -> true
-            | Seq.Nil -> false)
-         | _ -> false)
-      | None ->
+        primary_attr_datoms db Aevt base
+        |> List.exists (fun (datom : datom) -> datom.v = Ref e)
+      | None -> attr_present e a
+    in
+    let value_present e a v =
       match datoms db Eavt ~e ~a ~v () () with
       | Seq.Cons _ -> true
       | Seq.Nil -> false
@@ -2610,7 +2568,7 @@ module Query = struct
     let rec clause_bool = function
       | Pattern (QEntity e, QAttr a, QWildcard) -> Some (attr_present e a)
       | Pattern (QEntity e, QAttr a, QValue v) -> Some (value_present e a v)
-      | Missing (QEntity e, QAttr a) -> Some (not (attr_present e a))
+      | Missing (QEntity e, QAttr a) -> Some (not (attr_present_missing e a))
       | Not clauses ->
         (match clauses_bool clauses with
          | Some b -> Some (not b)
@@ -3255,7 +3213,7 @@ module Query = struct
         | Not [ Pattern (QVar entity_var, QAttr attr, QValue value) ] :: rest when for_var = entity_var ->
           collect (`NegValue (attr, value) :: acc) rest
         | Missing (QVar entity_var, QAttr attr) :: rest when for_var = entity_var ->
-          collect (`Neg attr :: acc) rest
+          collect (`NegMissing attr :: acc) rest
         | (GetElse (QVar e, _, _, out) | SourceGetElse ("$", QVar e, _, _, out)) :: rest
           when e = for_var && out <> for_var && not (List.mem out input_vars)
             && Hashtbl.find_opt var_counts out = Some 1 ->
@@ -3264,7 +3222,7 @@ module Query = struct
              the entity set *)
           collect acc rest
         | SourceMissing ("$", QVar entity_var, QAttr attr) :: rest when for_var = entity_var ->
-          collect (`Neg attr :: acc) rest
+          collect (`NegMissing attr :: acc) rest
         | clause :: rest
           when (match pred_bound clause with
                 | Some (var, _) -> Option.is_some (range_var_entry var)
@@ -3318,7 +3276,7 @@ module Query = struct
               collect_branch (`Value (a, v) :: acc) rest
             | Pattern (QVar e, QAttr a, QVar v) :: rest when e = for_var && or_local v ->
               collect_branch (`Attr a :: acc) rest
-            | Missing (QVar e, QAttr a) :: rest when e = for_var -> collect_branch (`Neg a :: acc) rest
+            | Missing (QVar e, QAttr a) :: rest when e = for_var -> collect_branch (`NegMissing a :: acc) rest
             | _ -> `Fail
           in
           let rec collect_branches acc = function
@@ -3370,6 +3328,7 @@ module Query = struct
         | `Attr attr -> entity_ids_with_attr db attr
         | `Value (attr, value) -> exact_attr_value_entity_ids db attr value
         | `Neg attr -> entity_ids_with_attr db attr
+        | `NegMissing attr -> entity_ids_with_missing_attr db attr
         | `NegValue (attr, value) -> exact_attr_value_entity_ids db attr value
         | `Range (attr, lo, hi) ->
           let keep (datom : datom) =
@@ -3438,7 +3397,7 @@ module Query = struct
                    union_sorted [] union branch_ids)
                []
                branch_entries)
-        | `Neg _ | `NegValue _ -> None
+        | `Neg _ | `NegMissing _ | `NegValue _ -> None
         | `ValueIn (attr, v_entries) ->
           (* upstream binds v through the edge then filters it — the
              inner candidate universe is the entities referenced by
@@ -3478,7 +3437,7 @@ module Query = struct
               (fun entity_ids neg_ids -> subtract_sorted [] entity_ids neg_ids)
               base
               (List.filter_map
-                 (fun p -> match p with `Neg _ | `NegValue _ -> Some (entity_ids_for_pattern p) | _ -> None)
+                 (fun p -> match p with `Neg _ | `NegMissing _ | `NegValue _ -> Some (entity_ids_for_pattern p) | _ -> None)
                  entries))
           base
       in
@@ -4290,10 +4249,10 @@ module Query = struct
             (* one aevt pass for the missing-attr holders beats a
                per-datom eavt accessor call on every edge target *)
             let has_missing = Bytes.make (db.max_datom_e + 1) '\000' in
-            primary_attr_datoms db Aevt missing_attr
-            |> List.iter (fun datom ->
-              if datom.e >= 0 && datom.e < Bytes.length has_missing then
-                Bytes.set has_missing datom.e '\001');
+            entity_ids_with_missing_attr db missing_attr
+            |> List.iter (fun entity_id ->
+              if entity_id >= 0 && entity_id < Bytes.length has_missing then
+                Bytes.set has_missing entity_id '\001');
             let target_ids =
               primary_attr_datoms db Aevt ref_attr
               |> List.filter_map (fun datom ->
@@ -4588,7 +4547,13 @@ module Query = struct
             let required_sets = List.map entity_set_for_attr required_attrs in
             let missing_set =
               match missing_attrs with
-              | [ missing_attr ] -> Some (entity_set_for_attr missing_attr)
+              | [ missing_attr ] ->
+                let entities = Bytes.make (db.max_datom_e + 1) '\000' in
+                entity_ids_with_missing_attr db missing_attr
+                |> List.iter (fun entity_id ->
+                  if entity_id >= 0 && entity_id < Bytes.length entities then
+                    Bytes.set entities entity_id '\001');
+                Some entities
               | [] -> None
               | _ -> None
             in
@@ -5094,7 +5059,6 @@ module Query = struct
   let match_value_term_for_datom_attr = Query_impl.match_value_term_for_datom_attr
   let match_pattern_clause = Query_impl.match_pattern_clause
   let match_pattern_tx_clause = Query_impl.match_pattern_tx_clause
-  let match_reverse_pattern_clause = Query_impl.match_reverse_pattern_clause
   let eval_query_term = Query_impl.eval_query_term
   let collect_query_terms = Query_impl.collect_query_terms
   let collect_query_terms_exn = Query_impl.collect_query_terms_exn

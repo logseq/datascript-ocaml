@@ -263,3 +263,66 @@ let () =
   if nested_facts <> [ "friend"; "one" ] then
     failf "seed71 materialized: anonymous nested entity must live at eid 6, e6 attrs = %s"
       (String.concat "," nested_facts)
+
+(* upstream-verified (npm): lookup vectors as collection members under a ref
+   attribute resolve as lookup refs — they are not expanded as nested
+   collections — and duplicate members dedupe to a single datom *)
+let () =
+  let uid = { one with unique = Some Identity; indexed = true } in
+  let ref_many = { ref_one with cardinality = Many; indexed = true } in
+  let schema_lv = [ "ident", uid; "friend", { ref_one with indexed = true }; "mfriend", ref_many; "one", one ] in
+  let lv = Vector [ String "ident"; String "id-a" ] in
+  let db0 =
+    (transact (empty_db ~schema:schema_lv ())
+       [ Entity { db_id = Some (Temp_id "-100"); attrs = [ "ident", One_value (String "id-a") ] } ]).db_after
+  in
+  let r =
+    transact db0
+      [ Entity { db_id = Some (Temp_id "-1"); attrs = [ "mfriend", One_value (Vector [ lv; lv ]) ] } ]
+  in
+  let mfriend_datoms =
+    datoms r.db_after Eavt ()
+    |> List.of_seq
+    |> List.filter (fun d -> d.a = "mfriend")
+  in
+  (match mfriend_datoms with
+   | [ d ] when d.e = 2 && d.v = Ref 1 -> ()
+   | _ -> failf "lookup-vector members: expected single [2 mfriend 1], got %d datoms" (List.length mfriend_datoms));
+  let r2 =
+    transact db0
+      [ Entity { db_id = Some (Temp_id "-1"); attrs = [ "friend", One_value lv ] } ]
+  in
+  (match datoms r2.db_after Eavt () |> List.of_seq |> List.filter (fun d -> d.a = "friend") with
+   | [ d ] when d.v = Ref 1 -> ()
+   | _ -> failf "lookup-vector single: expected friend resolving to entity 1")
+
+(* upstream-verified (npm) maybe-wrap-multival semantics: collections under
+   one-cardinality attributes are single literal values (a vector stays a
+   vector), while nested maps in many-ref collections explode as independent
+   stream ops interleaved positionally — first nested 1, parent 2, second
+   nested 3 *)
+let () =
+  let ref_many = { ref_one with cardinality = Many; indexed = true } in
+  let schema_mw = [ "friend", { ref_one with indexed = true }; "mfriend", ref_many; "one", one; "num", one ] in
+  let r =
+    transact (empty_db ~schema:schema_mw ())
+      [ Entity { db_id = Some (Temp_id "-1"); attrs = [ "num", One_value (Vector [ Int64 1L; Int64 2L ]) ] } ]
+  in
+  (match datoms r.db_after Eavt () |> List.of_seq with
+   | [ d ] when d.a = "num" && d.e = 1 -> ()
+   | rows -> failf "one-cardinality vector: expected single literal num datom, got %d" (List.length rows));
+  let n1 = { db_id = None; attrs = [ "num", One_value (Int64 5L) ] } in
+  let n2 = { db_id = None; attrs = [ "num", One_value (Int64 6L) ] } in
+  let r2 =
+    transact (empty_db ~schema:schema_mw ())
+      [ Entity { db_id = Some (Temp_id "-1"); attrs = [ "mfriend", Many_entities [ n1; n2 ] ] } ]
+  in
+  let facts =
+    datoms r2.db_after Eavt ()
+    |> List.of_seq
+    |> List.map (fun d -> d.e, d.a)
+    |> List.sort compare
+  in
+  if facts <> [ 1, "num"; 2, "mfriend"; 2, "mfriend"; 3, "num" ] then
+    failf "many-coll-nested interleaving: upstream facts [1num 2mfriend 2mfriend 3num], got %s"
+      (String.concat " " (List.map (fun (e, a) -> string_of_int e ^ a) facts))

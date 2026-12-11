@@ -248,18 +248,28 @@ and pull_entity_by_id_visited ?visitor ~root_id ~root_reexpanded context db visi
     else
       forward_entity context db entity_id (forward_attrs_for_selectors context selector)
   in
-  match entity with
-  | None -> None
-  | Some entity ->
-    let attrs =
-      selector
-      |> List.concat_map
-           (pull_selector_attrs ?visitor ~root_id ~root_reexpanded context db visited context_selector entity)
-      |> sort_dedupe_pulled_attrs context
-    in
-    (match attrs with
-     | [] -> None
-     | attrs -> Some { pulled_id = entity.id; pulled_attrs = attrs })
+  (* upstream pull resolves any integer entity id: an entity with no datoms
+     still yields its :db/id shell when the selector can produce one *)
+  let entity =
+    match entity with
+    | Some entity -> entity
+    | None ->
+      { id = entity_id
+      ; db
+      ; attrs = []
+      ; lookup_attr = (fun _ -> None)
+      ; materialize_attrs = (fun () -> [])
+      }
+  in
+  let attrs =
+    selector
+    |> List.concat_map
+         (pull_selector_attrs ?visitor ~root_id ~root_reexpanded context db visited context_selector entity)
+    |> sort_dedupe_pulled_attrs context
+  in
+  (match attrs with
+   | [] -> None
+   | attrs -> Some { pulled_id = entity.id; pulled_attrs = attrs })
 
 and pull_selector_attrs ?visitor ~root_id ~root_reexpanded context db visited context_selector entity = function
   | Pull_id -> [ pull_key_of_attr "db/id", Pulled_scalar (Int64 (Int64.of_int entity.id)) ]
@@ -499,10 +509,13 @@ and pulled_attr_value ?visitor ~root_id ~root_reexpanded context db visited enti
   else
     scalar_or_many context db attr value
 
-and pull_component_value ?visitor ~root_id ~root_reexpanded context db visited current_id attr = function
+and pull_component_value ?visitor ~root_id ~root_reexpanded context db visited _current_id attr = function
   | One_value value when Option.is_some (ref_entity_id_of_value context db attr value) ->
     let entity_id = Option.get (ref_entity_id_of_value context db attr value) in
-    if List.mem entity_id (current_id :: visited) then pulled_id_stub entity_id
+    (* upstream cycle rule: only entities entered through auto-expanding
+       recursion are in seen — the root never is, so the first cyclic
+       re-occurrence still expands once *)
+    if List.mem entity_id visited then pulled_id_stub entity_id
     else
       (match
          pull_entity_by_id_visited
@@ -511,7 +524,7 @@ and pull_component_value ?visitor ~root_id ~root_reexpanded context db visited c
            ~root_reexpanded
            context
            db
-           (current_id :: visited)
+           (entity_id :: visited)
            [ Pull_wildcard ]
            [ Pull_wildcard ]
            entity_id
@@ -523,7 +536,7 @@ and pull_component_value ?visitor ~root_id ~root_reexpanded context db visited c
     |> List.filter_map (function
       | value when Option.is_some (ref_entity_id_of_value context db attr value) ->
         let entity_id = Option.get (ref_entity_id_of_value context db attr value) in
-        if List.mem entity_id (current_id :: visited) then
+        if List.mem entity_id visited then
           Some (pulled_id_stub entity_id)
         else
           pull_entity_by_id_visited
@@ -532,7 +545,7 @@ and pull_component_value ?visitor ~root_id ~root_reexpanded context db visited c
             ~root_reexpanded
             context
             db
-            (current_id :: visited)
+            (entity_id :: visited)
             [ Pull_wildcard ]
             [ Pull_wildcard ]
             entity_id
@@ -751,13 +764,24 @@ let pull_wildcard_many_by_ids ?visitor context db entity_ids =
         in
         pull_wildcard_entity ?visitor context db entity_id (List.rev attrs) :: acc
     in
+    let seen = Hashtbl.create 16 in
     let rec collect current_entity current_attr current_values attrs acc seq =
       match seq () with
-      | Seq.Nil -> List.rev (finish_entity current_entity current_attr current_values attrs acc)
+      | Seq.Nil ->
+        let rows = List.rev (finish_entity current_entity current_attr current_values attrs acc) in
+        (* upstream pull resolves any integer entity id: wanted entities with
+           no datoms still yield their :db/id shell row *)
+        let shells =
+          entity_ids
+          |> List.filter (fun entity_id -> not (Hashtbl.mem seen entity_id))
+          |> List.map (fun entity_id -> pull_wildcard_entity ?visitor context db entity_id [])
+        in
+        rows @ shells
       | Seq.Cons (datom, rest) ->
         if not (wanted_entity datom.e) then
           collect current_entity current_attr current_values attrs acc rest
         else
+          let () = Hashtbl.replace seen datom.e () in
           match current_entity, current_attr with
           | Some entity_id, Some attr when entity_id = datom.e && attr = datom.a ->
             collect current_entity current_attr (datom.v :: current_values) attrs acc rest
