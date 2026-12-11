@@ -323,10 +323,16 @@ let store_to_storage db storage =
     | Some index -> index
     | None -> invalid_arg "stored index failed to restore"
   in
+  (* the adopted indexes are reconstituted through storage encoding, so
+     scan memos taken from the pre-store indexes may not match what fresh
+     scans return (e.g. number representation after transit roundtrip) —
+     install fresh tables *)
   { db with
       eavt_index = adopt Eavt eavt_address eavt_metadata
     ; aevt_index = adopt Aevt aevt_address aevt_metadata
     ; avet_index = adopt Avet avet_address avet_metadata
+    ; eavt_entity_memo = Hashtbl.create 0
+    ; avet_scan_memo = Hashtbl.create 0
     }
 
 let store ?storage db =
