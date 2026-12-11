@@ -761,13 +761,24 @@ let pull_wildcard_many_by_ids ?visitor context db entity_ids =
         in
         pull_wildcard_entity ?visitor context db entity_id (List.rev attrs) :: acc
     in
+    let seen = Hashtbl.create 16 in
     let rec collect current_entity current_attr current_values attrs acc seq =
       match seq () with
-      | Seq.Nil -> List.rev (finish_entity current_entity current_attr current_values attrs acc)
+      | Seq.Nil ->
+        let rows = List.rev (finish_entity current_entity current_attr current_values attrs acc) in
+        (* upstream pull resolves any integer entity id: wanted entities with
+           no datoms still yield their :db/id shell row *)
+        let shells =
+          entity_ids
+          |> List.filter (fun entity_id -> not (Hashtbl.mem seen entity_id))
+          |> List.map (fun entity_id -> pull_wildcard_entity ?visitor context db entity_id [])
+        in
+        rows @ shells
       | Seq.Cons (datom, rest) ->
         if not (wanted_entity datom.e) then
           collect current_entity current_attr current_values attrs acc rest
         else
+          let () = Hashtbl.replace seen datom.e () in
           match current_entity, current_attr with
           | Some entity_id, Some attr when entity_id = datom.e && attr = datom.a ->
             collect current_entity current_attr (datom.v :: current_values) attrs acc rest
