@@ -157,4 +157,51 @@ let () =
      failf "scalar-first ordering: expected -4:1 -2:3, got -4=%s -2=%s"
        (match a with Some n -> string_of_int n | None -> "none")
        (match b with Some n -> string_of_int n | None -> "none"));
+  (* reverse scalar refs emit [:db/add v straight-a parent] upstream, so the
+     parent occupies the value position and allocates before the reverse
+     member — upstream binds -4:1 -5:2 in this shape *)
+  (let report =
+     transact
+       (empty_db ~schema:[ "friend", ref_one; "one", one ] ())
+       [ Entity { db_id = Some (Temp_id "-4"); attrs = [ "_friend", One_value (Ref_to (Temp_id "-5")); "one", One_value (String "p") ] } ]
+   in
+   match List.assoc_opt "-4" report.tempids, List.assoc_opt "-5" report.tempids with
+   | Some 1, Some 2 -> ()
+   | a, b ->
+     failf "reverse scalar ordering: expected -4:1 -5:2, got -4=%s -5=%s"
+       (match a with Some n -> string_of_int n | None -> "none")
+       (match b with Some n -> string_of_int n | None -> "none"));
+  (* collections explode into one db/add per member upstream: the first
+     member's op allocates the parent before a fresh tempid member resolves
+     — upstream binds -4:1 -6:2 in this shape *)
+  (let report =
+     transact
+       (empty_db ~schema:[ "manyref", { ref_one with cardinality = Many }; "one", one ] ())
+       [ Entity { db_id = Some (Temp_id "-4"); attrs = [ "manyref", One_value (List [ Ref_to (Entity_id 9); Ref_to (Temp_id "-6") ]); "one", One_value (String "p") ] }
+       ; Entity { db_id = Some (Entity_id 9); attrs = [ "one", One_value (String "x") ] }
+       ; Entity { db_id = Some (Temp_id "-6"); attrs = [ "one", One_value (String "y") ] }
+       ]
+   in
+   match List.assoc_opt "-4" report.tempids, List.assoc_opt "-6" report.tempids with
+   | Some 1, Some 2 -> ()
+   | a, b ->
+     failf "collection interleaving: expected -4:1 -6:2, got -4=%s -6=%s"
+       (match a with Some n -> string_of_int n | None -> "none")
+       (match b with Some n -> string_of_int n | None -> "none"));
+  (* explicit entity ids advance max-eid positionally at their first emitted
+     op, not at entity level: a reverse-nested entity preceding the parent's
+     first scalar attr allocates first — upstream binds -4:5 here *)
+  (let nested_anon = { db_id = None; attrs = [ "one", One_value (String "y1") ] } in
+   let report =
+     transact
+       (empty_db ~schema:[ "friend", ref_one; "one", one; "many", { one with cardinality = Many } ] ())
+       [ Entity { db_id = Some (Entity_id 4); attrs = [ "_friend", One_entity nested_anon; "one", One_value (String "y1"); "many", One_value (Int64 4L) ] }
+       ; Add (Temp_id "-4", "many", Int64 6L)
+       ]
+   in
+   (match List.assoc_opt "-4" report.tempids with
+    | Some 5 -> ()
+    | other ->
+      failf "explicit positional advance: expected -4:5, got %s"
+        (match other with Some n -> string_of_int n | None -> "none")));
   print_endline "fix_wave3_tx ok"
