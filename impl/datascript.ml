@@ -661,18 +661,22 @@ let rec retract_user_attr_with_report_db schema_db tx db e a value =
   in
   refresh_tuple_attrs_for_source_db schema_db tx db e a tx_data
 
-and tuple_value_db db e source_attrs =
-  Tuple (List.map (current_attr_value_db db e) source_attrs)
-
 and refresh_tuple_attrs_for_source_db schema_db tx db e source_attr tx_data =
   tuple_attrs_for_source schema_db source_attr
   |> List.fold_left
        (fun (db, tx_data) (tuple_attr, source_attrs) ->
-         let datom = datom ~tx ~e ~a:tuple_attr ~v:(tuple_value_db db e source_attrs) () in
-         let db, tuple_tx_data =
-           add_active_datom_with_report_db ~allow_tuple:true schema_db tx db datom
-         in
-         db, tx_data @ tuple_tx_data)
+         let slots = List.map (current_attr_value_db db e) source_attrs in
+         (* upstream drops the composite datom entirely once no source
+            component remains; a partial tuple keeps its nil holes *)
+         if List.for_all (fun slot -> slot = None) slots then
+           let db, tuple_tx_data = retract_active_datom_with_report_db tx db e tuple_attr None in
+           db, tx_data @ tuple_tx_data
+         else
+           let datom = datom ~tx ~e ~a:tuple_attr ~v:(Tuple slots) () in
+           let db, tuple_tx_data =
+             add_active_datom_with_report_db ~allow_tuple:true schema_db tx db datom
+           in
+           db, tx_data @ tuple_tx_data)
        (db, tx_data)
 
 let add_user_datom_with_report_db schema_db tx db d =
