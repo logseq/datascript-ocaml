@@ -263,3 +263,35 @@ let () =
   if nested_facts <> [ "friend"; "one" ] then
     failf "seed71 materialized: anonymous nested entity must live at eid 6, e6 attrs = %s"
       (String.concat "," nested_facts)
+
+(* upstream-verified (npm): lookup vectors as collection members under a ref
+   attribute resolve as lookup refs — they are not expanded as nested
+   collections — and duplicate members dedupe to a single datom *)
+let () =
+  let uid = { one with unique = Some Identity; indexed = true } in
+  let ref_many = { ref_one with cardinality = Many; indexed = true } in
+  let schema_lv = [ "ident", uid; "friend", { ref_one with indexed = true }; "mfriend", ref_many; "one", one ] in
+  let lv = Vector [ String "ident"; String "id-a" ] in
+  let db0 =
+    (transact (empty_db ~schema:schema_lv ())
+       [ Entity { db_id = Some (Temp_id "-100"); attrs = [ "ident", One_value (String "id-a") ] } ]).db_after
+  in
+  let r =
+    transact db0
+      [ Entity { db_id = Some (Temp_id "-1"); attrs = [ "mfriend", One_value (Vector [ lv; lv ]) ] } ]
+  in
+  let mfriend_datoms =
+    datoms r.db_after Eavt ()
+    |> List.of_seq
+    |> List.filter (fun d -> d.a = "mfriend")
+  in
+  (match mfriend_datoms with
+   | [ d ] when d.e = 2 && d.v = Ref 1 -> ()
+   | _ -> failf "lookup-vector members: expected single [2 mfriend 1], got %d datoms" (List.length mfriend_datoms));
+  let r2 =
+    transact db0
+      [ Entity { db_id = Some (Temp_id "-1"); attrs = [ "friend", One_value lv ] } ]
+  in
+  (match datoms r2.db_after Eavt () |> List.of_seq |> List.filter (fun d -> d.a = "friend") with
+   | [ d ] when d.v = Ref 1 -> ()
+   | _ -> failf "lookup-vector single: expected friend resolving to entity 1")
