@@ -1205,7 +1205,21 @@ let apply_tx context tx_ops db =
                | Some entity_ref -> One_value (Ref_to entity_ref)
                | None -> invalid_arg "entity id was never bound")
           in
-          let nested = { nested with attrs = nested.attrs @ [ context.resolve_context.reverse_ref attr, back_value ] } in
+          (* upstream injects the reverse reference with (assoc v key eid):
+             an existing key is replaced in place — silently dropping the
+             nested entity's own value for that attribute — while a new key
+             is appended. *)
+          let back_attr = context.resolve_context.reverse_ref attr in
+          let attrs, replaced =
+            List.fold_left
+              (fun (acc, replaced) (a, v) ->
+                 if a = back_attr && not replaced then (acc @ [ a, back_value ], true)
+                 else (acc @ [ a, v ], replaced))
+              ([], false)
+              nested.attrs
+          in
+          let attrs = if replaced then attrs else attrs @ [ back_attr, back_value ] in
+          let nested = { nested with attrs } in
           let datoms, max_eid, tempids, tx_data, _ =
             apply_entity_map (datoms, max_eid, tempids, tx_data) nested
           in
