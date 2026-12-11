@@ -18,24 +18,24 @@ veil module TxSemantics
 type ent
 type val'
 
-function oneVal : ent → val'
-function oneSet : ent → Bool
+-- card-one attrs are modeled as a relation (as the implementation's datom
+-- index stores them): single-valuedness is not given by the representation,
+-- the transaction logic must enforce it — which is what the invariant checks
+relation oneR (e : ent) (v : val')
 function uniqVal : ent → val'
 function uniqSet : ent → Bool
 relation manyR (e : ent) (v : val')
 
 after_init {
-  oneSet := fun x => false
+  oneR := fun x y => false
   uniqSet := fun x => false
   manyR := fun x y => false
 }
 
--- add to a card-one attr: replacement semantics. same-value overwrite is
--- a no-op state-wise, so the same-fact dedup collapses into unconditional
--- assignment
+-- add to a card-one attr: replacement semantics — the new value displaces
+-- any existing one (same-value overwrite collapses into the same update)
 action addOne (e : ent) (v : val') {
-  oneVal e := v
-  oneSet e := true
+  oneR := fun x w => if x = e then w = v else oneR x w
 }
 
 -- add to a card-many attr: same-fact dedup (a duplicate add is a no-op,
@@ -54,7 +54,7 @@ action addUniq (e : ent) (v : val') {
 }
 
 action retractOne (e : ent) {
-  oneSet e := false
+  oneR := fun x w => if x = e then false else oneR x w
 }
 
 action retractMany (e : ent) (v : val') {
@@ -65,7 +65,9 @@ action retractUniq (e : ent) {
   uniqSet e := false
 }
 
-safety [card_one_single] oneSet E → ∃ v, oneVal E = v
+-- a cardinality-one attr holds at most one value per entity — non-vacuous:
+-- it fails if addOne ever leaves the replaced value behind
+safety [card_one_single] oneR E V1 ∧ oneR E V2 → V1 = V2
 safety [unique_injective] uniqSet X ∧ uniqSet Y ∧ uniqVal X = uniqVal Y → X = Y
 
 #gen_spec
