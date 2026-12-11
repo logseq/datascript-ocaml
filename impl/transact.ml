@@ -1196,16 +1196,24 @@ let apply_tx context tx_ops db =
            entity position, so the parent allocates before the reverse
            member. *)
         let datoms, max_eid, tempids =
-          match tx_value with
-          | One_value _ | Many_values _ when context.resolve_context.is_reverse_ref attr ->
+          let reverse_emits_values =
+            match tx_value with
+            | One_value (List (_ :: _) | Vector (_ :: _) | Set (_ :: _)) -> true
+            | One_value (List [] | Vector [] | Set []) -> false
+            | One_value _ -> true
+            | Many_values (_ :: _) -> true
+            | Many_values [] | One_entity _ | Many_entities _ -> false
+          in
+          if reverse_emits_values && context.resolve_context.is_reverse_ref attr then
             (* scalar reverse refs emit [:db/add v straight-a parent], where the
                parent sits in the value position and resolves before the entity
                position — allocate the parent first. Nested entities under a
-               reverse ref are independent stream ops and must not force the
-               parent's allocation here. *)
+               reverse ref are independent stream ops, and empty collections
+               emit nothing at all, so neither may force the parent's
+               allocation here. *)
             let _, max_eid, tempids = ensure_parent datoms max_eid tempids in
             datoms, max_eid, tempids
-          | _ -> datoms, max_eid, tempids
+          else datoms, max_eid, tempids
         in
         let resolve_one datoms max_eid tempids value =
           let resolved, max_eid, tempids =
