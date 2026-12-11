@@ -376,11 +376,6 @@ let test_query_namespace__test_query_matching_helpers () =
        []
        (QValue (Vector [ String "a"; String "b" ]))
        tuple_datom);
-  let reverse_datom = datom ~e:1 ~a:"parent" ~v:(Ref 2) ~tx:9 ~added:true () in
-  assert_equal_query_option
-    "match_reverse_pattern_clause matches reverse refs"
-    (Some [ "parent", Result_entity 1 ])
-    (Query.match_reverse_pattern_clause match_context [] (QEntity 2) "_parent" (QVar "parent") reverse_datom);
   assert_equal_query_option
     "eval_query_term reads bound vars"
     (Some (Result_value (String "kept")))

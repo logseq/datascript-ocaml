@@ -5081,7 +5081,6 @@ module Query = struct
   let match_value_term_for_datom_attr = Query_impl.match_value_term_for_datom_attr
   let match_pattern_clause = Query_impl.match_pattern_clause
   let match_pattern_tx_clause = Query_impl.match_pattern_tx_clause
-  let match_reverse_pattern_clause = Query_impl.match_reverse_pattern_clause
   let eval_query_term = Query_impl.eval_query_term
   let collect_query_terms = Query_impl.collect_query_terms
   let collect_query_terms_exn = Query_impl.collect_query_terms_exn

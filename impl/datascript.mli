@@ -685,14 +685,6 @@ module Query : sig
     query_term ->
     datom ->
     (string * query_result) list option
-  val match_reverse_pattern_clause :
-    match_context ->
-    (string * query_result) list ->
-    query_term ->
-    attr ->
-    query_term ->
-    datom ->
-    (string * query_result) list option
   val eval_query_term :
     match_context -> (string * query_result) list -> query_term -> query_result option
   val collect_query_terms :

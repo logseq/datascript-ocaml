@@ -618,42 +618,6 @@ let match_pattern_tx_clause context bindings e_term a_term v_term tx_term datom 
 let match_pattern_tx_op_clause context bindings e_term a_term v_term tx_term op_term datom =
   match_pattern_terms context bindings datom [ e_term; a_term; v_term; tx_term; op_term ]
 
-let match_reverse_pattern_clause context bindings e_term reverse_attr v_term datom =
-  match datom.v with
-  | Ref target ->
-    let positions =
-      zip_pattern_positions
-        [ e_term; QAttr reverse_attr; v_term ]
-        [ Result_entity target; Result_attr reverse_attr; Result_entity datom.e ]
-        [ false; false; false ]
-    in
-    match_pattern_positions context bindings datom positions
-  | _ -> None
-
-let match_reverse_pattern_tx_clause context bindings e_term reverse_attr v_term tx_term datom =
-  match datom.v with
-  | Ref target ->
-    let positions =
-      zip_pattern_positions
-        [ e_term; QAttr reverse_attr; v_term; tx_term ]
-        [ Result_entity target; Result_attr reverse_attr; Result_entity datom.e; result_of_datom_tx datom ]
-        [ false; false; false; false ]
-    in
-    match_pattern_positions context bindings datom positions
-  | _ -> None
-
-let match_reverse_pattern_tx_op_clause context bindings e_term reverse_attr v_term tx_term op_term datom =
-  match datom.v with
-  | Ref target ->
-    let positions =
-      zip_pattern_positions
-        [ e_term; QAttr reverse_attr; v_term; tx_term; op_term ]
-        [ Result_entity target; Result_attr reverse_attr; Result_entity datom.e; result_of_datom_tx datom; result_of_datom_op datom ]
-        [ false; false; false; false; false ]
-    in
-    match_pattern_positions context bindings datom positions
-  | _ -> None
-
 let eval_query_term context bindings = function
   | QVar name -> List.assoc_opt name bindings
   | QEntity eid -> Some (Result_entity eid)
