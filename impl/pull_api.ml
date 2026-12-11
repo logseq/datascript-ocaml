@@ -509,10 +509,13 @@ and pulled_attr_value ?visitor ~root_id ~root_reexpanded context db visited enti
   else
     scalar_or_many context db attr value
 
-and pull_component_value ?visitor ~root_id ~root_reexpanded context db visited current_id attr = function
+and pull_component_value ?visitor ~root_id ~root_reexpanded context db visited _current_id attr = function
   | One_value value when Option.is_some (ref_entity_id_of_value context db attr value) ->
     let entity_id = Option.get (ref_entity_id_of_value context db attr value) in
-    if List.mem entity_id (current_id :: visited) then pulled_id_stub entity_id
+    (* upstream cycle rule: only entities entered through auto-expanding
+       recursion are in seen — the root never is, so the first cyclic
+       re-occurrence still expands once *)
+    if List.mem entity_id visited then pulled_id_stub entity_id
     else
       (match
          pull_entity_by_id_visited
@@ -521,7 +524,7 @@ and pull_component_value ?visitor ~root_id ~root_reexpanded context db visited c
            ~root_reexpanded
            context
            db
-           (current_id :: visited)
+           (entity_id :: visited)
            [ Pull_wildcard ]
            [ Pull_wildcard ]
            entity_id
@@ -533,7 +536,7 @@ and pull_component_value ?visitor ~root_id ~root_reexpanded context db visited c
     |> List.filter_map (function
       | value when Option.is_some (ref_entity_id_of_value context db attr value) ->
         let entity_id = Option.get (ref_entity_id_of_value context db attr value) in
-        if List.mem entity_id (current_id :: visited) then
+        if List.mem entity_id visited then
           Some (pulled_id_stub entity_id)
         else
           pull_entity_by_id_visited
@@ -542,7 +545,7 @@ and pull_component_value ?visitor ~root_id ~root_reexpanded context db visited c
             ~root_reexpanded
             context
             db
-            (current_id :: visited)
+            (entity_id :: visited)
             [ Pull_wildcard ]
             [ Pull_wildcard ]
             entity_id

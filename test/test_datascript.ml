@@ -15914,15 +15914,26 @@ let test_pull_component_attr_returns_id_stub_for_cycles () =
   in
   match pull db [ Pull_attr "profile" ] (Entity_id 1) with
   | Some entity ->
+    (* upstream: the first cyclic re-occurrence still expands once — only
+       entities entered through auto-expanding recursion count as seen, so
+       entity 1 (the root) is not seen when entity 2 references it back *)
     assert_equal_pulled_attrs
-      "component attr pull returns id-only stubs for cycles"
+      "component attr pull re-expands the first cyclic occurrence"
       [ ( kw "profile"
         , Pulled_entity
             { pulled_id = 2
             ; pulled_attrs =
                 [ kw "db/id", Pulled_scalar (Int64 2L)
                 ; kw "email", Pulled_scalar (String "ivan@example.com")
-                ; kw "profile", Pulled_entity { pulled_id = 1; pulled_attrs = [ Keyword "db/id", Pulled_scalar (Int64 1L) ] }
+                ; ( kw "profile"
+                  , Pulled_entity
+                      { pulled_id = 1
+                      ; pulled_attrs =
+                          [ kw "db/id", Pulled_scalar (Int64 1L)
+                          ; kw "name", Pulled_scalar (String "Ivan")
+                          ; kw "profile", Pulled_entity { pulled_id = 2; pulled_attrs = [ Keyword "db/id", Pulled_scalar (Int64 2L) ] }
+                          ]
+                      } )
                 ]
             } )
       ]
