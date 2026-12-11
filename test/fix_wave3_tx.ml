@@ -112,4 +112,49 @@ let () =
       failf "retry collision: expected st3 and -4 at the same eid, got st3=%s -4=%s"
         (match a with Some n -> string_of_int n | None -> "none")
         (match b with Some n -> string_of_int n | None -> "none")));
+  (* nested entity maps explode positionally like upstream: when a nested
+     entity attr precedes the parent's first scalar attr, the nested entity
+     allocates first and the parent's tempid is bound later — upstream binds
+     -4 to 2 and the anonymous nested entity to 1 in this shape *)
+  (let nested_y = { db_id = None; attrs = [ "one", One_value (String "y") ] } in
+   let report =
+     transact
+       (empty_db ~schema:[ "friend", ref_one; "one", one ] ())
+       [ Entity { db_id = Some (Temp_id "-4"); attrs = [ "friend", One_entity nested_y; "one", One_value (String "p") ] }
+       ; Entity { db_id = Some (Temp_id "-2"); attrs = [ "one", One_value (String "z") ] }
+       ]
+   in
+   (match List.assoc_opt "-4" report.tempids, List.assoc_opt "-2" report.tempids with
+    | Some 2, Some 3 -> ()
+    | a, b ->
+      failf "nested-first ordering: expected -4:2 -2:3, got -4=%s -2=%s"
+        (match a with Some n -> string_of_int n | None -> "none")
+        (match b with Some n -> string_of_int n | None -> "none"));
+   let datom_set =
+     datoms report.db_after Eavt ()
+     |> List.of_seq
+     |> List.map (fun d -> d.e, d.a)
+     |> List.sort compare
+   in
+   (match datom_set with
+    | [ (1, "one"); (2, "friend"); (2, "one"); (3, "one") ] -> ()
+    | other ->
+      failf "nested-first datoms: expected nested at eid 1, got %s"
+        (String.concat " " (List.map (fun (e, a) -> Printf.sprintf "%d|%s" e a) other))));
+  (* when a scalar attr precedes the nested attr, the parent allocates
+     first — matching upstream's positional stream order *)
+  (let nested_y = { db_id = None; attrs = [ "one", One_value (String "y") ] } in
+   let report =
+     transact
+       (empty_db ~schema:[ "friend", ref_one; "one", one ] ())
+       [ Entity { db_id = Some (Temp_id "-4"); attrs = [ "one", One_value (String "p"); "friend", One_entity nested_y ] }
+       ; Entity { db_id = Some (Temp_id "-2"); attrs = [ "one", One_value (String "z") ] }
+       ]
+   in
+   match List.assoc_opt "-4" report.tempids, List.assoc_opt "-2" report.tempids with
+   | Some 1, Some 3 -> ()
+   | a, b ->
+     failf "scalar-first ordering: expected -4:1 -2:3, got -4=%s -2=%s"
+       (match a with Some n -> string_of_int n | None -> "none")
+       (match b with Some n -> string_of_int n | None -> "none"));
   print_endline "fix_wave3_tx ok"

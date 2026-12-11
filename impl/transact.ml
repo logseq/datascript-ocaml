@@ -1018,7 +1018,12 @@ let apply_tx context tx_ops db =
           Some (Temp_id (string_of_int e))
         | db_id -> db_id
       in
-      let e, datoms, max_eid, tempids, tx_data =
+      (* upstream explode semantics: a plain tempid entity id is not allocated
+         at entity level but on first mention in the exploded op stream, so a
+         nested entity preceding the parent's first scalar attr allocates
+         before the parent. Upserted and explicit entities resolve eagerly,
+         like upstream's allocate-eid / entity-position handling. *)
+      let prebound, pending_ref, datoms, max_eid, tempids, tx_data =
         match db_id_ref with
         | Some (Temp_id tempid) ->
           (match context.entity_unique_identity db datoms probe_attrs with
@@ -1033,39 +1038,47 @@ let apply_tx context tx_ops db =
              (* unique-identity upsert onto an existing entity: the cljs
                 ::tx-redundant (datom upserted-eid nil nil tx0) marker *)
              mark_materialized target_e;
-             target_e, datoms, context.resolve_context.max_eid_with_entity_id max_eid target_e, tempids, tx_data
-           | None ->
-             let max_eid_for_allocation =
-               match tempid_map_find tempids tempid with
-               | Some _ -> max_eid
-               | None -> max_eid
-             in
-             let e, max_eid, tempids =
-               resolve_entity_ref context.resolve_context db datoms tx max_eid_for_allocation tempids (Temp_id tempid)
-             in
-             e, datoms, max_eid, tempids, tx_data)
+             Some target_e, None, datoms, context.resolve_context.max_eid_with_entity_id max_eid target_e, tempids, tx_data
+           | None -> None, Some (Temp_id tempid), datoms, max_eid, tempids, tx_data)
         | Some entity_ref ->
           let e, max_eid, tempids = resolve_entity_ref context.resolve_context db datoms tx max_eid tempids entity_ref in
           let max_eid = explicit_entity_position max_eid entity_ref in
           context.validate_explicit_upsert_target db datoms e probe_attrs;
-          e, datoms, max_eid, tempids, tx_data
+          Some e, None, datoms, max_eid, tempids, tx_data
         | None ->
           let max_eid_for_allocation = max_eid in
           let e = context.resolve_context.allocate_entity_id max_eid_for_allocation in
           (match context.entity_unique_identity db datoms probe_attrs with
            | Some e ->
              mark_materialized e;
-             e, datoms, context.resolve_context.max_eid_with_entity_id max_eid e, tempids, tx_data
-           | None -> e, datoms, context.resolve_context.max_eid_with_entity_id max_eid e, tempids, tx_data)
+             Some e, None, datoms, context.resolve_context.max_eid_with_entity_id max_eid e, tempids, tx_data
+           | None -> Some e, None, datoms, context.resolve_context.max_eid_with_entity_id max_eid e, tempids, tx_data)
+      in
+      let parent_memo = ref prebound in
+      let ensure_parent datoms max_eid tempids =
+        match !parent_memo with
+        | Some e -> e, max_eid, tempids
+        | None ->
+          (match pending_ref with
+           | Some entity_ref ->
+             let e, max_eid, tempids =
+               resolve_entity_ref context.resolve_context db datoms tx max_eid tempids entity_ref
+             in
+             parent_memo := Some e;
+             e, max_eid, tempids
+           | None -> invalid_arg "entity id was never bound")
       in
       let tuple_identity_lookup_writes =
-        probe_attrs
-        |> List.filter_map (function
-          | attr, One_value value when context.is_tuple_attr db attr && context.is_unique_identity db attr ->
-            (match context.resolve_context.entid datoms attr value with
-             | Some target_e when target_e = e -> Some (attr, value)
-             | _ -> None)
-          | _ -> None)
+        match !parent_memo with
+        | None -> []
+        | Some e ->
+          probe_attrs
+          |> List.filter_map (function
+            | attr, One_value value when context.is_tuple_attr db attr && context.is_unique_identity db attr ->
+              (match context.resolve_context.entid datoms attr value with
+               | Some target_e when target_e = e -> Some (attr, value)
+               | _ -> None)
+            | _ -> None)
       in
       let tuple_identity_write_was_lookup attr value =
         List.exists
@@ -1112,7 +1125,6 @@ let apply_tx context tx_ops db =
           datoms, max_eid, tempids, tx_data, tuple_sources, direct_tuple_writes
       in
       let apply_nested_entity
-            parent_e
             attr
             (datoms, max_eid, tempids, tx_data, tuple_sources, direct_tuple_writes)
             (nested : tx_entity)
@@ -1122,7 +1134,18 @@ let apply_tx context tx_ops db =
           begin
           if not (context.resolve_context.is_ref_attr db (context.resolve_context.reverse_ref attr)) then
             invalid_arg "reverse nested entity attribute requires ref schema";
-          let nested = { nested with attrs = nested.attrs @ [ context.resolve_context.reverse_ref attr, One_value (Ref parent_e) ] } in
+          (* upstream passes the parent's unresolved :db/id into the nested
+             map; resolving it symbolically here allocates the parent tempid
+             on first mention, in stream position order. *)
+          let back_value =
+            match !parent_memo with
+            | Some e -> One_value (Ref e)
+            | None ->
+              (match pending_ref with
+               | Some entity_ref -> One_value (Ref_to entity_ref)
+               | None -> invalid_arg "entity id was never bound")
+          in
+          let nested = { nested with attrs = nested.attrs @ [ context.resolve_context.reverse_ref attr, back_value ] } in
           let datoms, max_eid, tempids, tx_data, _ =
             apply_entity_map (datoms, max_eid, tempids, tx_data) nested
           in
@@ -1135,12 +1158,17 @@ let apply_tx context tx_ops db =
           let datoms, max_eid, tempids, tx_data, nested_e =
             apply_entity_map (datoms, max_eid, tempids, tx_data) nested
           in
+          let e, max_eid, tempids = ensure_parent datoms max_eid tempids in
           add_entity_map_attr_value
-            parent_e
+            e
             attr
             (Ref nested_e)
             (datoms, max_eid, tempids, tx_data, tuple_sources, direct_tuple_writes)
           end
+      in
+      let emit attr value (datoms, max_eid, tempids, tx_data, tuple_sources, direct_tuple_writes) =
+        let e, max_eid, tempids = ensure_parent datoms max_eid tempids in
+        add_entity_map_attr_value e attr value (datoms, max_eid, tempids, tx_data, tuple_sources, direct_tuple_writes)
       in
       let apply_attr (datoms, max_eid, tempids, tx_data, tuple_sources, direct_tuple_writes) (attr, tx_value) =
         let db = current_db () in
@@ -1150,33 +1178,33 @@ let apply_tx context tx_ops db =
         match tx_value with
         | One_value (List values | Vector values) when attr_expands_collection context.resolve_context db attr ->
           List.fold_left
-            (fun state value -> add_entity_map_attr_value e attr value state)
+            (fun state value -> emit attr value state)
             (datoms, max_eid, tempids, tx_data, tuple_sources, direct_tuple_writes)
             values
         | One_value (Set values) when attr_expands_collection context.resolve_context db attr ->
           List.fold_left
-            (fun state value -> add_entity_map_attr_value e attr value state)
+            (fun state value -> emit attr value state)
             (datoms, max_eid, tempids, tx_data, tuple_sources, direct_tuple_writes)
             values
         | One_value value ->
-          add_entity_map_attr_value e attr value (datoms, max_eid, tempids, tx_data, tuple_sources, direct_tuple_writes)
+          emit attr value (datoms, max_eid, tempids, tx_data, tuple_sources, direct_tuple_writes)
         | Many_values values ->
           List.fold_left
-            (fun state value -> add_entity_map_attr_value e attr value state)
+            (fun state value -> emit attr value state)
             (datoms, max_eid, tempids, tx_data, tuple_sources, direct_tuple_writes)
             values
         | One_entity nested ->
           let state = datoms, max_eid, tempids, tx_data, tuple_sources, direct_tuple_writes in
           if context.resolve_context.is_reverse_ref attr || context.resolve_context.is_ref_attr db attr then
-            apply_nested_entity e attr state nested
+            apply_nested_entity attr state nested
           else
-            add_entity_map_attr_value e attr (Map (map_entries_of_tx_entity nested)) state
+            emit attr (Map (map_entries_of_tx_entity nested)) state
         | Many_entities nested_entities ->
           let state = datoms, max_eid, tempids, tx_data, tuple_sources, direct_tuple_writes in
           if context.resolve_context.is_reverse_ref attr || context.resolve_context.is_ref_attr db attr then
-            List.fold_left (apply_nested_entity e attr) state nested_entities
+            List.fold_left (apply_nested_entity attr) state nested_entities
           else
-            add_entity_map_attr_value e attr
+            emit attr
               (Set (List.map (fun nested -> Map (map_entries_of_tx_entity nested)) nested_entities))
               state
       in
@@ -1203,6 +1231,7 @@ let apply_tx context tx_ops db =
           if not (context.tuple_direct_write_matches_sources db datoms (context.datom ~tx ~e ~a ~v ())) then
             invalid_arg "cannot modify tuple attributes directly")
         direct_tuple_writes;
+      let e, max_eid, tempids = ensure_parent datoms max_eid tempids in
       datoms, max_eid, tempids, tx_data, e
   and apply_nested_first_entity_map state entity =
       let db = current_db () in
