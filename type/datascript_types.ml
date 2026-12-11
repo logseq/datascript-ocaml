@@ -147,6 +147,8 @@ and db =
   ; avet_index : datom Persistent_sorted_set.t
   ; aevt_by_attr : (attr, datom list) Hashtbl.t
   ; avet_by_attr : (attr, datom list) Hashtbl.t
+  ; eavt_entity_memo : (entity_id, datom list) Hashtbl.t
+  ; avet_scan_memo : (attr * value, datom list) Hashtbl.t
   ; duplicate_datoms : datom list
   ; duplicate_aevt_datoms : datom list
   ; duplicate_avet_datoms : datom list
