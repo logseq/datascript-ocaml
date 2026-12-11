@@ -248,18 +248,28 @@ and pull_entity_by_id_visited ?visitor ~root_id ~root_reexpanded context db visi
     else
       forward_entity context db entity_id (forward_attrs_for_selectors context selector)
   in
-  match entity with
-  | None -> None
-  | Some entity ->
-    let attrs =
-      selector
-      |> List.concat_map
-           (pull_selector_attrs ?visitor ~root_id ~root_reexpanded context db visited context_selector entity)
-      |> sort_dedupe_pulled_attrs context
-    in
-    (match attrs with
-     | [] -> None
-     | attrs -> Some { pulled_id = entity.id; pulled_attrs = attrs })
+  (* upstream pull resolves any integer entity id: an entity with no datoms
+     still yields its :db/id shell when the selector can produce one *)
+  let entity =
+    match entity with
+    | Some entity -> entity
+    | None ->
+      { id = entity_id
+      ; db
+      ; attrs = []
+      ; lookup_attr = (fun _ -> None)
+      ; materialize_attrs = (fun () -> [])
+      }
+  in
+  let attrs =
+    selector
+    |> List.concat_map
+         (pull_selector_attrs ?visitor ~root_id ~root_reexpanded context db visited context_selector entity)
+    |> sort_dedupe_pulled_attrs context
+  in
+  (match attrs with
+   | [] -> None
+   | attrs -> Some { pulled_id = entity.id; pulled_attrs = attrs })
 
 and pull_selector_attrs ?visitor ~root_id ~root_reexpanded context db visited context_selector entity = function
   | Pull_id -> [ pull_key_of_attr "db/id", Pulled_scalar (Int64 (Int64.of_int entity.id)) ]
