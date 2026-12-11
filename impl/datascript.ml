@@ -2232,6 +2232,17 @@ module Query = struct
     in
     collect None [] (primary_attr_datoms db Aevt attr)
 
+  (* missing? keeps reverse navigation upstream: a reverse missing attr
+     holds on entities referenced inbound through the base ref attr *)
+  let entity_ids_with_missing_attr db attr =
+    match reverse_base_attr attr with
+    | Some base ->
+      primary_attr_datoms db Aevt base
+      |> List.filter_map (fun (datom : datom) ->
+             (match datom.v with Ref id -> Some id | _ -> None))
+      |> List.sort_uniq compare
+    | None -> entity_ids_with_attr db attr
+
   let exact_attr_value_entity_ids db attr value =
     match resolve_query_value_for_attr db attr value with
     | None -> []
@@ -3331,14 +3342,7 @@ module Query = struct
         | `Attr attr -> entity_ids_with_attr db attr
         | `Value (attr, value) -> exact_attr_value_entity_ids db attr value
         | `Neg attr -> entity_ids_with_attr db attr
-        | `NegMissing attr ->
-          (match reverse_base_attr attr with
-           | Some base ->
-             primary_attr_datoms db Aevt base
-             |> List.filter_map (fun (datom : datom) ->
-                    (match datom.v with Ref id -> Some id | _ -> None))
-             |> List.sort_uniq compare
-           | None -> entity_ids_with_attr db attr)
+        | `NegMissing attr -> entity_ids_with_missing_attr db attr
         | `NegValue (attr, value) -> exact_attr_value_entity_ids db attr value
         | `Range (attr, lo, hi) ->
           let keep (datom : datom) =
@@ -4259,10 +4263,10 @@ module Query = struct
             (* one aevt pass for the missing-attr holders beats a
                per-datom eavt accessor call on every edge target *)
             let has_missing = Bytes.make (db.max_datom_e + 1) '\000' in
-            primary_attr_datoms db Aevt missing_attr
-            |> List.iter (fun datom ->
-              if datom.e >= 0 && datom.e < Bytes.length has_missing then
-                Bytes.set has_missing datom.e '\001');
+            entity_ids_with_missing_attr db missing_attr
+            |> List.iter (fun entity_id ->
+              if entity_id >= 0 && entity_id < Bytes.length has_missing then
+                Bytes.set has_missing entity_id '\001');
             let target_ids =
               primary_attr_datoms db Aevt ref_attr
               |> List.filter_map (fun datom ->
@@ -4557,7 +4561,13 @@ module Query = struct
             let required_sets = List.map entity_set_for_attr required_attrs in
             let missing_set =
               match missing_attrs with
-              | [ missing_attr ] -> Some (entity_set_for_attr missing_attr)
+              | [ missing_attr ] ->
+                let entities = Bytes.make (db.max_datom_e + 1) '\000' in
+                entity_ids_with_missing_attr db missing_attr
+                |> List.iter (fun entity_id ->
+                  if entity_id >= 0 && entity_id < Bytes.length entities then
+                    Bytes.set entities entity_id '\001');
+                Some entities
               | [] -> None
               | _ -> None
             in
