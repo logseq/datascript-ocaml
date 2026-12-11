@@ -1184,6 +1184,25 @@ let apply_tx context tx_ops db =
           in
           datoms, max_eid, tempids, tx_data, tuple_sources, direct_tuple_writes
       in
+      (* upstream injects the parent reference into the nested entity map
+         with (assoc v (reverse-ref a) eid) — plain map assoc: an existing
+         key is replaced in place, silently dropping the nested entity's own
+         value for that attribute, while a new key is appended.  The parent
+         link then materializes through the nested entity's own reverse-attr
+         emission, in the injected key's positional stream position. *)
+      let inject_back_ref attr back_value (nested : tx_entity) =
+        let back_attr = context.resolve_context.reverse_ref attr in
+        let attrs, replaced =
+          List.fold_left
+            (fun (acc, replaced) (a, v) ->
+               if a = back_attr && not replaced then (acc @ [ a, back_value ], true)
+               else (acc @ [ a, v ], replaced))
+            ([], false)
+            nested.attrs
+        in
+        let attrs = if replaced then attrs else attrs @ [ back_attr, back_value ] in
+        { nested with attrs }
+      in
       let apply_nested_entity
             attr
             (datoms, max_eid, tempids, tx_data, tuple_sources, direct_tuple_writes)
@@ -1205,21 +1224,7 @@ let apply_tx context tx_ops db =
                | Some entity_ref -> One_value (Ref_to entity_ref)
                | None -> invalid_arg "entity id was never bound")
           in
-          (* upstream injects the reverse reference with (assoc v key eid):
-             an existing key is replaced in place — silently dropping the
-             nested entity's own value for that attribute — while a new key
-             is appended. *)
-          let back_attr = context.resolve_context.reverse_ref attr in
-          let attrs, replaced =
-            List.fold_left
-              (fun (acc, replaced) (a, v) ->
-                 if a = back_attr && not replaced then (acc @ [ a, back_value ], true)
-                 else (acc @ [ a, v ], replaced))
-              ([], false)
-              nested.attrs
-          in
-          let attrs = if replaced then attrs else attrs @ [ back_attr, back_value ] in
-          let nested = { nested with attrs } in
+          let nested = inject_back_ref attr back_value nested in
           let datoms, max_eid, tempids, tx_data, _ =
             apply_entity_map (datoms, max_eid, tempids, tx_data) nested
           in
@@ -1229,15 +1234,19 @@ let apply_tx context tx_ops db =
           begin
           if not (context.resolve_context.is_ref_attr db attr) then
             invalid_arg "nested entity attribute requires ref schema";
-          let datoms, max_eid, tempids, tx_data, nested_e =
+          let back_value =
+            match !parent_memo with
+            | Some e -> One_value (Ref e)
+            | None ->
+              (match pending_ref with
+               | Some entity_ref -> One_value (Ref_to entity_ref)
+               | None -> invalid_arg "entity id was never bound")
+          in
+          let nested = inject_back_ref attr back_value nested in
+          let datoms, max_eid, tempids, tx_data, _ =
             apply_entity_map (datoms, max_eid, tempids, tx_data) nested
           in
-          let e, max_eid, tempids = ensure_parent datoms max_eid tempids in
-          add_entity_map_attr_value
-            e
-            attr
-            (Ref nested_e)
-            (datoms, max_eid, tempids, tx_data, tuple_sources, direct_tuple_writes)
+          datoms, max_eid, tempids, tx_data, tuple_sources, direct_tuple_writes
           end
       in
       let emit attr value (datoms, max_eid, tempids, tx_data, tuple_sources, direct_tuple_writes) =
