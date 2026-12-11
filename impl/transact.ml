@@ -60,7 +60,14 @@ let tempid_map_of_list entries =
 
 let tempid_map_find tempids tempid = String_map.find_opt tempid tempids.tbl
 
-let tempid_map_order tempids = List.rev tempids.rev_order
+let auto_tempid_prefix = "\000auto-"
+
+let is_auto_tempid tempid =
+  String.length tempid > String.length auto_tempid_prefix
+  && String.sub tempid 0 (String.length auto_tempid_prefix) = auto_tempid_prefix
+
+let tempid_map_order tempids =
+  List.filter (fun (tempid, _) -> not (is_auto_tempid tempid)) (List.rev tempids.rev_order)
 
 let remember_tempid tempids tempid eid =
   match tempid_map_find tempids tempid with
@@ -491,8 +498,47 @@ type apply_context =
   ; tx_memo : tx_memo
   }
 
+(* upstream assoc-auto-tempids: every entity map without an explicit :db/id
+   receives a synthetic tempid in a pre-pass over the whole transaction, so
+   the anonymous entity behaves exactly like a tempid entity — allocated
+   lazily in stream order, and crucially its binding is carried in the
+   tempids map across upsert retries instead of being re-allocated on the
+   replay (where it could collide with carried value-position bindings).
+   The NUL-prefixed key cannot collide with user tempids in practice and is
+   filtered out of the report. *)
+let assign_auto_tempids context db tx_ops =
+  let counter = ref 0 in
+  let fresh () =
+    incr counter;
+    Temp_id (Printf.sprintf "%s%d" auto_tempid_prefix !counter)
+  in
+  let rec prep_entity (entity : tx_entity) : tx_entity =
+    let db_id =
+      match entity.db_id with
+      | None -> Some (fresh ())
+      | Some _ -> entity.db_id
+    in
+    let attrs =
+      List.map (fun (attr, tx_value) -> attr, prep_value attr tx_value) entity.attrs
+    in
+    { db_id; attrs }
+  and prep_value attr tx_value =
+    if context.resolve_context.is_ref_attr db attr || context.resolve_context.is_reverse_ref attr then
+      match tx_value with
+      | One_entity nested -> One_entity (prep_entity nested)
+      | Many_entities nesteds -> Many_entities (List.map prep_entity nesteds)
+      | other -> other
+    else tx_value
+  in
+  List.map
+    (function
+      | Entity entity -> Entity (prep_entity entity)
+      | other -> other)
+    tx_ops
+
 let apply_tx context tx_ops db =
   if context.is_filtered db then invalid_arg "filtered db is read-only";
+  let tx_ops = assign_auto_tempids context db tx_ops in
   let tx_memo = context.tx_memo in
   (* The memo record is shared by every transaction, so a nested transaction
      (a Call fn that transacts) or an exception raised mid-tx must not leak

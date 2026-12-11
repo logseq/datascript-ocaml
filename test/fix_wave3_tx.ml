@@ -205,3 +205,61 @@ let () =
       failf "explicit positional advance: expected -4:5, got %s"
         (match other with Some n -> string_of_int n | None -> "none")));
   print_endline "fix_wave3_tx ok"
+
+(* seed-71: upstream assigns anonymous entity maps synthetic tempids in a
+   pre-pass (assoc-auto-tempids), so their bindings are carried across upsert
+   retries instead of being re-allocated on the replay — where the fresh
+   allocation could collide with a carried value-position tempid binding and
+   merge the two entities *)
+let () =
+  let many = { one with cardinality = Many } in
+  let schema71 = [ "ident", unique_identity; "friend", ref_one; "one", one; "many", many; "num", one ] in
+  let preload () =
+    (transact (empty_db ~schema:schema71 ())
+       [ Entity { db_id = Some (Temp_id "-100"); attrs = [ "ident", One_value (String "id-a") ] }
+       ; Entity { db_id = Some (Temp_id "-101"); attrs = [ "ident", One_value (String "id-b") ] }
+       ; Entity { db_id = Some (Temp_id "-102"); attrs = [ "ident", One_value (String "id-c") ] } ]).db_after
+  in
+  let ops71 tail =
+    let nested = { db_id = None; attrs = [ "one", One_value (String "y0") ] } in
+    [ Retract (Entity_id 1, "num", None)
+    ; Entity { db_id = Some (Temp_id "-1"); attrs = [ "many", One_value (Int64 3L) ] }
+    ; Add (Entity_id 3, "friend", Ref_to (Entity_id 4))
+    ; Entity { db_id = Some (Entity_id 2)
+             ; attrs = [ "friend", One_value (Ref_to (Temp_id "-3"))
+                       ; "many", One_value (Int64 1L)
+                       ; "_friend", One_entity nested
+                       ; "one", One_value (String "z0") ] }
+    ; Add (Temp_id "-2", "num", Int64 21L)
+    ; Entity { db_id = Some (Temp_id "-2"); attrs = [ "num", One_value (Int64 91L); "ident", One_value (String "id-c") ] }
+    ; Add (Temp_id "-4", "friend", Ref_to (Temp_id "-3"))
+    ] @ tail
+  in
+  (* upstream errors: the value-only -3 never materializes — the anonymous
+     nested entity must NOT collide with its carried binding on the retry
+     replay and thereby excuse the validation *)
+  (try
+     ignore (transact (preload ()) (ops71 []));
+     failf "seed71: expected tempids-only-as-value error"
+   with
+   | Invalid_argument msg when String.sub msg 0 8 = "Tempids " -> ()
+   | exn -> failf "seed71: unexpected error %s" (Printexc.to_string exn));
+  (* upstream-verified (npm): materializing -3 binds -1:4, -3:5, -2:3, -4:7
+     with the anonymous nested entity at the skipped eid 6 *)
+  let report =
+    transact (preload ()) (ops71 [ Add (Temp_id "-3", "one", String "mat") ])
+  in
+  (match List.assoc_opt "-4" report.tempids with
+   | Some 7 -> ()
+   | other -> failf "seed71 materialized: upstream binds -4 to 7, got %s"
+       (match other with Some e -> string_of_int e | None -> "missing"));
+  let nested_facts =
+    datoms report.db_after Eavt ()
+    |> List.of_seq
+    |> List.filter (fun d -> d.e = 6)
+    |> List.map (fun d -> d.a)
+    |> List.sort compare
+  in
+  if nested_facts <> [ "friend"; "one" ] then
+    failf "seed71 materialized: anonymous nested entity must live at eid 6, e6 attrs = %s"
+      (String.concat "," nested_facts)
