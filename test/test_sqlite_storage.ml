@@ -939,8 +939,7 @@ let test_sqlite_storage_backed_connections_query_and_transact_after_restore () =
         [ [ Result_value (String "Tupen") ] ]
         (q_string restored_again "[:find ?aka :where [1 :aka ?aka]]"))
 
-(* Restore must rebuild the full avet index, including ref-attr values: a
-   reverse-attr (_attr) pattern resolves through avet (attr, value) -> e *)
+(* Restore must rebuild the full avet index, including ref-attr values *)
 let test_sqlite_storage_restored_reverse_ref_lookup () =
   if not (sqlite3_available ()) then
     prerr_endline "Skipping SQLite restored reverse-ref lookup test: sqlite3 is not available"
@@ -970,24 +969,8 @@ let test_sqlite_storage_restored_reverse_ref_lookup () =
         |> List.filter (fun d -> d.v = Ref 1)
       in
       if List.map (fun d -> d.e, d.a, d.v) friend_refs <> [ 2, "friend", Ref 1 ] then
-        failwith "SQLite restored avet should index ref-attr values";
-      (* _attr pattern: who references entity 1 via :friend *)
-      assert_equal_query
-        "restored SQLite conn answers reverse-ref patterns"
-        [ [ Result_value (String "Petr") ] ]
-        (q_string
-           restored_db
-           "[:find ?name
-             :where [1 :_friend ?child]
-                    [?child :name ?name]]");
-      assert_equal_query
-        "restored SQLite conn answers reverse-ref patterns for parent"
-        [ [ Result_value (String "Anna") ] ]
-        (q_string
-           restored_db
-           "[:find ?name
-             :where [1 :_parent ?child]
-                    [?child :name ?name]]"))
+        failwith "SQLite restored avet should index ref-attr values"
+    )
 
 let test_sqlite_storage_backed_connections_filter_entity_rules_and_repeated_transacts () =
   if not (sqlite3_available ()) then

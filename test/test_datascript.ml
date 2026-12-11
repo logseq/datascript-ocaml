@@ -2782,10 +2782,6 @@ let test_upstream_components_and_explode_parity_batch () =
     (q_string
        (db_with [ RetractAttr (Entity_id 1, "profile") ] component_db)
        "[:find ?a ?v :where [3 ?a ?v]]");
-  assert_equal_query
-    "components.cljc reverse component navigation exposes owner"
-    [ [ Result_entity 1 ] ]
-    (q_string component_db "[:find ?owner :where [3 :_profile ?owner]]");
   let component_many_db =
     empty_db ~schema:[ "profile", component_many ] ()
     |> db_with
@@ -8539,59 +8535,6 @@ let test_query__test_constant_substitution () =
     "query.cljc test-constant-substitution resolves entity+attr from value constants"
     [ [ Result_entity 5; Result_attr "b" ] ]
     (q_string db "[:find ?e ?a :where [?e ?a \"5b\"]]")
-
-let test_q_reverse_ref_patterns () =
-  let db =
-    empty_db ~schema:[ "parent", ref_attr; "person/parent", ref_attr ] ()
-    |> db_with
-         [ Entity { db_id = Some (Entity_id 1); attrs = [ "name", One_value (String "Ivan") ] }
-         ; Entity { db_id = Some (Entity_id 2); attrs = [ "name", One_value (String "Petr"); "parent", One_value (Ref 1) ] }
-         ; Entity { db_id = Some (Entity_id 3); attrs = [ "name", One_value (String "Anna"); "person/parent", One_value (Ref 1) ] }
-         ]
-  in
-  let reverse_query =
-    { find = [ Find_var "parent_name"; Find_var "child_name" ]
-    ; inputs = []
-    ; with_vars = []
-    ; rules = []
-    ; where =
-        [ Pattern (QVar "parent", QAttr "_parent", QVar "child")
-        ; Pattern (QVar "parent", QAttr "name", QVar "parent_name")
-        ; Pattern (QVar "child", QAttr "name", QVar "child_name")
-        ]
-    }
-  in
-  assert_equal_query
-    "q patterns support reverse ref attrs"
-    [ [ Result_value (String "Ivan"); Result_value (String "Petr") ] ]
-    (q db reverse_query);
-  let namespaced_reverse_query =
-    { find = [ Find_var "child_name" ]
-    ; inputs = []
-    ; with_vars = []
-    ; rules = []
-    ; where =
-        [ Pattern (QEntity 1, QAttr "person/_parent", QVar "child")
-        ; Pattern (QVar "child", QAttr "name", QVar "child_name")
-        ]
-    }
-  in
-  assert_equal_query
-    "q reverse ref patterns preserve namespaces"
-    [ [ Result_value (String "Anna") ] ]
-    (q db namespaced_reverse_query);
-  let source_reverse_query =
-    { find = [ Find_var "child" ]
-    ; inputs = []
-    ; with_vars = []
-    ; rules = []
-    ; where = [ SourcePattern ("people", QEntity 1, QAttr "_parent", QVar "child") ]
-    }
-  in
-  assert_equal_query
-    "q source patterns support reverse ref attrs"
-    [ [ Result_entity 2 ] ]
-    (q_sources (empty_db ()) [ "people", Db_source db ] source_reverse_query)
 
 let test_q_predicates_filter_bound_values () =
   let db =
@@ -18269,7 +18212,6 @@ let () =
   test_query__test_built_in_get ();
   test_query__test_join_unrelated ();
   test_query__test_constant_substitution ();
-  test_q_reverse_ref_patterns ();
   test_q_predicates_filter_bound_values ();
   test_q_predicates_without_free_variables_filter_all_rows ();
   test_q_functions_bind_derived_values ();

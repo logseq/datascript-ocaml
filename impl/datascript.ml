@@ -1432,8 +1432,6 @@ let pattern_datoms db e_term a_term v_term tx_term =
     | None -> true
   in
   match a_term, v with
-  | QAttr attr, _ when is_reverse_ref attr ->
-    query_attr_datoms_seq db Aevt ~a:(reverse_ref attr) ?tx ()
   | QAttr attr, Some value when not (pattern_value_needs_attr_resolution db attr value) ->
     if query_value_uses_avet value && query_attr_uses_avet db attr then
       query_attr_datoms_seq db Avet ?e ~a:attr ~v:value ?tx ()
@@ -1480,8 +1478,6 @@ let fold_pattern_datoms db e_term a_term v_term tx_term ~init ~f =
     | None -> true
   in
   match a_term, v with
-  | QAttr attr, _ when is_reverse_ref attr ->
-    fold_datoms f init db Aevt ~a:(reverse_ref attr) ?tx ()
   | QAttr attr, Some value when not (pattern_value_needs_attr_resolution db attr value) ->
     if query_value_uses_avet value && query_attr_uses_avet db attr then
       fold_datoms f init db Avet ?e ~a:attr ~v:value ?tx ()
@@ -1534,22 +1530,13 @@ let pattern_comparison_datoms db terms predicate threshold =
   | _ -> None
 
 let match_data_pattern_with_context context bindings e_term a_term v_term datom =
-  match a_term with
-  | QAttr attr when is_reverse_ref attr ->
-    Query.match_reverse_pattern_clause context bindings e_term attr v_term datom
-  | _ -> Query.match_pattern_clause context bindings e_term a_term v_term datom
+  Query.match_pattern_clause context bindings e_term a_term v_term datom
 
 let match_data_pattern_tx_with_context context bindings e_term a_term v_term tx_term datom =
-  match a_term with
-  | QAttr attr when is_reverse_ref attr ->
-    Query.match_reverse_pattern_tx_clause context bindings e_term attr v_term tx_term datom
-  | _ -> Query.match_pattern_tx_clause context bindings e_term a_term v_term tx_term datom
+  Query.match_pattern_tx_clause context bindings e_term a_term v_term tx_term datom
 
 let match_data_pattern_tx_op_with_context context bindings e_term a_term v_term tx_term op_term datom =
-  match a_term with
-  | QAttr attr when is_reverse_ref attr ->
-    Query.match_reverse_pattern_tx_op_clause context bindings e_term attr v_term tx_term op_term datom
-  | _ -> Query.match_pattern_tx_op_clause context bindings e_term a_term v_term tx_term op_term datom
+  Query.match_pattern_tx_op_clause context bindings e_term a_term v_term tx_term op_term datom
 
 let query_source_context db : Query.source_context =
   let match_context = query_match_context db in
