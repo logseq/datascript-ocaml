@@ -458,29 +458,11 @@ let tuple_direct_write_matches_sources_db schema_db db d =
 
 let validate_datom_value db d =
   if d.v = Nil then invalid_arg "Cannot store nil as a value";
-  let value_matches_type value value_type =
-    match value_type, value with
-    | RefType, Ref _ -> true
-    | TupleType, Tuple _ -> true
-    | StringType, String _ -> true
-    | KeywordType, Keyword _ -> true
-    | NumberType, (Int64 _ | Float _) -> true
-    | UuidType, Uuid _ -> true
-    | InstantType, Instant _ -> true
-    | _ -> false
-  in
   let validate_tuple_types attr values types =
+    (* upstream validates tuple arity only — element types are advisory
+       and wrong-typed values are stored as given *)
     if List.length values <> List.length types then
-      invalid_arg ("tuple attribute value arity mismatch: " ^ attr);
-    List.iter2
-      (fun value value_type ->
-        match value with
-        | None -> ()
-        | Some value ->
-          if not (value_matches_type value value_type) then
-            invalid_arg ("tuple attribute element type mismatch: " ^ attr))
-      values
-      types
+      invalid_arg ("tuple attribute value arity mismatch: " ^ attr)
   in
   match schema_attr db d.a with
   | Some { value_type = Some RefType; _ } ->

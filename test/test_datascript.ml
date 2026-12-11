@@ -1363,13 +1363,17 @@ let test_tuple_types_validate_direct_tuple_values () =
     "typed tuple attrs reject wrong arity"
     (fun () ->
       ignore (db_with [ Add (Entity_id 2, "name+score", Tuple [ Some (String "Petr") ]) ] db));
-  assert_raises_invalid_arg
-    "typed tuple attrs reject wrong element types"
-    (fun () ->
-      ignore
-        (db_with
-           [ Add (Entity_id 2, "name+score", Tuple [ Some (String "Petr"); Some (String "high") ]) ]
-           db))
+  (* upstream validates tuple arity only — wrong-typed elements are stored *)
+  let db' =
+    db_with
+      [ Add (Entity_id 2, "name+score", Tuple [ Some (String "Petr"); Some (String "high") ]) ]
+      db
+  in
+  assert_equal_triples "typed tuple attrs accept wrong element types"
+    [ 1, "name+score", Tuple [ Some (String "Ivan"); Some (Int64 10L) ]
+    ; 2, "name+score", Tuple [ Some (String "Petr"); Some (String "high") ]
+    ]
+    (datoms db' Eavt ())
 
 let test_transact__test_db_fn_cas () =
   let db =
@@ -2544,13 +2548,11 @@ let test_schema_transactions_install_tuple_types () =
   in
   if List.assoc_opt "name+score" (schema db) <> Some (typed_tuple [ StringType; NumberType ]) then
     failwith "schema transaction should install db/tupleTypes";
-  assert_raises_invalid_arg
-    "schema-installed tupleTypes reject mismatched values"
-    (fun () ->
-      ignore
-        (db_with
-           [ Add (Entity_id 2, "name+score", Tuple [ Some (String "Petr"); Some (String "high") ]) ]
-           db))
+  (* upstream validates tuple arity only — wrong-typed elements are stored *)
+  ignore
+    (db_with
+       [ Add (Entity_id 2, "name+score", Tuple [ Some (String "Petr"); Some (String "high") ]) ]
+       db)
 
 let test_datoms_filter_by_tx_component () =
   let db =
