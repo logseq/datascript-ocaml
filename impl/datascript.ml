@@ -2222,13 +2222,6 @@ module Query = struct
       None
 
   let entity_ids_with_attr db attr =
-    match reverse_base_attr attr with
-    | Some base ->
-      primary_attr_datoms db Aevt base
-      |> List.filter_map (fun (datom : datom) ->
-             (match datom.v with Ref id -> Some id | _ -> None))
-      |> List.sort_uniq compare
-    | None ->
     let rec collect previous acc = function
       | [] -> List.rev acc
       | datom :: rest ->
@@ -2240,18 +2233,6 @@ module Query = struct
     collect None [] (primary_attr_datoms db Aevt attr)
 
   let exact_attr_value_entity_ids db attr value =
-    match reverse_base_attr attr with
-    | Some base ->
-      (* ?e :_a v — (v, a, ?e): entities referenced by src through base *)
-      (match resolve_query_value_for_attr db base value with
-       | Some (Ref src) ->
-         datoms db Eavt ~e:src ~a:base ()
-         |> Seq.filter_map (fun (datom : datom) ->
-                (match datom.v with Ref id -> Some id | _ -> None))
-         |> List.of_seq
-         |> List.sort_uniq compare
-       | _ -> [])
-    | None ->
     match resolve_query_value_for_attr db attr value with
     | None -> []
     | Some value ->
@@ -2568,28 +2549,21 @@ module Query = struct
   (* ground checks after ident resolution: a clause left with no
      variables is evaluated directly against the index *)
   let clause_bool db =
+    (* patterns treat _-prefixed attrs literally, matching upstream; only
+       missing? keeps reverse navigation (upstream supports it there) *)
     let attr_present e a =
-      match reverse_base_attr a with
-      | Some base ->
-        (* ?e :_a — some other entity references e through base *)
-        primary_attr_datoms db Aevt base
-        |> List.exists (fun (datom : datom) -> datom.v = Ref e)
-      | None ->
       match datoms db Eavt ~e ~a () () with
       | Seq.Cons _ -> true
       | Seq.Nil -> false
     in
-    let value_present e a v =
+    let attr_present_missing e a =
       match reverse_base_attr a with
       | Some base ->
-        (* e :_a v — (v, a, e): v is the source entity referencing e *)
-        (match resolve_query_value_for_attr db base v with
-         | Some (Ref src) ->
-           (match datoms db Eavt ~e:src ~a:base ~v:(Ref e) () () with
-            | Seq.Cons _ -> true
-            | Seq.Nil -> false)
-         | _ -> false)
-      | None ->
+        primary_attr_datoms db Aevt base
+        |> List.exists (fun (datom : datom) -> datom.v = Ref e)
+      | None -> attr_present e a
+    in
+    let value_present e a v =
       match datoms db Eavt ~e ~a ~v () () with
       | Seq.Cons _ -> true
       | Seq.Nil -> false
@@ -2597,7 +2571,7 @@ module Query = struct
     let rec clause_bool = function
       | Pattern (QEntity e, QAttr a, QWildcard) -> Some (attr_present e a)
       | Pattern (QEntity e, QAttr a, QValue v) -> Some (value_present e a v)
-      | Missing (QEntity e, QAttr a) -> Some (not (attr_present e a))
+      | Missing (QEntity e, QAttr a) -> Some (not (attr_present_missing e a))
       | Not clauses ->
         (match clauses_bool clauses with
          | Some b -> Some (not b)
@@ -3242,7 +3216,7 @@ module Query = struct
         | Not [ Pattern (QVar entity_var, QAttr attr, QValue value) ] :: rest when for_var = entity_var ->
           collect (`NegValue (attr, value) :: acc) rest
         | Missing (QVar entity_var, QAttr attr) :: rest when for_var = entity_var ->
-          collect (`Neg attr :: acc) rest
+          collect (`NegMissing attr :: acc) rest
         | (GetElse (QVar e, _, _, out) | SourceGetElse ("$", QVar e, _, _, out)) :: rest
           when e = for_var && out <> for_var && not (List.mem out input_vars)
             && Hashtbl.find_opt var_counts out = Some 1 ->
@@ -3251,7 +3225,7 @@ module Query = struct
              the entity set *)
           collect acc rest
         | SourceMissing ("$", QVar entity_var, QAttr attr) :: rest when for_var = entity_var ->
-          collect (`Neg attr :: acc) rest
+          collect (`NegMissing attr :: acc) rest
         | clause :: rest
           when (match pred_bound clause with
                 | Some (var, _) -> Option.is_some (range_var_entry var)
@@ -3305,7 +3279,7 @@ module Query = struct
               collect_branch (`Value (a, v) :: acc) rest
             | Pattern (QVar e, QAttr a, QVar v) :: rest when e = for_var && or_local v ->
               collect_branch (`Attr a :: acc) rest
-            | Missing (QVar e, QAttr a) :: rest when e = for_var -> collect_branch (`Neg a :: acc) rest
+            | Missing (QVar e, QAttr a) :: rest when e = for_var -> collect_branch (`NegMissing a :: acc) rest
             | _ -> `Fail
           in
           let rec collect_branches acc = function
@@ -3357,6 +3331,14 @@ module Query = struct
         | `Attr attr -> entity_ids_with_attr db attr
         | `Value (attr, value) -> exact_attr_value_entity_ids db attr value
         | `Neg attr -> entity_ids_with_attr db attr
+        | `NegMissing attr ->
+          (match reverse_base_attr attr with
+           | Some base ->
+             primary_attr_datoms db Aevt base
+             |> List.filter_map (fun (datom : datom) ->
+                    (match datom.v with Ref id -> Some id | _ -> None))
+             |> List.sort_uniq compare
+           | None -> entity_ids_with_attr db attr)
         | `NegValue (attr, value) -> exact_attr_value_entity_ids db attr value
         | `Range (attr, lo, hi) ->
           let keep (datom : datom) =
@@ -3425,7 +3407,7 @@ module Query = struct
                    union_sorted [] union branch_ids)
                []
                branch_entries)
-        | `Neg _ | `NegValue _ -> None
+        | `Neg _ | `NegMissing _ | `NegValue _ -> None
         | `ValueIn (attr, v_entries) ->
           (* upstream binds v through the edge then filters it — the
              inner candidate universe is the entities referenced by
@@ -3465,7 +3447,7 @@ module Query = struct
               (fun entity_ids neg_ids -> subtract_sorted [] entity_ids neg_ids)
               base
               (List.filter_map
-                 (fun p -> match p with `Neg _ | `NegValue _ -> Some (entity_ids_for_pattern p) | _ -> None)
+                 (fun p -> match p with `Neg _ | `NegMissing _ | `NegValue _ -> Some (entity_ids_for_pattern p) | _ -> None)
                  entries))
           base
       in
