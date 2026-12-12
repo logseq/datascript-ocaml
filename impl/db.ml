@@ -723,7 +723,7 @@ let rseek_prefix_bound e a v tx =
    make a bounded consumer (a capped count, a first-match probe) read
    much further than it would have upstream. Small scans are the ones
    repeated seeks hurt most for, and they are exactly what gets cached. *)
-let scan_memo_cap = 256
+let scan_memo_cap = ref 256
 
 let memoized_scan memo key scan =
   match Hashtbl.find_opt memo key with
@@ -739,7 +739,7 @@ let memoized_scan memo key scan =
             | Seq.Nil -> List.rev acc, None
             | Seq.Cons (x, xs) -> take (n - 1) xs (x :: acc)
         in
-        take (scan_memo_cap + 1) fresh []
+        take (!scan_memo_cap + 1) fresh []
       in
       (match rest with
        | None ->

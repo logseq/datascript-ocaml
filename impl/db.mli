@@ -1,5 +1,10 @@
 open Datascript_types
 
+val scan_memo_cap : int ref
+(** maximum number of datoms materialized into a scan memo entry. Scans
+    larger than this are always served lazily. Tune per application:
+    higher values cache more at a bounded eager cost per distinct scan. *)
+
 val tx0 : tx
 val datom : ?tx:tx -> ?added:bool -> e:entity_id -> a:attr -> v:value -> unit -> datom
 val is_datom : datom -> bool
