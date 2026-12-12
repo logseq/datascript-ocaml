@@ -717,13 +717,37 @@ let rseek_prefix_bound e a v tx =
    The memo lives in the db record and is reset together with the attr
    tables on transaction, so entries never outlive the immutable db
    state they were read from. *)
+(* Caching requires eager materialization, so cap it: a scan that turns
+   out large (e.g. incoming references of a heavily referenced entity)
+   is marked Scan_large and always served lazily — memoization must never
+   make a bounded consumer (a capped count, a first-match probe) read
+   much further than it would have upstream. Small scans are the ones
+   repeated seeks hurt most for, and they are exactly what gets cached. *)
+let scan_memo_cap = ref 256
+
 let memoized_scan memo key scan =
   match Hashtbl.find_opt memo key with
   | Some (Scan_cached datoms) -> List.to_seq datoms
+  | Some Scan_large -> scan ()
   | Some Scan_observed ->
-      let datoms = scan () |> List.of_seq in
-      Hashtbl.replace memo key (Scan_cached datoms);
-      List.to_seq datoms
+      let fresh = scan () in
+      let prefix, rest =
+        let rec take n s acc =
+          if n = 0 then List.rev acc, Some s
+          else
+            match s () with
+            | Seq.Nil -> List.rev acc, None
+            | Seq.Cons (x, xs) -> take (n - 1) xs (x :: acc)
+        in
+        take (!scan_memo_cap + 1) fresh []
+      in
+      (match rest with
+       | None ->
+           Hashtbl.replace memo key (Scan_cached prefix);
+           List.to_seq prefix
+       | Some remaining ->
+           Hashtbl.replace memo key Scan_large;
+           Seq.append (List.to_seq prefix) remaining)
   | None ->
       Hashtbl.replace memo key Scan_observed;
       scan ()
