@@ -707,43 +707,52 @@ let rseek_prefix_bound e a v tx =
         ()
     , fields ~e:true ~a:(Option.is_some a) ~v:(Option.is_some v) ~tx:true () )
 
-(* One Eavt index scan per entity per db value: every bounded scan for the
-   same entity is then served by an in-memory filter. The memo lives in the
-   db record and is reset together with the attr tables on transaction, so
-   entries never outlive the immutable db state they were read from. *)
-let memoized_entity_datoms context db eid =
-  match Hashtbl.find_opt db.eavt_entity_memo eid with
-  | Some datoms -> datoms
+(* Bounded index scans repeat many times per page render: attribute
+   lookups, reference visibility checks and batch assembly re-seek the
+   same small ranges. Memoize per db value — but only once a scan has
+   been observed twice: the first access is served by the lazy index scan
+   directly, so one-shot consumers (e.g. first-match required-attribute
+   pulls) never pay an eager read they would not have paid upstream.
+   When a scan does repeat, it is materialized once and cached.
+   The memo lives in the db record and is reset together with the attr
+   tables on transaction, so entries never outlive the immutable db
+   state they were read from. *)
+let memoized_scan memo key scan =
+  match Hashtbl.find_opt memo key with
+  | Some (Scan_cached datoms) -> List.to_seq datoms
+  | Some Scan_observed ->
+      let datoms = scan () |> List.of_seq in
+      Hashtbl.replace memo key (Scan_cached datoms);
+      List.to_seq datoms
   | None ->
-      (match exact_prefix_bound Eavt (Some eid) None None None with
-       | None -> []
-       | Some (entity_bound, entity_fields) ->
-           let entity_cmp = exact_prefix_slice_cmp context Eavt entity_bound entity_fields in
-           let datoms =
-             (PSet.slice_seq ~from_:entity_bound ~to_:entity_bound ~cmp:entity_cmp (stored_index db Eavt))
-             |> PSet.seq_to_list
-           in
-           Hashtbl.replace db.eavt_entity_memo eid datoms;
-           datoms)
+      Hashtbl.replace memo key Scan_observed;
+      scan ()
+
+let memoized_entity_scan context db eid =
+  match exact_prefix_bound Eavt (Some eid) None None None with
+  | None -> Seq.empty
+  | Some (entity_bound, entity_fields) ->
+      let entity_cmp = exact_prefix_slice_cmp context Eavt entity_bound entity_fields in
+      let scan () =
+        PSet.slice_seq ~from_:entity_bound ~to_:entity_bound ~cmp:entity_cmp (stored_index db Eavt)
+        |> PSet.to_seq
+      in
+      memoized_scan db.eavt_entity_memo eid scan
 
 (* Same per-db memoization for exact (attr, value) Avet seeks: reverse-ref
    and reaction lookups repeat the same bounded scan many times within a
    page render. *)
 let memoized_avet_scan context db attr value =
   let key = (attr, value) in
-  match Hashtbl.find_opt db.avet_scan_memo key with
-  | Some datoms -> datoms
-  | None ->
-      (match exact_prefix_bound Avet None (Some attr) (Some value) None with
-       | None -> []
-       | Some (scan_bound, scan_fields) ->
-           let scan_cmp = exact_prefix_slice_cmp context Avet scan_bound scan_fields in
-           let datoms =
-             (PSet.slice_seq ~from_:scan_bound ~to_:scan_bound ~cmp:scan_cmp (stored_index db Avet))
-             |> PSet.seq_to_list
-           in
-           Hashtbl.replace db.avet_scan_memo key datoms;
-           datoms)
+  match exact_prefix_bound Avet None (Some attr) (Some value) None with
+  | None -> Seq.empty
+  | Some (scan_bound, scan_fields) ->
+      let scan_cmp = exact_prefix_slice_cmp context Avet scan_bound scan_fields in
+      let scan () =
+        PSet.slice_seq ~from_:scan_bound ~to_:scan_bound ~cmp:scan_cmp (stored_index db Avet)
+        |> PSet.to_seq
+      in
+      memoized_scan db.avet_scan_memo key scan
 
 let exact_prefix_datoms context db index e a v tx =
   match exact_prefix_bound index e a v tx with
@@ -765,11 +774,10 @@ let exact_prefix_datoms context db index e a v tx =
           let stored_slice () =
             match index, e, a, v, tx with
             | Eavt, Some eid, _, _, _ ->
-              memoized_entity_datoms context db eid
-              |> List.filter (fun datom -> cmp datom bound = 0)
-              |> List.to_seq
+              memoized_entity_scan context db eid
+              |> Seq.filter (fun datom -> cmp datom bound = 0)
             | Avet, None, Some attr, Some value, None ->
-              List.to_seq (memoized_avet_scan context db attr value)
+              memoized_avet_scan context db attr value
             | _ ->
               (PSet.slice_seq ~from_:bound ~to_:bound ~cmp (stored_index db index)) |> PSet.to_seq
           in
@@ -790,10 +798,11 @@ let exact_prefix_datoms_list context db index e a v tx =
        (match index, e, a, v, tx with
         | Eavt, Some eid, _, _, _ ->
           Some
-            (memoized_entity_datoms context db eid
-             |> List.filter (fun datom -> cmp datom bound = 0))
+            (memoized_entity_scan context db eid
+             |> Seq.filter (fun datom -> cmp datom bound = 0)
+             |> List.of_seq)
         | Avet, None, Some attr, Some value, None ->
-          Some (memoized_avet_scan context db attr value)
+          Some (memoized_avet_scan context db attr value |> List.of_seq)
         | _ ->
           Some
             ((PSet.slice_seq ~from_:bound ~to_:bound ~cmp (stored_index db index))
