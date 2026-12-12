@@ -139,6 +139,14 @@ type tx_op =
 
   | Call of (db -> tx_op list)
 
+(* scan memoization entries: the first access serves the lazy index scan
+   directly and only records that the scan happened; a repeated access
+   materializes and caches the scan, so one-shot first-match consumers
+   never pay an eager read they would not have paid upstream. *)
+and scan_memo_entry =
+  | Scan_observed
+  | Scan_cached of datom list
+
 and db =
   { db_uid : int
   ; schema : schema
@@ -147,6 +155,8 @@ and db =
   ; avet_index : datom Persistent_sorted_set.t
   ; aevt_by_attr : (attr, datom list) Hashtbl.t
   ; avet_by_attr : (attr, datom list) Hashtbl.t
+  ; eavt_entity_memo : (entity_id, scan_memo_entry) Hashtbl.t
+  ; avet_scan_memo : (attr * value, scan_memo_entry) Hashtbl.t
   ; duplicate_datoms : datom list
   ; duplicate_aevt_datoms : datom list
   ; duplicate_avet_datoms : datom list

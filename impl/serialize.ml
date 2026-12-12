@@ -90,6 +90,8 @@ let from_serializable context snapshot =
   ; avet_index = empty_index Avet
   ; aevt_by_attr = Hashtbl.create 0
   ; avet_by_attr = Hashtbl.create 0
+  ; eavt_entity_memo = Hashtbl.create 0
+  ; avet_scan_memo = Hashtbl.create 0
   ; duplicate_datoms
   ; duplicate_aevt_datoms
   ; duplicate_avet_datoms

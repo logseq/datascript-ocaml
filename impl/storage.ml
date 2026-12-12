@@ -202,11 +202,10 @@ let root_of_stored_indexes db ~eavt_metadata ~aevt_metadata ~avet_metadata eavt_
   ; storage_duplicate_datoms = db.duplicate_datoms
   ; storage_max_addr = !max_storage_addr
   ; storage_branching_factor = settings.branching_factor
-  (* ref-type is an in-memory node-cache policy. Native forces Strong at
-     restore (see settings_of_root); don't let that leak into stored
-     metadata — keep writing what a JS restore expects. *)
-  ; storage_ref_type =
-      (if Platform.strong_index_node_cache then PSet.Weak else settings.ref_type)
+  (* ref-type is an in-memory node-cache policy, recorded honestly: the
+     strong cache is bounded by LRU eviction on every platform, so a JS
+     restore of a native-written database can safely honor it. *)
+  ; storage_ref_type = settings.ref_type
   }
 
 let stored_settings_of_root root =
@@ -323,10 +322,16 @@ let store_to_storage db storage =
     | Some index -> index
     | None -> invalid_arg "stored index failed to restore"
   in
+  (* the adopted indexes are reconstituted through storage encoding, so
+     scan memos taken from the pre-store indexes may not match what fresh
+     scans return (e.g. number representation after transit roundtrip) —
+     install fresh tables *)
   { db with
       eavt_index = adopt Eavt eavt_address eavt_metadata
     ; aevt_index = adopt Aevt aevt_address aevt_metadata
     ; avet_index = adopt Avet avet_address avet_metadata
+    ; eavt_entity_memo = Hashtbl.create 0
+    ; avet_scan_memo = Hashtbl.create 0
     }
 
 let store ?storage db =
@@ -457,6 +462,8 @@ let restore context storage =
       ; avet_index
       ; aevt_by_attr = Hashtbl.create 0
       ; avet_by_attr = Hashtbl.create 0
+      ; eavt_entity_memo = Hashtbl.create 0
+  ; avet_scan_memo = Hashtbl.create 0
       ; duplicate_datoms
       ; duplicate_aevt_datoms
       ; duplicate_avet_datoms

@@ -119,10 +119,18 @@ let datoms_by_attr datoms =
   table
 
 let invalidate_attr_tables db =
-  if Hashtbl.length db.aevt_by_attr = 0 && Hashtbl.length db.avet_by_attr = 0 then
-    db
+  if
+    Hashtbl.length db.aevt_by_attr = 0
+    && Hashtbl.length db.avet_by_attr = 0
+    && Hashtbl.length db.eavt_entity_memo = 0
+  then db
   else
-    { db with aevt_by_attr = Hashtbl.create 0; avet_by_attr = Hashtbl.create 0 }
+    { db with
+      aevt_by_attr = Hashtbl.create 0
+    ; avet_by_attr = Hashtbl.create 0
+  ; eavt_entity_memo = Hashtbl.create 0
+  ; avet_scan_memo = Hashtbl.create 0
+    }
 
 let set_indexes_from_datoms db datoms =
   let eavt_index = build_index Eavt datoms in
@@ -145,6 +153,8 @@ let set_indexes_from_datoms db datoms =
   ; avet_index
   ; aevt_by_attr = datoms_by_attr (PSet.to_list aevt_index)
   ; avet_by_attr = datoms_by_attr (PSet.to_list avet_index)
+  ; eavt_entity_memo = Hashtbl.create 0
+  ; avet_scan_memo = Hashtbl.create 0
   ; duplicate_datoms
   ; duplicate_aevt_datoms
   ; duplicate_avet_datoms
@@ -215,8 +225,21 @@ let find_active_datom_by_fact db datom =
          first
          rest)
 
-let add_datom_to_indexes db datom =
+(* Index mutations must not carry memoized scan results into the new db
+   value: entries captured before the mutation would be stale. The tables
+   themselves are shared with prior immutable db values, so the correct
+   move is to give the mutated db fresh empty tables and let scans refill
+   them — prior db values keep their own tables and stay correct. *)
+let with_fresh_scan_memos db =
   { db with
+    aevt_by_attr = Hashtbl.create 0
+  ; avet_by_attr = Hashtbl.create 0
+  ; eavt_entity_memo = Hashtbl.create 0
+  ; avet_scan_memo = Hashtbl.create 0
+  }
+
+let add_datom_to_indexes db datom =
+  { (with_fresh_scan_memos db) with
     eavt_index = PSet.add datom db.eavt_index
   ; aevt_index = PSet.add datom db.aevt_index
   ; avet_index =
@@ -280,7 +303,7 @@ let refresh_indexes_with_tx_data db tx_data =
           match find_active_datom_by_fact db datom with
           | None -> db, removed
           | Some active ->
-            ( { db with
+            ( { (with_fresh_scan_memos db) with
                 eavt_index = PSet.remove active db.eavt_index
               ; aevt_index = PSet.remove active db.aevt_index
               ; avet_index = PSet.remove active db.avet_index
@@ -304,6 +327,8 @@ let empty_db context ?(schema = []) ?storage () =
   ; avet_index = empty_index Avet
   ; aevt_by_attr = Hashtbl.create 0
   ; avet_by_attr = Hashtbl.create 0
+  ; eavt_entity_memo = Hashtbl.create 0
+  ; avet_scan_memo = Hashtbl.create 0
   ; duplicate_datoms = []
   ; duplicate_aevt_datoms = []
   ; duplicate_avet_datoms = []
@@ -334,6 +359,8 @@ let init_db context ?(schema = []) ?storage datoms =
   ; avet_index = empty_index Avet
   ; aevt_by_attr = Hashtbl.create 0
   ; avet_by_attr = Hashtbl.create 0
+  ; eavt_entity_memo = Hashtbl.create 0
+  ; avet_scan_memo = Hashtbl.create 0
   ; duplicate_datoms = []
   ; duplicate_aevt_datoms = []
   ; duplicate_avet_datoms = []
@@ -680,6 +707,53 @@ let rseek_prefix_bound e a v tx =
         ()
     , fields ~e:true ~a:(Option.is_some a) ~v:(Option.is_some v) ~tx:true () )
 
+(* Bounded index scans repeat many times per page render: attribute
+   lookups, reference visibility checks and batch assembly re-seek the
+   same small ranges. Memoize per db value — but only once a scan has
+   been observed twice: the first access is served by the lazy index scan
+   directly, so one-shot consumers (e.g. first-match required-attribute
+   pulls) never pay an eager read they would not have paid upstream.
+   When a scan does repeat, it is materialized once and cached.
+   The memo lives in the db record and is reset together with the attr
+   tables on transaction, so entries never outlive the immutable db
+   state they were read from. *)
+let memoized_scan memo key scan =
+  match Hashtbl.find_opt memo key with
+  | Some (Scan_cached datoms) -> List.to_seq datoms
+  | Some Scan_observed ->
+      let datoms = scan () |> List.of_seq in
+      Hashtbl.replace memo key (Scan_cached datoms);
+      List.to_seq datoms
+  | None ->
+      Hashtbl.replace memo key Scan_observed;
+      scan ()
+
+let memoized_entity_scan context db eid =
+  match exact_prefix_bound Eavt (Some eid) None None None with
+  | None -> Seq.empty
+  | Some (entity_bound, entity_fields) ->
+      let entity_cmp = exact_prefix_slice_cmp context Eavt entity_bound entity_fields in
+      let scan () =
+        PSet.slice_seq ~from_:entity_bound ~to_:entity_bound ~cmp:entity_cmp (stored_index db Eavt)
+        |> PSet.to_seq
+      in
+      memoized_scan db.eavt_entity_memo eid scan
+
+(* Same per-db memoization for exact (attr, value) Avet seeks: reverse-ref
+   and reaction lookups repeat the same bounded scan many times within a
+   page render. *)
+let memoized_avet_scan context db attr value =
+  let key = (attr, value) in
+  match exact_prefix_bound Avet None (Some attr) (Some value) None with
+  | None -> Seq.empty
+  | Some (scan_bound, scan_fields) ->
+      let scan_cmp = exact_prefix_slice_cmp context Avet scan_bound scan_fields in
+      let scan () =
+        PSet.slice_seq ~from_:scan_bound ~to_:scan_bound ~cmp:scan_cmp (stored_index db Avet)
+        |> PSet.to_seq
+      in
+      memoized_scan db.avet_scan_memo key scan
+
 let exact_prefix_datoms context db index e a v tx =
   match exact_prefix_bound index e a v tx with
   | None -> None
@@ -697,10 +771,20 @@ let exact_prefix_datoms context db index e a v tx =
           let duplicates = duplicate_prefix_datoms db index e a |> exact_sorted_slice cmp bound in
           Some (merge_sorted_datom_seqs (Util.compare_datom index) (List.to_seq indexed) (List.to_seq duplicates))
         | _ ->
+          let stored_slice () =
+            match index, e, a, v, tx with
+            | Eavt, Some eid, _, _, _ ->
+              memoized_entity_scan context db eid
+              |> Seq.filter (fun datom -> cmp datom bound = 0)
+            | Avet, None, Some attr, Some value, None ->
+              memoized_avet_scan context db attr value
+            | _ ->
+              (PSet.slice_seq ~from_:bound ~to_:bound ~cmp (stored_index db index)) |> PSet.to_seq
+          in
           (match db.duplicate_datoms with
-           | [] -> Some (PSet.slice_seq ~from_:bound ~to_:bound ~cmp (stored_index db index) |> PSet.to_seq)
+           | [] -> Some (stored_slice ())
            | _ ->
-             let indexed = PSet.slice_seq ~from_:bound ~to_:bound ~cmp (stored_index db index) |> PSet.to_seq in
+             let indexed = stored_slice () in
              let duplicates = duplicate_prefix_datoms db index e a |> exact_sorted_slice cmp bound in
              Some (merge_sorted_datom_seqs (Util.compare_datom index) indexed (List.to_seq duplicates)))))
 
@@ -711,9 +795,18 @@ let exact_prefix_datoms_list context db index e a v tx =
     let cmp = exact_prefix_slice_cmp context index bound bound_fields in
     (match db.duplicate_datoms with
      | [] ->
-       Some
-         (PSet.slice_seq ~from_:bound ~to_:bound ~cmp (stored_index db index)
-          |> PSet.seq_to_list)
+       (match index, e, a, v, tx with
+        | Eavt, Some eid, _, _, _ ->
+          Some
+            (memoized_entity_scan context db eid
+             |> Seq.filter (fun datom -> cmp datom bound = 0)
+             |> List.of_seq)
+        | Avet, None, Some attr, Some value, None ->
+          Some (memoized_avet_scan context db attr value |> List.of_seq)
+        | _ ->
+          Some
+            ((PSet.slice_seq ~from_:bound ~to_:bound ~cmp (stored_index db index))
+             |> PSet.seq_to_list))
      | _ ->
        exact_prefix_datoms context db index e a v tx
        |> Option.map List.of_seq)
@@ -729,7 +822,7 @@ let lower_prefix_datoms context db index e a v tx =
         primary_attr_datoms db index attr
         |> List.filter (fun datom -> cmp datom bound >= 0)
         |> List.to_seq
-      | _ -> PSet.slice_seq ~from_:bound ~cmp (stored_index db index) |> PSet.to_seq
+      | _ -> (PSet.slice_seq ~from_:bound ~cmp (stored_index db index)) |> PSet.to_seq
     in
     (match db.duplicate_datoms with
      | [] -> Some indexed
@@ -893,7 +986,7 @@ let fold_datoms f init context db index ?e ?a ?v ?tx () =
   match db.duplicate_datoms, exact_prefix_bound index e a prefix_v prefix_tx with
   | [], Some (bound, bound_fields) ->
     let cmp = exact_prefix_slice_cmp context index bound bound_fields in
-    let seq = PSet.slice_seq ~from_:bound ~to_:bound ~cmp (stored_index db index) in
+    let seq = (PSet.slice_seq ~from_:bound ~to_:bound ~cmp (stored_index db index)) in
     let fold =
       match exact_attr_prefix || (e, a, v, tx) = (None, None, None, None), db.filter_pred with
       | true, None -> f
