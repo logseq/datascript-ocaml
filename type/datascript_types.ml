@@ -146,6 +146,7 @@ type tx_op =
 and scan_memo_entry =
   | Scan_observed
   | Scan_cached of datom list
+  | Scan_large
 
 and db =
   { db_uid : int
