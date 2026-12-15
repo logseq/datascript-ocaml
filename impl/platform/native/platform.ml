@@ -208,3 +208,25 @@ let split_regex_limited regex value limit =
   else Str.bounded_split regex value limit
 (* Let restored index nodes be collected after scans and transactions. *)
 let strong_index_node_cache = true
+
+let thread_local () =
+  (* System threads share their domain. Publish immutable snapshots so that
+     a thread switch during an update cannot discard another binding. *)
+  let key = Domain.DLS.new_key (fun () -> Atomic.make []) in
+  let get () =
+    match Atomic.get (Domain.DLS.get key) with
+    | [] -> None
+    | values -> List.assoc_opt (Thread.id (Thread.self ())) values
+  in
+  let set value =
+    let slot = Domain.DLS.get key in
+    let id = Thread.id (Thread.self ()) in
+    let rec update () =
+      let previous = Atomic.get slot in
+      let others = List.remove_assoc id previous in
+      let next = match value with Some v -> (id, v) :: others | None -> others in
+      if not (Atomic.compare_and_set slot previous next) then update ()
+    in
+    update ()
+  in
+  get, set

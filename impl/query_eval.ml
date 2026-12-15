@@ -739,7 +739,9 @@ let range_values = Built_ins.range_values
 
 let eval_range_values context db bindings output_var start_value end_value step =
   range_values start_value end_value step
-  |> List.filter_map (fun value -> bind_var (context.result_resolution_context db) output_var (Result_value (Int64 value)) bindings)
+  |> List.filter_map (fun value ->
+    Query_timeout.poll ();
+    bind_var (context.result_resolution_context db) output_var (Result_value (Int64 value)) bindings)
 
 let eval_range_end_value_clause context db bindings end_term output_var =
   match collect_query_terms (context.match_context db) bindings [ end_term ] with

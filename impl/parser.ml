@@ -1869,6 +1869,12 @@ let parse_where context = function
   | Some _ -> invalid_arg "query :where must be a vector or list"
   | None -> []
 
+let rec parse_timeout = function
+  | QueryFormNil | QueryFormVector [] | QueryFormList [] -> None
+  | QueryFormVector (first :: _) | QueryFormList (first :: _) -> parse_timeout first
+  | QueryFormInt ms when ms > 0L -> Some ms
+  | _ -> invalid_arg "Unsupported timeout format"
+
 let parse_query_return_with_pull_context context ?default_pull_db ?pull_db_for_source form =
   let entries = query_form_map form in
   let return, find =
@@ -1889,6 +1895,11 @@ let parse_query_return_with_pull_context context ?default_pull_db ?pull_db_for_s
     |> List.map (resolve_dynamic_rule_clause rule_names)
   in
   let inputs = parse_inputs in_form |> infer_default_inputs in_form find where in
+  let inputs =
+    match Option.bind (query_form_section "timeout" entries) parse_timeout with
+    | None -> inputs
+    | Some ms -> Input_timeout_ms ms :: inputs
+  in
   let query =
     { find
     ; inputs

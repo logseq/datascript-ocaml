@@ -1,7 +1,7 @@
-# Veil formal models of transact semantics
+# Veil formal models of transaction and query semantics
 
-Executable [Veil](https://github.com/veil-org/veil) specifications of the
-transaction semantics this implementation must satisfy, each with safety
+Executable [Veil](https://github.com/verse-lab/veil) specifications of the
+semantics this implementation must satisfy, each with safety
 invariants checked by exhaustive bounded model checking.
 
 ## Coverage matrix
@@ -12,10 +12,17 @@ invariants checked by exhaustive bounded model checking.
 | `UpsertSemantics.lean` | tempid upsert convergence onto the existing holder; explicit-id duplicates abort | `unique_injective` | 99 | convergence guard removed → violation |
 | `TupleSemantics.lean` | composite tuple exists iff some source component is present; retracting the last component removes it | `composite_iff_component` | 64 | write not materializing composite → violation; unconditional clearing → violation |
 | `CascadeSemantics.lean` | `retractEntity` recursively kills component descendants; a plain reference retract does not cascade | `no_orphan_component` | 122 | depth-1-only cascade → violation |
+| `QueryTimeout.lean` | fresh budgets, nested deadlines, return checks and exception cleanup | `earliest_deadline`, `timeout_at_return` | 1373 | ignoring the start time, overriding an earlier parent, skipping exception cleanup or checking `>` instead of `≥` → violation |
 
-Sensitivity was established per module by a negative control: the semantic
-the invariant depends on is broken deliberately and the checker must report
-the violation. All four invariants are load-bearing — none passes vacuously.
+For each module, deliberately breaking the modeled behavior produced a
+counterexample.
+
+The timeout model compares an absolute deadline and its saved parents
+against independent countdowns for all active calls. It explores one thread,
+up to three active calls, clock values 0 through 4, and omitted timeouts or
+durations of 1 through 3 ticks. Time may advance during a callback.
+Polling frequency, wall-clock latency and thread isolation are outside
+this model.
 
 Cascade notes, surfaced by model checking itself: the cascade must kill
 component descendants recursively (a depth-1 cascade leaves orphans that
@@ -42,16 +49,16 @@ Requires a built checkout of Veil at the Lean toolchain version in
 `lean-toolchain` (currently v4.35.0, installable via elan):
 
 ```sh
-git clone https://github.com/veil-org/veil.git
-cd veil && lake build
+git clone --branch v4.35.0 https://github.com/verse-lab/veil.git
+cd veil && lake build Veil
 cp /path/to/datascript-ocaml/formal/veil/*.lean .
 lake env lean TxSemantics.lean     # ✅ No violation (explored 171072 states)
 lake env lean UpsertSemantics.lean # ✅ No violation (explored 99 states)
 lake env lean TupleSemantics.lean  # ✅ No violation (explored 64 states)
 lake env lean CascadeSemantics.lean # ✅ No violation (explored 122 states)
+lake env lean QueryTimeout.lean     # ✅ No violation (explored 1373 states)
 ```
 
 Each module prints `✅ No violation` when its invariants hold across the
-bounded interpretation. The models document upstream DataScript semantics
-as established by the differential oracle; they are specifications of
-intent, not extracted from the implementation.
+bounded interpretation. These handwritten models specify intended behavior.
+The differential oracle checks transaction semantics against upstream DataScript.

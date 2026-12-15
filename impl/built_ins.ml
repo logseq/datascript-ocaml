@@ -736,6 +736,7 @@ let value_contains collection key =
 let range_values start_value end_value step =
   if step = 0L then invalid_arg "range step cannot be zero";
   let rec collect value acc =
+    Query_timeout.poll ();
     if (step > 0L && value >= end_value) || (step < 0L && value <= end_value) then
       List.rev acc
     else

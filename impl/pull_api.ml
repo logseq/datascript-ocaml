@@ -242,6 +242,7 @@ let rec pull_entity_by_id ?visitor context db selector entity_id =
   pull_entity_by_id_visited ?visitor ~root_id:entity_id ~root_reexpanded:false context db [] selector selector entity_id
 
 and pull_entity_by_id_visited ?visitor ~root_id ~root_reexpanded context db visited context_selector selector entity_id =
+  Query_timeout.poll ();
   let entity =
     if selector_needs_full_entity context selector then
       context.entity db (Entity_id entity_id)
@@ -692,6 +693,7 @@ and pull_recursive_ref_value
     | value -> scalar_or_many context db attr value
 
 let pull ?visitor context db selector entity_ref =
+  Query_timeout.poll ();
   match context.entity_id_of_ref db entity_ref with
   | None -> None
   | Some entity_id -> pull_entity_by_id ?visitor context db selector entity_id

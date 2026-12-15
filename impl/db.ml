@@ -387,10 +387,14 @@ let unfiltered context db = refresh_identity context { db with filter_pred = Non
 
 let filter context db pred =
   let unfiltered_db = unfiltered context db in
+  let apply datom =
+    Query_timeout.check ();
+    pred unfiltered_db datom
+  in
   let filter_pred =
     match db.filter_pred with
-    | None -> fun datom -> pred unfiltered_db datom
-    | Some existing -> fun datom -> existing datom && pred unfiltered_db datom
+    | None -> apply
+    | Some existing -> fun datom -> existing datom && apply datom
   in
   refresh_identity context { db with filter_pred = Some filter_pred }
 
@@ -965,6 +969,7 @@ let search_datoms context db index ?e ?a ?v ?tx () =
     | Aevt, None, Some _, None, None -> exact
     | _ -> false
   in
+  let datoms = Query_timeout.scan datoms in
   let datoms =
     if exact_attr_prefix || (e, a, v, tx) = (None, None, None, None) then
       datoms
@@ -1018,12 +1023,13 @@ let fold_datoms f init context db index ?e ?a ?v ?tx () =
       | false, None -> fold_filter
       | false, Some _ -> fold_filter_and_pred
     in
-    PSet.fold_seq fold init seq
+    PSet.fold_seq (Query_timeout.fold fold) init seq
   | [], None when (e, a, v, tx) = (None, None, None, None) ->
     (match db.filter_pred with
-     | None -> PSet.fold f init (stored_index db index)
+     | None -> PSet.fold (Query_timeout.fold f) init (stored_index db index)
      | Some pred ->
-       PSet.fold (fun acc datom -> if pred datom then f acc datom else acc) init (stored_index db index))
+       let fold acc datom = if pred datom then f acc datom else acc in
+       PSet.fold (Query_timeout.fold fold) init (stored_index db index))
   | _ ->
     search_datoms context db index ?e ?a ?v ?tx () |> Seq.fold_left f init
 
@@ -1032,7 +1038,7 @@ let apply_filter_pred_list db datoms =
   | None -> datoms
   | Some pred -> List.filter pred datoms
 
-let datoms_list context db index ?e ?a ?v ?tx () =
+let datoms_list_fast context db index ?e ?a ?v ?tx () =
   validate_index_access context db index a;
   let v = resolved_value_option_for_optional_attr context db a v in
   let datoms, exact =
@@ -1058,6 +1064,11 @@ let datoms_list context db index ?e ?a ?v ?tx () =
       |> List.filter (fun d -> matches e d.e && matches a d.a && matches_value context v d.v && matches tx d.tx)
   in
   apply_filter_pred_list db datoms
+
+let datoms_list context db index ?e ?a ?v ?tx () =
+  match Query_timeout.current () with
+  | None -> datoms_list_fast context db index ?e ?a ?v ?tx ()
+  | Some _ -> datoms context db index ?e ?a ?v ?tx () |> List.of_seq
 
 let datoms_ref context db index ?e ?a ?v ?tx () =
   validate_index_access context db index a;
@@ -1134,6 +1145,7 @@ let index_range context db attr ?start ?stop () =
   let start = Option.map (context.resolve_value_for_attr db attr) start in
   let stop = Option.map (context.resolve_value_for_attr db attr) stop in
   avet_range_datoms context db attr start stop
+  |> Query_timeout.scan
   |> apply_filter_pred db
 
 let diff left right =

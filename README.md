@@ -14,6 +14,22 @@ boundaries that are intentionally OCaml-specific.
 - Support native OCaml and js_of_ocaml runtimes.
 - Prefer clear OCaml implementations over shortcuts that change observable behavior.
 
+## Query timeouts
+
+Set `:timeout` to a positive integer in milliseconds in a vector or map query.
+For example, `q_string db "[:find ?e :where [?e :name] :timeout 500]"`
+gives each execution 500 ms. For a hand-built OCaml query, add
+`Input_timeout_ms 500L` to `query.inputs`. It consumes no argument.
+
+Queries run without a time limit by default. A nested query inherits the
+earlier of its own deadline and its parent's. Execution checks the deadline
+cooperatively, including during joins and recursive pulls. A blocking callback
+can run until it returns. Expiration raises `Query_timeout` with a message.
+
+Use `with_timeout_ms 500L (fun () -> pull_many_string db "[*]" ids)`
+to share a single 500 ms deadline across the entire batch. The same wrapper
+works with standalone pulls and queries.
+
 ## Development
 
 Requirements:

@@ -76,3 +76,7 @@ let split_regex_limited pattern value limit =
 let split_regex pattern value =
   split_regex_limited pattern value 0
 let strong_index_node_cache = false
+
+let thread_local () =
+  let value = ref None in
+  (fun () -> !value), (fun v -> value := v)
