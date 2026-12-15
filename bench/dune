@@ -1,31 +1,45 @@
+; Keep the same benchmark entry points while linking each runtime's platform.
+(subdir js
+ (copy_files ../bench_ocaml.ml)
+ (copy_files ../query_profile.ml)
+ (copy_files ../outliner_insert_ocaml.ml)
+ (executables
+  (names bench_ocaml query_profile outliner_insert_ocaml)
+  (modes js)
+  (libraries datascript-ocaml-jsoo unix)))
+
+(rule (action (copy js/bench_ocaml.bc.js bench_ocaml.bc.js)))
+(rule (action (copy js/query_profile.bc.js query_profile.bc.js)))
+(rule (action (copy js/outliner_insert_ocaml.bc.js outliner_insert_ocaml.bc.js)))
+
 (executable
  (name bench_ocaml)
  (modules bench_ocaml)
- (modes exe js)
+ (modes exe)
  (libraries datascript-ocaml-native unix))
 
 (executable
  (name query_profile)
  (modules query_profile)
- (modes exe js)
+ (modes exe)
  (libraries datascript-ocaml-native unix))
 
 (library
  (name memory_bench_common)
  (modules memory_scenario)
- (libraries datascript-ocaml-native))
+ (libraries datascript))
 
 (executable
  (name memory_ocaml)
  (modules memory_ocaml)
  (modes exe)
- (libraries memory_bench_common unix))
+ (libraries memory_bench_common datascript-ocaml-native unix))
 
 (executable
  (name memory_ocaml_js)
  (modules memory_ocaml_js)
  (modes js)
- (libraries memory_bench_common js_of_ocaml))
+ (libraries memory_bench_common datascript-ocaml-jsoo js_of_ocaml))
 
 (executable
  (name persistent_sqlite)
@@ -36,7 +50,7 @@
 (executable
  (name outliner_insert_ocaml)
  (modules outliner_insert_ocaml)
- (modes exe js)
+ (modes exe)
  (libraries datascript-ocaml-native unix))
 
 (rule
