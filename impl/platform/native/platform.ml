@@ -210,17 +210,23 @@ let split_regex_limited regex value limit =
 let strong_index_node_cache = true
 
 let thread_local () =
-  let key = Domain.DLS.new_key (fun () -> Hashtbl.create 1) in
+  (* System threads share their domain. Publish immutable snapshots so that
+     a thread switch during an update cannot discard another binding. *)
+  let key = Domain.DLS.new_key (fun () -> Atomic.make []) in
   let get () =
-    let values = Domain.DLS.get key in
-    if Hashtbl.length values = 0 then None
-    else Hashtbl.find_opt values (Thread.id (Thread.self ()))
+    match Atomic.get (Domain.DLS.get key) with
+    | [] -> None
+    | values -> List.assoc_opt (Thread.id (Thread.self ())) values
   in
   let set value =
-    let values = Domain.DLS.get key in
+    let slot = Domain.DLS.get key in
     let id = Thread.id (Thread.self ()) in
-    match value with
-    | Some v -> Hashtbl.replace values id v
-    | None -> Hashtbl.remove values id
+    let rec update () =
+      let previous = Atomic.get slot in
+      let others = List.remove_assoc id previous in
+      let next = match value with Some v -> (id, v) :: others | None -> others in
+      if not (Atomic.compare_and_set slot previous next) then update ()
+    in
+    update ()
   in
   get, set
