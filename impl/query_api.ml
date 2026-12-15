@@ -246,6 +246,7 @@ end) = struct
     let seen = Array_row_table.create (List.length rows) in
     List.fold_left
       (fun acc row ->
+        Query_timeout.poll ();
         if Array_row_table.mem seen row then acc
         else (Array_row_table.add seen row (); row :: acc))
       [] rows
@@ -280,6 +281,7 @@ end) = struct
       Some
         (List.fold_left
            (fun acc row ->
+             Query_timeout.poll ();
              let projected = project row in
              if Array_row_table.mem seen projected then acc
              else (Array_row_table.add seen projected (); Array.to_list projected :: acc))

@@ -965,6 +965,7 @@ let search_datoms context db index ?e ?a ?v ?tx () =
     | Aevt, None, Some _, None, None -> exact
     | _ -> false
   in
+  let datoms = Query_timeout.scan datoms in
   let datoms =
     if exact_attr_prefix || (e, a, v, tx) = (None, None, None, None) then
       datoms
@@ -1018,12 +1019,13 @@ let fold_datoms f init context db index ?e ?a ?v ?tx () =
       | false, None -> fold_filter
       | false, Some _ -> fold_filter_and_pred
     in
-    PSet.fold_seq fold init seq
+    PSet.fold_seq (Query_timeout.fold fold) init seq
   | [], None when (e, a, v, tx) = (None, None, None, None) ->
     (match db.filter_pred with
-     | None -> PSet.fold f init (stored_index db index)
+     | None -> PSet.fold (Query_timeout.fold f) init (stored_index db index)
      | Some pred ->
-       PSet.fold (fun acc datom -> if pred datom then f acc datom else acc) init (stored_index db index))
+       let fold acc datom = if pred datom then f acc datom else acc in
+       PSet.fold (Query_timeout.fold fold) init (stored_index db index))
   | _ ->
     search_datoms context db index ?e ?a ?v ?tx () |> Seq.fold_left f init
 

@@ -135,7 +135,7 @@ let empty_query_callables =
   }
 
 let q_sources context ?inputs db sources query =
-  context.q_sources ?inputs db sources query
+  Query_timeout.with_query query (context.q_sources ?inputs db sources)
 
 let q context ?inputs db query =
   q_sources context ?inputs db [] query
@@ -144,7 +144,7 @@ let q_string context ?inputs db input =
   q context ?inputs db (context.parse_query_string_with_pull_context ~default_pull_db:db input)
 
 let q_with context ?inputs db with_vars query =
-  context.q_with ?inputs db with_vars query
+  Query_timeout.with_query query (context.q_with ?inputs db with_vars)
 
 let q_with_string context ?inputs db with_vars input =
   q_with context ?inputs db with_vars (context.parse_query_string_with_pull_context ~default_pull_db:db input)
@@ -260,6 +260,7 @@ let has_aggregates find =
     find
 
 let collect_find_vars bindings find =
+  Query_timeout.poll ();
   let rec collect acc = function
     | [] -> Some (List.rev acc)
     | var :: rest ->
@@ -272,6 +273,7 @@ let collect_find_vars bindings find =
 let group_by_key rows =
   List.fold_left
     (fun groups (key, binding) ->
+      Query_timeout.poll ();
       match List.assoc_opt key groups with
       | Some bindings -> (key, binding :: bindings) :: List.remove_assoc key groups
       | None -> (key, [ binding ]) :: groups)
@@ -670,6 +672,7 @@ let query_source_db = function
   | Relation_source _ -> invalid_arg "query source is not a database"
 
 let match_relation_row context bindings terms row =
+  Query_timeout.poll ();
   let rec match_terms binding terms row =
     match binding, terms, row with
     | None, _, _ -> None
@@ -1435,6 +1438,7 @@ let vars_of_input = function
     [ var ]
   | Input_collection_ignore _
   | Input_rules _
+  | Input_timeout_ms _
   | Input_ignore
   | Input_collection_ignore_decl
   | Input_ignore_decl
@@ -1461,6 +1465,7 @@ let source_of_input = function
   | Input_entity_ref _
   | Input_collection _
   | Input_collection_ignore _
+  | Input_timeout_ms _
   | Input_ignore
   | Input_nested_collection _
   | Input_tuple _
@@ -1854,6 +1859,7 @@ let query_input_binding_label = function
   | Input_function (var, _)
   | Input_aggregate (var, _) -> query_input_var_label var
   | Input_rules _ -> "%"
+  | Input_timeout_ms _ -> ":timeout"
   | Input_collection_ignore _
   | Input_ignore -> "_"
   | Input_nested_collection _
@@ -1887,6 +1893,7 @@ let query_input_consumes_argument ~consume_rules = function
   | Input_function _
   | Input_aggregate _
   | Input_rules _
+  | Input_timeout_ms _
   | Input_ignore -> false
 
 let values_of_collection_result = function
@@ -1911,6 +1918,7 @@ let rows_of_map_entries entries =
   |> List.map (fun (key, value) -> [ Result_value key; Result_value value ])
 
 let bind_relation_row context bindings vars row =
+  Query_timeout.poll ();
   if List.length vars <> List.length row then
     invalid_arg "relation input row arity mismatch";
   List.fold_left2
@@ -2009,7 +2017,9 @@ let apply_query_input context bindings = function
   | Input_collection (var, values) ->
     let values = List.filter_map context.resolve_query_input_result values in
     List.concat_map
-      (fun binding -> List.filter_map (fun value -> context.bind_var var value binding) values)
+      (fun binding -> List.filter_map (fun value ->
+        Query_timeout.poll ();
+        context.bind_var var value binding) values)
       bindings
   | Input_collection_ignore values ->
     let _ = List.filter_map context.resolve_query_input_result values in
@@ -2033,6 +2043,7 @@ let apply_query_input context bindings = function
     bindings
   | Input_aggregate _ -> bindings
   | Input_rules _ -> bindings
+  | Input_timeout_ms _
   | Input_ignore -> bindings
   | Input_scalar_decl _
   | Input_collection_decl _
@@ -2074,7 +2085,7 @@ let bind_query_inputs ~query_input_of_arg ~consume_rules declarations args =
        | _ :: _ -> arity_error ())
     | (Input_scalar _ | Input_entity_ref _ | Input_collection _ | Input_tuple _ | Input_relation _
       | Input_nested_collection _ | Input_nested_tuple _ | Input_nested_relation _ | Input_predicate _
-      | Input_function _ | Input_aggregate _ | Input_ignore as input)
+      | Input_function _ | Input_aggregate _ | Input_timeout_ms _ | Input_ignore as input)
       :: rest ->
       bind (input :: acc) rest args
     | Input_collection_ignore _ as input :: rest -> bind (input :: acc) rest args

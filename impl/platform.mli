@@ -5,6 +5,9 @@ open Datascript_types
 (** Return the current wall-clock time as seconds since the Unix epoch. *)
 val now_seconds : unit -> float
 
+(** Get and set a dynamically scoped value for the current thread. *)
+val thread_local : unit -> (unit -> 'a option) * ('a option -> unit)
+
 (** Create a file-backed storage instance rooted at the given path. *)
 val file_storage : string -> storage
 

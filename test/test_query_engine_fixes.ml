@@ -1083,7 +1083,23 @@ let test_not_over_recursive_ref_rule () =
     (q_string ~inputs:[ Arg_rules rules ] db
        "[:find ?b :in $ % :where [?b :block/parent _] (not (has-ref ?b 9))]")
 
+let test_query_timeout () =
+  let db = empty_db () in
+  let query = "[:find ?x :in ?f :where [(?f) ?x] :timeout 100]" in
+  let run delay =
+    let f _ =
+      Unix.sleepf delay;
+      Some [ Result_value (Int64 42L) ]
+    in
+    q_string ~inputs:[ Arg_function f ] db query
+  in
+  (match run 0.15 with
+   | exception Query_timeout _ -> ()
+   | _ -> failwith "expected query timeout");
+  assert_rows "cached query gets a fresh deadline" [ [ Result_value (Int64 42L) ] ] (run 0.)
+
 let () =
+  test_query_timeout ();
   List.iter
     (fun (name, f) ->
       f ();

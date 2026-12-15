@@ -242,6 +242,7 @@ let rec pull_entity_by_id ?visitor context db selector entity_id =
   pull_entity_by_id_visited ?visitor ~root_id:entity_id ~root_reexpanded:false context db [] selector selector entity_id
 
 and pull_entity_by_id_visited ?visitor ~root_id ~root_reexpanded context db visited context_selector selector entity_id =
+  Query_timeout.poll ();
   let entity =
     if selector_needs_full_entity context selector then
       context.entity db (Entity_id entity_id)

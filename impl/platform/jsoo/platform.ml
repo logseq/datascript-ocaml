@@ -49,3 +49,7 @@ let split_regex_limited regex value limit =
   else if limit <= 0 then Regexp.split regex value
   else Regexp.bounded_split regex value limit
 let strong_index_node_cache = false
+
+let thread_local () =
+  let value = ref None in
+  (fun () -> !value), (fun v -> value := v)

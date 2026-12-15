@@ -415,6 +415,8 @@ type input_binding =
   | Bind_collection of input_binding
   | Bind_tuple of input_binding list
 
+exception Query_timeout of string
+
 type query_input =
   | Input_scalar of string * query_result
   | Input_entity_ref of string * entity_ref
@@ -441,6 +443,7 @@ type query_input =
   | Input_nested_tuple_decl of input_binding list
   | Input_nested_relation_decl of input_binding list
   | Input_source_decl of string
+  | Input_timeout_ms of int64
 
 type query_arg =
   | Arg_scalar of query_result

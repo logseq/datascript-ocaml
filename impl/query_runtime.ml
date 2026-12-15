@@ -464,6 +464,7 @@ end) = struct
       | Input_aggregate _
       | Input_rules _
       | Input_relation _
+      | Input_timeout_ms _
       | Input_ignore
       | Input_source_decl _
       | Input_rules_decl), _ ->

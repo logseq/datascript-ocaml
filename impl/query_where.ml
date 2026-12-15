@@ -446,6 +446,7 @@ end) = struct
       indexes
 
   let append_relation_rows right_only_indexes left_row right_row =
+    Query_timeout.poll ();
     match right_only_indexes with
     | [] -> left_row
     | [ index ] ->
@@ -476,7 +477,9 @@ end) = struct
           List.concat_map
             (fun left_row ->
               List.map
-                (fun right_row -> Array.append left_row right_row)
+                (fun right_row ->
+                  Query_timeout.poll ();
+                  Array.append left_row right_row)
                 right.rows)
             left.rows
       ; lookup_vars
@@ -526,6 +529,7 @@ end) = struct
                    | None -> acc
                    | Some count ->
                      let rec loop acc n =
+                       Query_timeout.poll ();
                        if n <= 0 then acc else loop (left_row :: acc) (n - 1)
                      in
                      loop acc count)
@@ -577,6 +581,7 @@ end) = struct
                    | None -> acc
                    | Some count ->
                      let rec loop acc n =
+                       Query_timeout.poll ();
                        if n <= 0 then acc else loop (left_row :: acc) (n - 1)
                      in
                      loop acc count)
@@ -1763,7 +1768,9 @@ end) = struct
 
   let rec eval_relation_from_relation db sources default_source relation clauses =
     let clauses = promote_attr_binding_clauses clauses in
-    let rec apply relation = function
+    let rec apply relation clauses =
+      Query_timeout.check ();
+      match clauses with
       | [] -> Some relation
       | _ when relation.rows = [] -> Some relation
       | Pattern (e_term, a_term, v_term) :: rest ->
@@ -2260,7 +2267,9 @@ end) = struct
 
   let eval_relation_from_empty db sources default_source clauses =
     let clauses = promote_attr_binding_clauses clauses in
-    let rec apply relation = function
+    let rec apply relation clauses =
+      Query_timeout.check ();
+      match clauses with
       | [] -> Some relation
       | _ when relation.rows = [] -> Some { relation with rows = []; unique_rows = true }
       | Pattern (e_term, a_term, v_term) :: ComparisonPredicate (predicate, left_term, right_term) :: rest ->
@@ -2460,7 +2469,9 @@ end) = struct
         | Some relation -> Some relation
         | None -> relation_of_pattern db source terms
       in
-      let rec apply relation = function
+      let rec apply relation clauses =
+        Query_timeout.check ();
+        match clauses with
         | [] -> Some (relation_bindings relation)
         | _ when relation.rows = [] -> Some []
         | Pattern (e_term, a_term, v_term) :: rest ->
@@ -2706,6 +2717,7 @@ end) = struct
       let acc = ref [] in
       let push value = acc := add_value !acc value in
       let rec visit eid =
+        Query_timeout.poll ();
         List.iter
           (fun value ->
             push value;
@@ -2732,6 +2744,7 @@ end) = struct
     | None ->
       let seen = Hashtbl.create 16 in
       let rec visit eid =
+        Query_timeout.poll ();
         List.iter
           (fun child ->
             if not (Hashtbl.mem seen child) then (
@@ -2825,6 +2838,7 @@ end) = struct
       rules
       bindings
       clauses =
+    Query_timeout.check ();
     let default_source = Option.value default_source ~default:(source db sources "$") in
     let eval_sequential bindings = function
       | [] -> bindings
@@ -3765,6 +3779,7 @@ end) = struct
       candidates
   
   and collect_dynamic_query_terms_exn db sources bindings terms =
+    Query_timeout.check ();
     Query.collect_dynamic_query_terms_exn (query_match_context db) db sources bindings terms
   
   and eval_dynamic_predicate_clause callables db sources bindings name terms =
@@ -3841,6 +3856,7 @@ end) = struct
       rules
       bindings
       clause =
+    Query_timeout.poll ();
     let default_source = Option.value default_source ~default:(source db sources "$") in
     match clause with
     | Pattern (e_term, a_term, v_term) ->

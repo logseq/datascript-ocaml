@@ -208,3 +208,19 @@ let split_regex_limited regex value limit =
   else Str.bounded_split regex value limit
 (* Let restored index nodes be collected after scans and transactions. *)
 let strong_index_node_cache = true
+
+let thread_local () =
+  let key = Domain.DLS.new_key (fun () -> Hashtbl.create 1) in
+  let get () =
+    let values = Domain.DLS.get key in
+    if Hashtbl.length values = 0 then None
+    else Hashtbl.find_opt values (Thread.id (Thread.self ()))
+  in
+  let set value =
+    let values = Domain.DLS.get key in
+    let id = Thread.id (Thread.self ()) in
+    match value with
+    | Some v -> Hashtbl.replace values id v
+    | None -> Hashtbl.remove values id
+  in
+  get, set

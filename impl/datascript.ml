@@ -2147,6 +2147,7 @@ module Query = struct
             in
             scan_datoms
             |> List.filter_map (fun datom ->
+              Query_timeout.poll ();
               let entity_id = datom.e in
               let in_sets =
                 List.for_all
@@ -2181,10 +2182,12 @@ module Query = struct
       query
 
   let q_string ?inputs db input =
-    if string_includes input "pull" then
-      q ?inputs db (parse_query_string_with_pull_context ~default_pull_db:db input)
-    else
-      q ?inputs db (cached_query_string input)
+    let query =
+      if string_includes input "pull" then
+        parse_query_string_with_pull_context ~default_pull_db:db input
+      else cached_query_string input
+    in
+    Query_timeout.with_query query (q ?inputs db)
 
   let q_with = Query_impl.q_with query_context
   let q_with_string = Query_impl.q_with_string query_context
@@ -4763,7 +4766,7 @@ module Query = struct
        | _ -> None)
     | _ -> None
 
-  let q_return ?inputs db return query =
+  let q_return_raw ?inputs db return query =
     match return, inputs with
     | Return_collection, None ->
       (match simple_attr_entity_collection db query with
@@ -4920,7 +4923,7 @@ module Query = struct
     | Query_tuple None -> []
     | _ -> []
 
-  let q ?inputs db query =
+  let q_rows ?inputs db query =
     match simple_same_entity_constant_rows ?inputs db query with
     | Some rows -> rows
     | None ->
@@ -4986,6 +4989,12 @@ module Query = struct
           | Some result -> rows_of_result result
           | None -> Query_impl.q query_context db query))))))
 
+  let q ?inputs db query =
+    Query_timeout.with_query query (q_rows ?inputs db)
+
+  let q_return ?inputs db return query =
+    Query_timeout.with_query query (q_return_raw ?inputs db return)
+
   let q_return_string ?inputs db input =
     let return, query = parse_query_return_string_with_pull_context ~default_pull_db:db input in
     q_return ?inputs db return query
@@ -5000,9 +5009,9 @@ module Query = struct
       invalid_arg "return map labels must match find count";
     List.combine labels row |> List.sort (fun (left, _) (right, _) -> compare_value left right)
 
-  let q_return_map ?inputs db return return_map query =
+  let q_return_map_raw ?inputs db return return_map query =
     let labels = labels_of_return_map return_map in
-    let rows = q ?inputs db query in
+    let rows = q_rows ?inputs db query in
     match return with
     | Return_relation ->
       rows
@@ -5014,6 +5023,9 @@ module Query = struct
       |> fun row -> Query_tuple_map row
     | Return_collection | Return_scalar ->
       invalid_arg "return maps require relation or tuple query returns"
+
+  let q_return_map ?inputs db return return_map query =
+    Query_timeout.with_query query (q_return_map_raw ?inputs db return return_map)
 
   let q_return_map_string ?inputs db input =
     let return, return_map, query =
