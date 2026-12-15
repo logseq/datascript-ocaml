@@ -693,6 +693,7 @@ and pull_recursive_ref_value
     | value -> scalar_or_many context db attr value
 
 let pull ?visitor context db selector entity_ref =
+  Query_timeout.poll ();
   match context.entity_id_of_ref db entity_ref with
   | None -> None
   | Some entity_id -> pull_entity_by_id ?visitor context db selector entity_id

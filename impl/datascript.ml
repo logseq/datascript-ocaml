@@ -1118,6 +1118,8 @@ let pull_api_context : Pull_api_impl.context =
   ; entity_id_of_ref
   }
 
+let with_timeout_ms = Query_timeout.with_timeout_ms
+
 let pull ?visitor db selector entity_ref =
   Pull_api_impl.pull ?visitor pull_api_context db selector entity_ref
 

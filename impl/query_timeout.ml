@@ -29,31 +29,33 @@ let fold f =
   | None -> f
   | Some deadline -> fun acc row -> tick deadline; f acc row
 
-let checked deadline execute query =
+let checked deadline execute arg =
   check_deadline deadline;
-  let result = execute query in
+  let result = execute arg in
   check_deadline deadline;
   result
 
-let with_query query execute =
+let with_timeout_ms ms execute =
+  if ms <= 0L then invalid_arg "Unsupported timeout format";
   let parent = current () in
+  let expires = Platform.now_seconds () +. Int64.to_float ms /. 1000. in
+  match parent with
+  | Some outer when outer.expires <= expires -> checked outer execute ()
+  | _ ->
+    let deadline = { expires; ticks = 0 } in
+    set_current (Some deadline);
+    (* Fun.protect relies on backtrace primitives unavailable in Melange. *)
+    match checked deadline execute () with
+    | result -> set_current parent; result
+    | exception exn -> set_current parent; raise exn
+
+let with_query query execute =
   let is_timeout = function Input_timeout_ms _ -> true | _ -> false in
   match List.find_opt is_timeout query.inputs with
   | Some (Input_timeout_ms ms) ->
-    if ms <= 0L then invalid_arg "Unsupported timeout format";
-    let expires = Platform.now_seconds () +. Int64.to_float ms /. 1000. in
     let inputs = List.filter (fun input -> not (is_timeout input)) query.inputs in
-    let query = { query with inputs } in
-    (match parent with
-     | Some outer when outer.expires <= expires -> checked outer execute query
-     | _ ->
-       let deadline = { expires; ticks = 0 } in
-       set_current (Some deadline);
-       (* Fun.protect relies on backtrace primitives unavailable in Melange. *)
-       match checked deadline execute query with
-       | result -> set_current parent; result
-       | exception exn -> set_current parent; raise exn)
+    with_timeout_ms ms (fun () -> execute { query with inputs })
   | _ ->
-    match parent with
+    match current () with
     | None -> execute query
     | Some deadline -> checked deadline execute query

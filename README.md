@@ -26,6 +26,10 @@ earlier of its own deadline and its parent's. Execution checks the deadline
 cooperatively, including during joins and recursive pulls. A blocking callback
 can run until it returns. Expiration raises `Query_timeout` with a message.
 
+Use `with_timeout_ms 500L (fun () -> pull_many_string db "[*]" ids)`
+to share a single 500 ms deadline across the entire batch. The same wrapper
+works with standalone pulls and queries.
+
 ## Development
 
 Requirements:

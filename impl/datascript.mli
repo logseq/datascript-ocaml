@@ -1,5 +1,9 @@
 include module type of Datascript_types
 
+(** Run synchronous queries and pulls under a shared positive millisecond
+    budget. Nested calls respect the earliest deadline. *)
+val with_timeout_ms : int64 -> (unit -> 'a) -> 'a
+
 module Built_ins : sig
   type regex
 
