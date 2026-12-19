@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ocaml-compiler: ["5.5.1"]
+        ocaml-compiler: ["5.5.2"]
 
     steps:
       - name: Checkout
@@ -77,7 +77,7 @@ jobs:
         if: steps.opam-env.outputs.restored == 'true'
         run: |
           mkdir -p ~/.local/bin
-          curl -fsSL https://github.com/ocaml/opam/releases/download/2.6.0/opam-2.6.0-x86_64-linux -o ~/.local/bin/opam
+          curl -fsSL https://github.com/ocaml/opam/releases/download/2.6.1/opam-2.6.1-x86_64-linux -o ~/.local/bin/opam
           chmod +x ~/.local/bin/opam
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           eval "$(opam env)"
@@ -131,6 +131,7 @@ jobs:
       # newly released versions.
       - name: Install OCaml dependencies
         run: |
+          opam pin add --no-action --yes dune 3.24.2
           # A partially-restored switch keeps its recorded pins, and opam
           # does not override them from pin-depends — re-pin each
           # pin-depends entry so a moved ref or URL actually rebuilds.
