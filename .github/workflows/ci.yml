@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ocaml-compiler: ["5.5.1"]
+        ocaml-compiler: ["5.5.2"]
 
     steps:
       - name: Checkout
@@ -50,16 +50,16 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.opam
-          key: opam-root-${{ runner.os }}-ocaml-${{ matrix.ocaml-compiler }}
+          key: opam-root-${{ runner.os }}-ocaml-5.5.2-dune-3.24.2-melange-7.0.1-55-jsoo-6.5.0
 
       - name: Restore opam switch
         id: opam-switch
         uses: actions/cache/restore@v4
         with:
           path: _opam
-          key: opam-switch-${{ runner.os }}-ocaml-${{ matrix.ocaml-compiler }}-${{ hashFiles('*.opam') }}-${{ steps.pins.outputs.sha }}
+          key: opam-switch-${{ runner.os }}-ocaml-5.5.2-dune-3.24.2-melange-7.0.1-55-jsoo-6.5.0-${{ hashFiles('*.opam') }}-${{ steps.pins.outputs.sha }}
           restore-keys: |
-            opam-switch-${{ runner.os }}-ocaml-${{ matrix.ocaml-compiler }}-
+            opam-switch-${{ runner.os }}-ocaml-5.5.2-dune-3.24.2-melange-7.0.1-55-jsoo-6.5.0-
 
       # A restored root + local switch is already complete; only the opam
       # binary is needed. This skips ocaml/setup-ocaml, whose unconditional
@@ -73,21 +73,27 @@ jobs:
             echo "restored=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Install opam binary
+      - name: Install pinned opam 2.6.1 binary
         if: steps.opam-env.outputs.restored == 'true'
         run: |
           mkdir -p ~/.local/bin
-          curl -fsSL https://github.com/ocaml/opam/releases/download/2.6.0/opam-2.6.0-x86_64-linux -o ~/.local/bin/opam
+          curl -fsSL https://github.com/ocaml/opam/releases/download/2.6.1/opam-2.6.1-x86_64-linux -o ~/.local/bin/opam
           chmod +x ~/.local/bin/opam
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          eval "$(opam env)"
-          opam --version && ocaml -version
 
       - name: Set up OCaml
         if: steps.opam-env.outputs.restored != 'true'
         uses: ocaml/setup-ocaml@v3
         with:
           ocaml-compiler: ${{ matrix.ocaml-compiler }}
+
+      - name: Verify pinned opam client
+        run: |
+          actual="$(opam --version)"
+          if [ "$actual" != "2.6.1" ]; then
+            echo "opam client drift: got $actual, expected 2.6.1" >&2
+            exit 1
+          fi
 
       - name: Set up Java
         uses: actions/setup-java@v4
@@ -103,8 +109,8 @@ jobs:
       - name: Set up Clojure
         uses: DeLaGuardo/setup-clojure@13.4
         with:
-          cli: latest
-          lein: latest
+          cli: 1.12.4.1618
+          lein: 2.13.1
 
       # `lein cljsbuild` (upstream bundle build) and `clojure -M:cljs`
       # (cross-runtime fuzz runner inside `dune runtest`) otherwise
@@ -123,6 +129,9 @@ jobs:
 
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev pkg-config
+
+      - name: Install pinned OCaml toolchain
+        run: opam install --yes dune.3.24.2 melange.7.0.1-55 js_of_ocaml.6.5.0 js_of_ocaml-compiler.6.5.0
 
       # On an exact switch-cache hit this only verifies and re-fetches the
       # (already matching) pins; on a partial restore it rebuilds just the
@@ -145,12 +154,15 @@ jobs:
             opam install . --deps-only --with-test -y
           }
 
+      - name: Verify pinned OCaml toolchain
+        run: bash script/check_toolchain.sh
+
       - name: Save opam root
         if: steps.opam-root.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ~/.opam
-          key: opam-root-${{ runner.os }}-ocaml-${{ matrix.ocaml-compiler }}
+          key: opam-root-${{ runner.os }}-ocaml-5.5.2-dune-3.24.2-melange-7.0.1-55-jsoo-6.5.0
 
       - name: Save opam switch
         if: steps.opam-switch.outputs.cache-hit != 'true'

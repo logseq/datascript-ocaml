@@ -32,17 +32,49 @@ works with standalone pulls and queries.
 
 ## Development
 
-Requirements:
+### Toolchain
 
-- OCaml 5.2.1 or newer
-- Dune 3.17 or newer
-- Node.js for js_of_ocaml smoke tests and cross-runtime checks
+This repository is built and tested with the fixed Logseq OCaml toolchain.
+Native targets use:
+
+- OCaml 5.5.2 (`ocamlc` and `ocamlopt`)
+- opam CLI 2.6.1
+- Dune 3.24.2
+
+JavaScript targets additionally use:
+
+- Melange 7.0.1-55
+- js_of_ocaml 6.5.0
+- js_of_ocaml-compiler 6.5.0 (companion of js_of_ocaml)
+
+Node.js is required for js_of_ocaml smoke tests and cross-runtime checks.
+
+These versions are pinned as a set. Do not upgrade any of them independently.
+Changing the toolchain requires explicit coordinated approval across the
+affected Logseq OCaml repositories; after approval, refresh the repository's
+lockfiles, CI lanes and caches, this documentation, and rerun the tests.
+
+Concrete setup and check from a fresh checkout:
+
+```sh
+opam --version # must print 2.6.1
+opam switch create . --no-install --yes \
+  --packages=ocaml-base-compiler.5.5.2,dune.3.24.2,melange.7.0.1-55,js_of_ocaml.6.5.0,js_of_ocaml-compiler.6.5.0
+opam pin add --no-action . -y
+opam install . --deps-only --with-test -y
+bash script/check_toolchain.sh
+```
+
+The switch invariant holds the exact compiler and build tools, so subsequent
+opam installs cannot float Dune or the JavaScript backends. The check script
+verifies the installed tool and package versions. CI runs the same check after
+dependency installation and before builds.
 
 Common commands:
 
 ```sh
-dune build
-dune runtest
+opam exec -- dune build
+opam exec -- dune runtest
 ```
 
 Cross-runtime parity checks compare this implementation with the upstream ClojureScript DataScript behavior:
