@@ -6,8 +6,8 @@ maintainer: ["rcmerci"]
 authors: ["rcmerci"]
 license: "MIT"
 depends: [
+  "dune" {>= "3.17"}
   "ocaml" {= "5.5.2"}
-  "dune" {>= "3.17" & = "3.24.2"}
   "persistent_sorted_set_ocaml" {= "dev"}
   "melange" {= "7.0.1-55"}
   "odoc" {with-doc}
