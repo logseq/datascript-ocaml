@@ -4,7 +4,17 @@
 #include <caml/mlvalues.h>
 
 #include <sqlite3.h>
+#ifdef _WIN32
+/* MSVC has no pthread.h; an SRWLOCK is a drop-in for the cache mutex and
+   unlike CRITICAL_SECTION it has a static initializer. */
+#include <windows.h>
+typedef SRWLOCK pthread_mutex_t;
+#define PTHREAD_MUTEX_INITIALIZER SRWLOCK_INIT
+#define pthread_mutex_lock(m) AcquireSRWLockExclusive(m)
+#define pthread_mutex_unlock(m) ReleaseSRWLockExclusive(m)
+#else
 #include <pthread.h>
+#endif
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
