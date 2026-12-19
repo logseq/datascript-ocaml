@@ -10,13 +10,13 @@ check() {
 
 run() { opam exec -- "$@"; }
 pkg() {
-  opam exec -- opam list --installed --short --columns=version "$1" 2>/dev/null | head -n 1 || true
+  opam exec -- opam list --color=never --installed --short --columns=version "$1" 2>/dev/null | head -n 1 || true
 }
 melange_version() {
   run melc --version | sed -n 's/^Melange \([^ ]*\).*/\1/p'
 }
 
-check opam 2.6.1 "$(opam --version)"
+check opam 2.6.1 "$(opam --color=never --version)"
 check ocamlc 5.5.2 "$(run ocamlc -version)"
 check ocamlopt 5.5.2 "$(run ocamlopt -version)"
 check dune 3.24.2 "$(run dune --version)"

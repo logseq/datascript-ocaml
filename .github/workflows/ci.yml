@@ -89,7 +89,7 @@ jobs:
 
       - name: Verify pinned opam client
         run: |
-          actual="$(opam --version)"
+          actual="$(opam --color=never --version)"
           if [ "$actual" != "2.6.1" ]; then
             echo "opam client drift: got $actual, expected 2.6.1" >&2
             exit 1
