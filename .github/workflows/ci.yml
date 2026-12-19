@@ -131,6 +131,7 @@ jobs:
       # newly released versions.
       - name: Install OCaml dependencies
         run: |
+          opam pin add --no-action --yes dune 3.24.2
           # A partially-restored switch keeps its recorded pins, and opam
           # does not override them from pin-depends — re-pin each
           # pin-depends entry so a moved ref or URL actually rebuilds.

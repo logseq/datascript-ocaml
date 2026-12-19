@@ -88,6 +88,7 @@ jobs:
 
       - name: Install OCaml dependencies
         run: |
+          opam pin add --no-action --yes dune 3.24.2
           grep -hoE '\["[A-Za-z0-9_.-]+" +"git\+[^"]+"\]' ./*.opam \
             | sed 's/\["//; s/"\]$//; s/" "/ /' \
             | sort -u \
