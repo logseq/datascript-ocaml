@@ -47,16 +47,16 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.opam
-          key: opam-root-${{ runner.os }}-ocaml-5.5.1
+          key: opam-root-${{ runner.os }}-ocaml-5.5.2
 
       - name: Restore opam switch
         id: opam-switch
         uses: actions/cache/restore@v4
         with:
           path: _opam
-          key: opam-switch-${{ runner.os }}-ocaml-5.5.1-${{ hashFiles('*.opam') }}-${{ steps.pins.outputs.sha }}
+          key: opam-switch-${{ runner.os }}-ocaml-5.5.2-${{ hashFiles('*.opam') }}-${{ steps.pins.outputs.sha }}
           restore-keys: |
-            opam-switch-${{ runner.os }}-ocaml-5.5.1-
+            opam-switch-${{ runner.os }}-ocaml-5.5.2-
 
       - name: Check for restored opam environment
         id: opam-env
@@ -81,7 +81,7 @@ jobs:
         if: steps.opam-env.outputs.restored != 'true'
         uses: ocaml/setup-ocaml@v3
         with:
-          ocaml-compiler: "5.5.1"
+          ocaml-compiler: "5.5.2"
 
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev pkg-config
@@ -104,7 +104,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ~/.opam
-          key: opam-root-${{ runner.os }}-ocaml-5.5.1
+          key: opam-root-${{ runner.os }}-ocaml-5.5.2
 
       - name: Save opam switch
         if: steps.opam-switch.outputs.cache-hit != 'true'
