@@ -1070,9 +1070,9 @@ let run_size size =
   bench_repeated_batch "pss-pull-entity" 7 1000 (fun () -> consume (datascript_pull_width ds_db pull_e));
   bench_repeated_batch "columnar-pull-entity" 7 1000 (fun () -> consume (List.length (columnar_pull col_db pull_e)));
 
-  let pss_path = Filename.concat (Filename.get_temp_dir_name ()) (Printf.sprintf "columnar-pss-%d.sqlite3" size) in
-  let col_path = Filename.concat (Filename.get_temp_dir_name ()) (Printf.sprintf "columnar-ev-%d.sqlite3" size) in
-  let lmdb_dir = Filename.concat (Filename.get_temp_dir_name ()) (Printf.sprintf "columnar-ev-%d-lmdb" size) in
+  let pss_path = Filename.concat (Filename.get_temp_dir_name ()) (Printf.sprintf "columnar-pss-%d-%d.sqlite3" (Unix.getpid ()) size) in
+  let col_path = Filename.concat (Filename.get_temp_dir_name ()) (Printf.sprintf "columnar-ev-%d-%d.sqlite3" (Unix.getpid ()) size) in
+  let lmdb_dir = Filename.concat (Filename.get_temp_dir_name ()) (Printf.sprintf "columnar-ev-%d-%d-lmdb" (Unix.getpid ()) size) in
   remove_if_exists pss_path;
   remove_if_exists col_path;
   remove_tree lmdb_dir;
