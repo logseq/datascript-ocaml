@@ -48,6 +48,12 @@
  (libraries datascript-ocaml-native datascript_sqlite unix sqlite3))
 
 (executable
+ (name columnar_ev_bench)
+ (modules columnar_ev_bench)
+ (modes exe)
+ (libraries datascript-ocaml-native datascript_sqlite unix sqlite3 lmdb))
+
+(executable
  (name outliner_insert_ocaml)
  (modules outliner_insert_ocaml)
  (modes exe)

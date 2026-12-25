@@ -122,7 +122,7 @@ jobs:
             clojure-deps-${{ runner.os }}-
 
       - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev pkg-config
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev liblmdb-dev pkg-config
 
       # On an exact switch-cache hit this only verifies and re-fetches the
       # (already matching) pins; on a partial restore it rebuilds just the
