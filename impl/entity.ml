@@ -20,9 +20,14 @@ let rec last_value = function
   | _ :: rest -> last_value rest
 
 let tx_value_of_attr_values context db attr values =
-  (* Entity values arrive in EAVT value order. Re-sorting and reversing them
-     for every attribute copies the whole value list without changing the
-     observable ordering. *)
+  (* Mixed values do not have a total order across numeric/instant type
+     constructors, so preserve the explicit read-time ordering for multi-value
+     attributes instead of trusting index traversal order. *)
+  let values =
+    match values with
+    | [] | [ _ ] -> values
+    | values -> List.sort context.compare_value values
+  in
   match context.cardinality db attr, values with
   | Many, values -> Many_values values
   | One, [] -> Many_values []
