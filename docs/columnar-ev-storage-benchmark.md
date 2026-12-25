@@ -12,23 +12,28 @@ storage GC.
 
 At 20,000 entities / 100,000 facts, the full implementation shows:
 
-- in-memory build is about **1.25x faster** than the PSS baseline;
-- exact query latency is about **1.12x faster**;
-- AEVT first-row probes are about **13.0x faster**;
-- SQLite snapshot writes are about **2.92x faster**;
-- SQLite snapshots are about **3.06x smaller**;
-- restoring and scanning the complete EAVT index is about **3.57x faster**;
-- storage-backed connection files are about **2.73x smaller**.
+- in-memory build is about **1.55x faster** than the PSS baseline;
+- exact query latency is about **1.18x faster**;
+- AEVT first-row probes are about **15.5x faster**;
+- SQLite snapshot writes are about **2.85x faster** and use about **2.73x fewer
+  logical write bytes**;
+- SQLite snapshots are about **2.74x smaller**;
+- restoring and scanning the complete EAVT index is about **3.44x faster** and
+  uses about **5.67x fewer logical read bytes**;
+- storage-backed connection files are about **2.44x smaller**.
 
-Incremental transactions are close to the PSS baseline but still slower in
-this benchmark (about **1.59x**, median). The tradeoff is discussed below.
+Incremental in-memory transactions are still slower than the PSS baseline
+(about **1.37x**, median). Memory results are mixed: live OCaml heap is lower,
+but allocator-retained RSS can be higher after a memory-only workload. Both are
+reported below.
 
 ## Implementation design
 
 The canonical fact table is vertically partitioned by attribute:
 
 - each attribute has an EV table ordered by `(entity, value, tx)`;
-- rows are stored as entity/value/tx/added columns in immutable blocks of up to 256 rows;
+- rows are stored as entity/value/tx/added columns in immutable blocks of up to
+  256 rows;
 - AVET-accessible attributes also have reverse AV blocks ordered by
   `(value, entity, tx)`;
 - EAVT order is produced by merging the per-attribute EV streams;
@@ -66,31 +71,38 @@ retained and pass against the lazy columnar blocks.
 
 ## Method
 
-The final benchmark is `bench/full_impl_bench.ml`. It uses the public API and
-the same five-attribute block dataset as the earlier prototype:
-`block/id`, `block/journal-day`, `block/content`, `block/order` and
-`block/collapsed`. At 20,000 entities the dataset contains 100,000 facts.
+The final benchmark is `bench/full_impl_bench.ml`. It uses the public API and a
+five-attribute block dataset: `block/id`, `block/journal-day`, `block/content`,
+`block/order` and `block/collapsed`. At 20,000 entities the dataset contains
+100,000 facts.
 
-The PSS baseline is commit `001f2ccd0aa6410a74ae3d2156fcc180346c9b81` with the
-same benchmark harness copied onto it. Reported values are medians of repeated
-local runs where multiple runs are available; file sizes are deterministic for
-this dataset. Timings are native OCaml measurements on this Linux session
-machine and are directional rather than cross-machine guarantees.
+The PSS baseline is commit `f33e13261a31081aaa60d2eff7cc571a2cd76ed3` with the
+same benchmark harness copied onto it. Reported values are medians of three
+local runs unless noted otherwise; file sizes are deterministic for this
+dataset. Timings are native OCaml measurements on this Linux session machine
+and are directional rather than cross-machine guarantees.
+
+CPU rows are `Unix.times` user+system time for the measured phase. IO rows use
+Linux `/proc/self/io`: logical read/write bytes are `rchar`/`wchar`, while
+storage read/write bytes are `read_bytes`/`write_bytes`. In this benchmark the
+files were still in page cache, so storage read bytes were zero; logical read
+bytes are the useful comparison here. End-to-end file-system output is also
+reported from Linux `getrusage` block counters converted at 512 bytes/block.
 
 ## Results at 20,000 entities / 100,000 facts
 
 | Operation | PSS baseline | Columnar EV | PSS / columnar |
 | --- | ---: | ---: | ---: |
-| Build in memory | 235.705 ms | 189.105 ms | **1.25x faster** |
-| EAVT entity first-row probe | 0.168 us | 0.086 us | **1.95x faster** |
-| AEVT attr first-row probe | 1.095 us | 0.084 us | **13.04x faster** |
-| AVET exact lookup scan | 0.277 us | 0.276 us | **1.00x faster** |
-| Exact Datalog query | 1.826 us | 1.625 us | **1.12x faster** |
-| 500 incremental transactions | 8.511 ms | 13.506 ms | 0.63x (**1.59x slower**) |
-| Store SQLite snapshot | 430.314 ms | 147.532 ms | **2.92x faster** |
-| Lazy SQLite restore open | 0.392 ms | 0.611 ms | 0.64x (**1.56x slower**) |
-| Restore then scan all EAVT rows | 299.335 ms | 83.957 ms | **3.57x faster** |
-| 200 storage-backed conn transactions | 348.888 ms | 266.466 ms | **1.31x faster** |
+| Build in memory | 282.099 ms | 181.818 ms | **1.55x faster** |
+| EAVT entity first-row probe | 0.142 us | 0.076 us | **1.87x faster** |
+| AEVT attr first-row probe | 1.082 us | 0.070 us | **15.46x faster** |
+| AVET exact lookup scan | 0.266 us | 0.224 us | **1.19x faster** |
+| Exact Datalog query | 1.682 us | 1.428 us | **1.18x faster** |
+| 500 incremental transactions | 8.109 ms | 11.076 ms | 0.73x (**1.37x slower**) |
+| Store SQLite snapshot | 414.636 ms | 145.257 ms | **2.85x faster** |
+| Lazy SQLite restore open | 0.424 ms | 0.519 ms | 0.82x (**1.22x slower**) |
+| Restore then scan all EAVT rows | 310.555 ms | 90.274 ms | **3.44x faster** |
+| 200 storage-backed conn transactions | 350.416 ms | 294.051 ms | **1.19x faster** |
 
 The lazy-open row measures only root/tail loading. Columnar restore is slightly
 slower there because the root contains per-table block metadata, but both are
@@ -98,13 +110,74 @@ sub-millisecond. Once data is actually read, the columnar representation is
 much faster because scan touches contiguous per-attribute blocks rather than
 walking three general-purpose ordered index trees.
 
+## CPU usage
+
+| Phase CPU time, user+system | PSS baseline | Columnar EV | Comparison |
+| --- | ---: | ---: | ---: |
+| Build in memory | 282.134 ms | 181.824 ms | **1.55x lower** |
+| 500 incremental transactions | 8.168 ms | 11.147 ms | **1.36x higher** |
+| Store SQLite snapshot | 389.526 ms | 127.050 ms | **3.07x lower** |
+| Restore then scan all EAVT rows | 310.562 ms | 90.300 ms | **3.44x lower** |
+| 200 storage-backed conn transactions | 218.553 ms | 88.972 ms | **2.46x lower** |
+| 200 no-tail transactions | 1,060.032 ms | 292.781 ms | **3.62x lower** |
+
+The storage-backed connection workload spends additional wall time in SQLite
+sync/write waits, so its CPU reduction is larger than its wall-clock speedup.
+The remaining incremental in-memory transaction regression is real CPU cost,
+not disk IO.
+
+## IO usage
+
+| Phase logical IO | PSS baseline | Columnar EV | Comparison |
+| --- | ---: | ---: | ---: |
+| Snapshot write bytes | 22,098,984 B | 8,086,568 B | **2.73x lower** |
+| Restore+scan read bytes | 53,263,644 B | 9,394,533 B | **5.67x lower** |
+| 200 conn tx read bytes | 24,433,096 B | 3,884,176 B | **6.29x lower** |
+| 200 conn tx write bytes | 5,318,632 B | 6,007,256 B | **1.13x higher** |
+| 200 no-tail tx read bytes | 150,333,113 B | 7,492,755 B | **20.06x lower** |
+| 200 no-tail tx write bytes | 15,827,776 B | 20,421,784 B | **1.29x higher** |
+
+Columnar snapshots therefore reduce both final size and write volume. In the
+incremental connection workload, columnar writes are slightly higher because
+updated immutable blocks are rewritten; reads are much lower because unchanged
+blocks are shared and lazy. The no-tail experiment makes this tradeoff clearer:
+columnar direct snapshots avoid most reads, but rewrite more block bytes than
+the tail-batched implementation.
+
+End-to-end file-system output for the complete benchmark executable was
+86.39 MiB for PSS and 51.31 MiB for columnar (**1.68x lower**). File-system
+inputs were zero in both runs because the files were served from page cache.
+
+## Memory usage
+
+Memory has two different answers depending on whether logical live data or OS
+RSS is measured.
+
+The existing `memory_ocaml.exe` scenario was run with `--size 20000`; this
+scenario has a different schema from the storage benchmark and produces a
+larger ref-heavy graph. Medians of three runs:
+
+| Memory measurement | PSS baseline | Columnar EV | Comparison |
+| --- | ---: | ---: | ---: |
+| Live OCaml heap at initial open | 25.18 MiB | 20.26 MiB | **19.5% lower** |
+| Live OCaml heap after transact+query | 25.64 MiB | 21.82 MiB | **14.9% lower** |
+| RSS after `Gc.compact` | 34.83 MiB | 101.80 MiB | **2.92x higher** |
+| Peak RSS for complete storage benchmark | 158.13 MiB | 123.77 MiB | **21.8% lower** |
+
+The important distinction is that columnar stores less live logical data, but
+its immutable array copies can leave more allocator-retained/fragmented memory
+in a memory-only workload. In the complete storage benchmark, PSS reaches a
+higher peak because snapshot serialization materializes many more tree nodes.
+RSS therefore should not be summarized as a simple win for either side yet;
+reducing allocator retention is a remaining optimization target.
+
 ## Disk usage
 
 | Measurement | PSS baseline | Columnar EV | PSS / columnar |
 | --- | ---: | ---: | ---: |
-| SQLite snapshot file | 22,085,632 bytes | 7,213,056 bytes | **3.06x smaller** |
-| Conn file after 200 transactions | 23,486,464 bytes | 8,593,408 bytes | **2.73x smaller** |
-| No-tail conn file after 200 transactions | 31,019,008 bytes | 16,928,768 bytes | **1.83x smaller** |
+| SQLite snapshot file | 22,085,632 bytes | 8,065,024 bytes | **2.74x smaller** |
+| Conn file after 200 transactions | 23,486,464 bytes | 9,633,792 bytes | **2.44x smaller** |
+| No-tail conn file after 200 transactions | 31,019,008 bytes | 19,128,320 bytes | **1.62x smaller** |
 
 The production columnar codec stores semantic value arrays in Transit payloads;
 it does not yet use the packed scalar typed-array encoding from the earlier
@@ -122,15 +195,16 @@ facts:
 
 | Policy | PSS time | Columnar time | PSS file | Columnar file |
 | --- | ---: | ---: | ---: | ---: |
-| Existing tail + compaction | 348.888 ms | 266.466 ms | 23,486,464 B | 8,593,408 B |
-| No tail, store every transaction | 1,480.746 ms | 637.157 ms | 31,019,008 B | 16,928,768 B |
+| Existing tail + compaction | 350.416 ms | 294.051 ms | 23,486,464 B | 9,633,792 B |
+| No tail, store every transaction | 1,464.324 ms | 656.033 ms | 31,019,008 B | 19,128,320 B |
 
 For the columnar implementation, removing the tail made this workload about
-**2.39x slower** and produced a **1.97x larger** file. Structural sharing makes
-direct snapshot writes possible, but it does not eliminate the cost of writing
-replaced block generations. The tail batches those generations before they are
-persisted. A future write-behind buffer could serve the same purpose, but it
-would still be a transaction tail in effect.
+**2.23x slower**, used about **3.29x more CPU**, and produced a **1.99x
+larger** file. Structural sharing makes direct snapshot writes possible, but it
+does not eliminate the cost of writing replaced block generations. The tail
+batches those generations before they are persisted. A future write-behind
+buffer could serve the same purpose, but it would still be a transaction tail
+in effect.
 
 ## Remaining caveats
 
@@ -143,22 +217,27 @@ would still be a transaction tail in effect.
    implementation.
 3. Incremental transaction writes copy affected immutable blocks. The chosen
    256-row block size balances update copying against table-spine size, but the
-   benchmark still shows a modest transaction cost regression compared with
-   PSS.
-4. Values in blocks are semantic OCaml values encoded as Transit arrays. The
+   benchmark still shows a transaction cost regression compared with PSS.
+4. Logical live heap is smaller, but allocator-retained RSS after immutable
+   array-copying workloads can be substantially higher. This needs allocator-
+   and layout-level investigation before claiming a production memory win.
+5. Values in blocks are semantic OCaml values encoded as Transit arrays. The
    packed scalar/string-dictionary representation measured in the earlier
    prototype remains a possible persistence optimization.
-5. LMDB is not integrated in the production implementation. It remains a
+6. LMDB is not integrated in the production implementation. It remains a
    viable native embedded backend, but SQLite is the portable implementation
    validated here.
 
 ## Reproduce
 
 ```sh
-dune build bench/full_impl_bench.exe
+dune build bench/full_impl_bench.exe bench/memory_ocaml.exe
 ./_build/default/bench/full_impl_bench.exe 20000
+./_build/default/bench/memory_ocaml.exe --size 20000
 ```
 
-The executable prints tab-separated rows for build, scan, query, transaction,
-snapshot, restore, connection and no-tail measurements. Temporary SQLite files
-are removed at the end of the run.
+`full_impl_bench` prints tab-separated rows for build, scan, query, transaction,
+snapshot, restore, connection, no-tail, CPU, RSS endpoint and IO measurements.
+`memory_ocaml` prints RSS and live OCaml heap at initial open, after
+transact+query, and after GC. Temporary SQLite files are removed at the end of
+the storage benchmark run.
