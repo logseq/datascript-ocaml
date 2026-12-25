@@ -2450,6 +2450,30 @@ let test_logseq_sqlite_generated_graph_queries_transacted_properties_and_blocks 
 
 (* cljs orders keyword attrs by (ns, name) — independent comparator used to
    build leaves exactly the way the cljs writer lays them out on disk. *)
+let test_sqlite_columnar_storage_query_and_added_flags () =
+  with_temp_db (fun db_path ->
+    let storage = Sqlite_storage.storage db_path in
+    let db =
+      init_db
+        ~schema:[ "name", indexed ]
+        [ datom ~e:1 ~a:"name" ~v:(String "retracted-import") ~added:false ()
+        ; datom ~e:2 ~a:"name" ~v:(String "visible") ()
+        ]
+    in
+    ignore (store ~storage db);
+    (match restore storage with
+     | Some restored ->
+       (match datoms restored Avet ~a:"name" ~v:(String "retracted-import") () with
+        | [ restored_datom ] when not restored_datom.added -> ()
+        | _ -> failwith "SQLite restore should preserve imported datom added flags")
+     | None -> failwith "SQLite restore should return a db");
+    assert_equal_query
+      "columnar SQLite graph query should read stored facts"
+      [ [ Result_value (String "retracted-import") ]; [ Result_value (String "visible") ] ]
+      (match Sqlite_storage.query_logseq_graph ~read_only:true db_path "[:find ?name :where [?e :name ?name]]" with
+       | Query_relation rows -> rows
+       | _ -> failwith "columnar SQLite graph query should return relation rows"))
+
 let test_sqlite_storage_noncanonical_uuid_values_survive_verbatim () =
   if not (sqlite3_available ()) then
     prerr_endline "Skipping SQLite non-canonical uuid test: sqlite3 is not available"
@@ -2547,6 +2571,7 @@ let test_logseq_graph_dbs_uses_portable_default () =
 
 let () =
   Random.self_init ();
+  test_sqlite_columnar_storage_query_and_added_flags ();
   test_sqlite_storage_noncanonical_uuid_values_survive_verbatim ();
   test_sqlite_storage_validates_db_attribute_transactions ();
   test_sqlite_storage_random_property_txs ();

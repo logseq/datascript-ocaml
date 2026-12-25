@@ -291,6 +291,7 @@ let columnar_ev_block_to_transit block =
     ; Transit.Keyword "entities", int_array_to_transit block.cev_entities
     ; Transit.Keyword "values", value_array_to_transit block.cev_values
     ; Transit.Keyword "txs", int_array_to_transit block.cev_txs
+    ; Transit.Keyword "added", bool_array_to_transit block.cev_added
     ]
 
 let columnar_av_block_to_transit block =
@@ -299,6 +300,7 @@ let columnar_av_block_to_transit block =
     ; Transit.Keyword "entities", int_array_to_transit block.cav_entities
     ; Transit.Keyword "values", value_array_to_transit block.cav_values
     ; Transit.Keyword "txs", int_array_to_transit block.cav_txs
+    ; Transit.Keyword "added", bool_array_to_transit block.cav_added
     ]
 
 let columnar_table_to_transit table =

@@ -17253,6 +17253,39 @@ let test_schema_unique_retraction_allows_later_duplicates () =
        | (entity_id, _, _) :: _ -> entity_id
        | [] -> -1)
 
+let test_avet_accessibility_covers_dynamic_and_reverse_scans () =
+  let unindexed = { indexed with indexed = false } in
+  let db =
+    init_db
+      ~schema:[ "z/indexed", indexed; "a/unindexed", unindexed ]
+      [ datom ~e:1 ~a:"z/indexed" ~v:(String "indexed") ()
+      ; datom ~e:1 ~a:"a/unindexed" ~v:(String "unindexed") ()
+      ]
+  in
+  let reverse = rseek_datoms db Avet ~a:"z/indexed" () in
+  if List.exists (fun datom -> datom.a = "a/unindexed") reverse then
+    failwith "reverse AVET scan should skip unindexed attributes";
+  let dynamic =
+    empty_db ()
+    |> db_with [ Add (Entity_id 1, "email", String "preexisting@example.com") ]
+    |> db_with
+         [ Entity
+             { db_id = Some (Entity_id 100)
+             ; attrs =
+                 [ "db/ident", One_value (Keyword "email")
+                 ; "db/index", One_value (Bool true)
+                 ]
+             }
+         ]
+  in
+  (match datoms dynamic Avet ~a:"email" ~v:(String "preexisting@example.com") () with
+   | [ _ ] -> ()
+   | _ -> failwith "dynamic db/index should expose preexisting facts through AVET");
+  let dynamic = db_with [ Add (Entity_id 2, "email", String "new@example.com") ] dynamic in
+  match datoms dynamic Avet ~a:"email" ~v:(String "new@example.com") () with
+  | [ _ ] -> ()
+  | _ -> failwith "dynamic db/index should expose new facts through AVET"
+
 let test_schema_index_retraction_removes_later_avet_access () =
   let db =
     empty_db ()
@@ -18463,6 +18496,7 @@ let () =
   test_schema_entity_retractions_remove_schema_attrs ();
   test_schema_field_retractions_drop_stale_field_values ();
   test_schema_unique_retraction_allows_later_duplicates ();
+  test_avet_accessibility_covers_dynamic_and_reverse_scans ();
   test_schema_index_retraction_removes_later_avet_access ();
   test_schema_component_retraction_stops_later_recursive_retracts ();
   test_schema_transactions_reject_invalid_schema_entities ();
