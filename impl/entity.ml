@@ -14,12 +14,19 @@ type context =
   ; entity_id_of_ref : db -> entity_ref -> entity_id option
   }
 
+let rec last_value = function
+  | [] -> invalid_arg "last_value"
+  | [ value ] -> value
+  | _ :: rest -> last_value rest
+
 let tx_value_of_attr_values context db attr values =
-  let values = List.sort context.compare_value values in
+  (* Entity values arrive in EAVT value order. Re-sorting and reversing them
+     for every attribute copies the whole value list without changing the
+     observable ordering. *)
   match context.cardinality db attr, values with
   | Many, values -> Many_values values
   | One, [] -> Many_values []
-  | One, values -> One_value (List.hd (List.rev values))
+  | One, values -> One_value (last_value values)
 
 let entity_has_forward_attrs context db entity_id =
   Option.is_some (Seq.uncons (context.datoms_by_entity db entity_id))
