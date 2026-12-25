@@ -1039,11 +1039,12 @@ let run_size size =
   let col_db =
     time_once "columnar-add-one" (fun () -> columnar_apply_tx columnar_schema col_db (add_block_tx "block-new" (Float.of_int (size + 1))))
   in
+  let update_id = if size > 0 then "block-00001" else "block-new" in
   let ds_db =
-    time_once "pss-update-one" (fun () -> db_with (update_content_tx "block-00001" "Edited") ds_db)
+    time_once "pss-update-one" (fun () -> db_with (update_content_tx update_id "Edited") ds_db)
   in
   let col_db =
-    time_once "columnar-update-one" (fun () -> columnar_apply_tx columnar_schema col_db (update_content_tx "block-00001" "Edited"))
+    time_once "columnar-update-one" (fun () -> columnar_apply_tx columnar_schema col_db (update_content_tx update_id "Edited"))
   in
 
   let threshold = Float.of_int (size / 2) in
