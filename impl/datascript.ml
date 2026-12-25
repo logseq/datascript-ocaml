@@ -1051,18 +1051,33 @@ let search_attr_value db attr value =
     Db_access_impl.search_datoms db Aevt ~a:attr ()
     |> Seq.filter (fun datom -> values_compare_equal_fast datom.v value)
 
-(* Entity lookups skip the full datoms accessor (arg resolution, seq
-   machinery, duplicate merge, filter_pred) when none of it applies;
-   duplicate_datoms entries are already in the index, so the lean slice
-   is lossless. *)
+(* Entity lookups skip the full datoms accessor (arg resolution, duplicate
+   merge, filter_pred) when none of it applies, but still stream the bounded
+   slice. Direct PSet.slice materializes the whole entity slice before
+   returning a sequence, which dominates hostile wide-entity render traffic on
+   storage-backed indexes. *)
+let entity_index_datoms_seq db entity_id =
+  let bound = datom ~e:entity_id ~a:"" ~v:Nil () in
+  let cmp left right = compare left.e right.e in
+  PSet.slice_seq ~from_:bound ~to_:bound ~cmp db.eavt_index |> PSet.to_seq
+
+let entity_attr_index_datoms_seq db entity_id attr =
+  let bound = datom ~e:entity_id ~a:attr ~v:Nil () in
+  let cmp left right =
+    match compare left.e right.e with
+    | 0 -> Util.compare_attr left.a right.a
+    | c -> c
+  in
+  PSet.slice_seq ~from_:bound ~to_:bound ~cmp db.eavt_index |> PSet.to_seq
+
 let entity_eavt_seq db entity_id =
   match db.duplicate_datoms, db.filter_pred with
-  | [], None -> List.to_seq (entity_index_datoms db entity_id)
+  | [], None -> entity_index_datoms_seq db entity_id
   | _ -> datoms db Eavt ~e:entity_id ()
 
 let entity_attr_eavt_seq db entity_id attr =
   match db.duplicate_datoms, db.filter_pred with
-  | [], None -> List.to_seq (entity_attr_index_datoms db entity_id attr)
+  | [], None -> entity_attr_index_datoms_seq db entity_id attr
   | _ -> datoms db Eavt ~e:entity_id ~a:attr ()
 
 let entity_context =
@@ -1430,10 +1445,10 @@ let pattern_datoms db e_term a_term v_term tx_term =
     |> List.to_seq
     |> Seq.filter matches_optional_e_tx
   | QAttr attr, _ ->
-    (* An e-bounded attr probe resolves to one (e, a) eavt slice — take the
-       lean index lookup instead of the full accessor machinery. *)
+    (* An e-bounded attr probe resolves to one streaming (e, a) eavt slice
+       when no duplicate bookkeeping or filter applies. *)
     (match e, db.duplicate_datoms, db.filter_pred with
-     | Some entity_id, [], None -> List.to_seq (entity_attr_index_datoms db entity_id attr)
+     | Some entity_id, [], None -> entity_attr_index_datoms_seq db entity_id attr
      | _ -> query_attr_datoms_seq db Aevt ?e ~a:attr ?tx ())
   | QValue (Keyword attr | String attr | Symbol attr), _ ->
     (* A definite attr name that skipped bound_attr_pattern_term resolves
@@ -1551,15 +1566,15 @@ let collect_query_terms_exn db bindings terms =
 
 
 (* Clause evaluation (missing?, get-else, ...) issues many bounded
-   (e, a) eavt lookups per row; route them through the lean index slices
+   (e, a) eavt lookups per row; route them through streaming index slices
    when no duplicate bookkeeping or filter applies — identical datoms as
    the full accessor, which still runs otherwise. *)
 let query_eval_datoms db index ?e ?a ?v ?tx () =
   match index, e, a, v, tx, db.duplicate_datoms, db.filter_pred with
   | Eavt, Some entity_id, Some attr, None, None, [], None ->
-    List.to_seq (entity_attr_index_datoms db entity_id attr)
+    entity_attr_index_datoms_seq db entity_id attr
   | Eavt, Some entity_id, None, None, None, [], None ->
-    List.to_seq (entity_index_datoms db entity_id)
+    entity_index_datoms_seq db entity_id
   | _ -> datoms db index ?e ?a ?v ?tx ()
 
 let query_evaluator_context : Query_eval.evaluator_context =
