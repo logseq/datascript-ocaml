@@ -98,16 +98,27 @@ let normalize_stored_datom_with attr_by_name datom =
 let normalize_stored_datom schema =
   normalize_stored_datom_with (Schema.schema_attr_by_name schema)
 
-(* datoms in one node share few attrs; memoize the schema lookup per batch *)
+(* Schema assoc lists are immutable. Keep one consistent schema/table pair
+   so readers either use the complete old table or the complete new table;
+   rebuilding per storage node would allocate a hash bucket for every attr
+   in every decoded node. *)
+let attr_by_name_cache = ref ([], Hashtbl.create 0)
+
 let memoized_attr_by_name schema =
-  let memo = Hashtbl.create 16 in
-  fun attr ->
-    match Hashtbl.find_opt memo attr with
-    | Some cached -> cached
-    | None ->
-        let found = Schema.schema_attr_by_name schema attr in
-        Hashtbl.add memo attr found;
-        found
+  let cached_schema, cached_tbl = !attr_by_name_cache in
+  let tbl =
+    if schema == cached_schema then cached_tbl
+    else begin
+      let tbl = Hashtbl.create (List.length schema) in
+      List.iter
+        (fun (attr, schema_attr) ->
+          if not (Hashtbl.mem tbl attr) then Hashtbl.add tbl attr schema_attr)
+        schema;
+      attr_by_name_cache := (schema, tbl);
+      tbl
+    end
+  in
+  fun attr -> Hashtbl.find_opt tbl attr
 
 let normalize_stored_datoms schema =
   List.map (normalize_stored_datom_with (memoized_attr_by_name schema))
