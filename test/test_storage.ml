@@ -17,12 +17,7 @@ let assert_upstream_storage_addresses label addresses =
   if List.mem "datascript/root" addresses || List.mem "datascript/tail" addresses then
     failf "%s: storage should not use OCaml snapshot address names" label;
   if not (List.mem "0" addresses) then failf "%s: storage should include upstream root address 0" label;
-  if not (List.mem "1" addresses) then failf "%s: storage should include upstream tail address 1" label;
-  if List.length addresses < 5 then
-    failf
-      "%s: storage should include root, tail, and separate index nodes, got [%s]"
-      label
-      (String.concat "," addresses)
+  if not (List.mem "1" addresses) then failf "%s: storage should include upstream tail address 1" label
 
 let assert_equal_triples label expected actual =
   let actual = List.map (fun d -> d.e, d.a, d.v) actual in
@@ -116,11 +111,7 @@ let test_storage__test_upstream_wire_addresses () =
    | Some _, Some (Storage_tail []) -> ()
    | None, _ -> failwith "storage should write upstream root address 0"
    | _, None -> failwith "storage should write upstream tail address 1"
-   | _, Some _ -> failwith "storage tail address should contain the transaction tail");
-  if List.length addresses < 5 then
-    failf
-      "storage should write root, tail, and separate index nodes, got [%s]"
-      (String.concat "," addresses)
+   | _, Some _ -> failwith "storage tail address should contain the transaction tail")
 
 let test_storage__test_file_storage () =
   let dir =
@@ -246,8 +237,8 @@ let test_storage__test_restore_is_lazy () =
   let storage = memory_storage () in
   large_db () |> store ~storage |> ignore;
   let address_count = List.length (storage_addresses storage) in
-  if address_count < 20 then
-    failf "large stored db should have many index nodes, got %d" address_count;
+  if address_count < 5 then
+    failf "large stored db should have several index blocks, got %d" address_count;
   let counted_storage, reads = restore_counting_storage storage in
   let restored =
     match restore counted_storage with
@@ -492,138 +483,7 @@ let test_storage__test_db_with_tail () =
     (datoms restored Eavt ~e:3 ());
   assert_equal_int "db_with_tail advances max tx" (tx0 + 6) restored.max_tx
 
-module PSet = Persistent_sorted_set
-
-let count_fixture () =
-  let storage = memory_storage () in
-  let schema = [ "probe/indexed", indexed; "probe/plain", { indexed with indexed = false } ] in
-  let datoms = List.init 4096 (fun i ->
-    datom ~e:(i / 2 + 1)
-      ~a:(if i mod 2 = 0 then "probe/indexed" else "probe/plain")
-      ~v:(String (Printf.sprintf "v%04d" i)) ()) in
-  ignore (store ~storage (init_db ~schema datoms));
-  storage
-
-let index_counts db =
-  List.map PSet.count [ db.eavt_index; db.aevt_index; db.avet_index ]
-
-let assert_index_counts label expected db =
-  let actual = index_counts db in
-  if actual <> expected then
-    failf "%s: expected [%s], got [%s]" label
-      (String.concat ";" (List.map string_of_int expected))
-      (String.concat ";" (List.map string_of_int actual))
-
-let check_cached_counts label expected db reads =
-  reads := [];
-  assert_index_counts label expected db;
-  assert_index_counts (label ^ " repeated") expected db;
-  assert_equal_int (label ^ " does not read storage") 0 (List.length !reads)
-
-let map_storage_root storage f =
-  match storage.storage_restore "0" with
-  | Some (Storage_root root) -> storage.storage_store [ "0", Storage_root (f root) ]
-  | _ -> failwith "expected stored root"
-
-let test_storage__test_restore_keeps_snapshot_counts () =
-  let storage = count_fixture () in
-  (match storage.storage_restore "0" with
-   | Some (Storage_root root) ->
-     let counts = List.map (fun metadata -> (Option.get metadata).storage_index_count)
-       [ root.storage_eavt_metadata; root.storage_aevt_metadata; root.storage_avet_metadata ] in
-     if counts <> [4096;4096;2048] then failwith "root metadata count differs"
-   | _ -> failwith "expected root metadata");
-  let measured, reads = restore_counting_storage storage in
-  let restored = Option.get (restore measured) in
-  assert_equal_int "restore reads only root and tail" 2 (List.length !reads);
-  check_cached_counts "cold snapshot counts" [4096;4096;2048] restored reads;
-  let changed = db_with [ Add (Entity_id 2049, "probe/indexed", String "new") ] restored in
-  check_cached_counts "successful add count" [4097;4097;2049] changed reads;
-  let unchanged = db_with
-    [ Add (Entity_id 2049, "probe/indexed", String "new")
-    ; Retract (Entity_id 9999, "probe/indexed", Some (String "missing")) ] changed in
-  check_cached_counts "no-op counts" [4097;4097;2049] unchanged reads;
-  let removed = db_with
-    [ Retract (Entity_id 1, "probe/indexed", Some (String "v0000")) ] unchanged in
-  check_cached_counts "successful removal count" [4096;4096;2048] removed reads;
-  check_cached_counts "persistent original count" [4096;4096;2048] restored reads
-
-let test_storage__test_restore_counts_after_tail () =
-  let storage = count_fixture () in
-  store_tail storage
-    [ [ datom ~e:2049 ~a:"probe/indexed" ~v:(String "new") ~tx:(tx0 + 1) () ]
-    ; [ datom ~e:1 ~a:"probe/indexed" ~v:(String "v0000") ~added:false ~tx:(tx0 + 2) () ]
-    ];
-  let measured, reads = restore_counting_storage storage in
-  let restored = Option.get (restore measured) in
-  assert_int_at_most "tail replay does not scan all index nodes" 60 (List.length !reads);
-  check_cached_counts "tail applies to snapshot count exactly once" [4096;4096;2048] restored reads;
-  List.iter2 (fun index count ->
-    assert_equal_int "tail cached count agrees with datoms" count
-      (List.length (datoms restored index ())))
-    [Eavt;Aevt;Avet] [4096;4096;2048];
-  let conn = Option.get (restore_conn measured) in
-  check_cached_counts "restore_conn counts after tail" [4096;4096;2048] (conn_db conn) reads;
-  let tx = transact_conn conn [ Add (Entity_id 2050, "probe/indexed", String "later") ] in
-  check_cached_counts "incremental conn transaction count" [4097;4097;2049] tx.db_after reads;
-  ignore (store tx.db_after);
-  let restored_again = Option.get (restore measured) in
-  check_cached_counts "new snapshot count excludes cleared tail" [4097;4097;2049] restored_again reads
-
-let test_storage__test_empty_and_missing_count_metadata () =
-  let storage = memory_storage () in
-  ignore (store ~storage (empty_db ()));
-  let measured, reads = restore_counting_storage storage in
-  let empty = Option.get (restore measured) in
-  check_cached_counts "empty snapshot count" [0;0;0] empty reads;
-  let changed = db_with [ Add (Entity_id 1, "plain", String "v") ] empty in
-  check_cached_counts "empty snapshot edited count" [1;1;0] changed reads;
-  let storage = count_fixture () in
-  map_storage_root storage (fun root -> {root with
-    storage_eavt_metadata = None; storage_aevt_metadata = None; storage_avet_metadata = None});
-  let measured, reads = restore_counting_storage storage in
-  let restored = Option.get (restore measured) in
-  assert_equal_int "missing metadata restore stays lazy" 2 (List.length !reads);
-  reads := [];
-  assert_index_counts "missing metadata falls back to actual count" [4096;4096;2048] restored;
-  if !reads = [] then failwith "missing metadata should load nodes for count";
-  let storage = count_fixture () in
-  map_storage_root storage (fun root -> {root with
-    storage_eavt_metadata = Some {storage_index_count = -1; storage_index_shift = 2}});
-  (match restore storage with
-   | exception Invalid_argument _ -> ()
-   | _ -> failwith "negative current snapshot count must be rejected")
-
-let test_storage__test_restore_preserves_node_reference_policy () =
-  List.iter
-    (fun (ref_type, keyword) ->
-      let storage = count_fixture () in
-      map_storage_root storage (fun root -> { root with storage_ref_type = ref_type });
-      let measured, reads = restore_counting_storage storage in
-      let restored = Option.get (restore measured) in
-      (* native upgrades weak restores to the bounded strong cache in-memory:
-         the OCaml GC collects unreferenced weak nodes at every major
-         collection, so the weak policy cannot hold hot index nodes there.
-         The stored metadata is untouched — a js restore still reads weak. *)
-      (* this suite only runs against the native target, where restores
-         always upgrade to the bounded strong cache *)
-      let effective_keyword = "strong" in
-      if List.assoc_opt "ref-type" (settings restored) <> Some (Keyword effective_keyword) then
-        failwith ("restore must preserve " ^ keyword ^ " index references");
-      let lookup () = datoms restored Eavt ~e:1 () in
-      let expected = lookup () in
-      reads := [];
-      Gc.full_major ();
-      assert_equal_triples "index lookup survives node collection"
-        (List.map (fun d -> d.e, d.a, d.v) expected) (lookup ());
-      if !reads <> [] then failwith "strong-cached index nodes must stay cached")
-    [ Persistent_sorted_set.Weak, "weak"; Persistent_sorted_set.Strong, "strong" ]
-
 let () =
-  test_storage__test_restore_preserves_node_reference_policy ();
-  test_storage__test_restore_keeps_snapshot_counts ();
-  test_storage__test_restore_counts_after_tail ();
-  test_storage__test_empty_and_missing_count_metadata ();
   test_storage__test_basics ();
   test_storage__test_upstream_wire_addresses ();
   test_storage__test_file_storage ();

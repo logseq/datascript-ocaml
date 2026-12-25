@@ -109,6 +109,13 @@
  (modes exe)
  (libraries datascript-ocaml-native unix))
 
+
+(executable
+ (name full_impl_bench)
+ (modules full_impl_bench)
+ (modes exe)
+ (libraries datascript-ocaml-native logseq_sqlite_storage unix sqlite3))
+
 (executable
  (name restore_probe)
  (modules restore_probe)

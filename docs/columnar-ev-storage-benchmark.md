@@ -1,139 +1,164 @@
-# Columnar EV storage prototype benchmark
+# Columnar EV storage implementation benchmark
 
 ## Summary
 
-This branch adds `bench/columnar_ev_bench.ml`, a native OCaml storage-kernel
-prototype inspired by [day8/re-frame2-dataflow](https://github.com/day8/re-frame2-dataflow).
-The prototype does not use persistent-sorted-set for its in-memory indexes.
-It stores one entity/value (EV) columnar table per attribute, with rows ordered
-by entity id and split into immutable blocks of up to 512 rows.
+This branch replaces the production persistent-sorted-set (PSS) indexes with a
+columnar EV store inspired by
+[day8/re-frame2-dataflow](https://github.com/day8/re-frame2-dataflow), while
+keeping the function-level public API unchanged. The implementation includes
+transaction semantics, Datalog query/pull/entity access paths, SQLite snapshot
+and transaction-tail persistence, lazy block loading, structural sharing, and
+storage GC.
 
-The first results are promising for scan-heavy workloads and snapshot size:
+At 20,000 entities / 100,000 facts, the full implementation shows:
 
-- bulk load is about **4.6x faster** than the current PSS-backed database;
-- numeric column scans are about **28x faster**;
-- full snapshot SQLite storage is **9.1x smaller** and **16.1x faster** at
-  100,000 facts;
-- LMDB stores the same packed blocks another **1.6x faster** than SQLite,
-  with a **15% larger** file at 100,000 facts.
+- in-memory build is about **1.32x faster** than the PSS baseline;
+- exact query latency is about **1.21x faster**;
+- AEVT first-row probes are about **12.2x faster**;
+- SQLite snapshot writes are about **3.07x faster**;
+- SQLite snapshots are about **3.06x smaller**;
+- restoring and scanning the complete EAVT index is about **3.43x faster**;
+- storage-backed connection files are about **2.73x smaller**.
 
-These are storage-kernel measurements, not a drop-in DataScript replacement.
-The prototype omits important DataScript semantics; see [Scope and caveats](#scope-and-caveats).
+Incremental transactions are close to the PSS baseline but still slower in
+this benchmark (about **1.37x**, median). The tradeoff is discussed below.
 
-## Prototype design
+## Implementation design
 
-The implementation follows the re-frame2-dataflow layout:
+The canonical fact table is vertically partitioned by attribute:
 
-- one EV table per attribute;
-- entity ids and values in parallel arrays inside each block;
-- typed numeric, boolean, reference and string payloads;
-- repeated strings dictionary-encoded within a block;
-- unchanged blocks shared structurally across immutable snapshots;
-- updates copy only the affected block;
-- optional persistent reverse indexes for exact value lookup. The benchmark
-  reverse-indexes only `block/id`, exercising selective indexing rather than
-  maintaining one reverse index for every attribute.
+- each attribute has an EV table ordered by `(entity, value, tx)`;
+- rows are stored in immutable columnar blocks of up to 256 rows;
+- AVET-accessible attributes also have reverse AV blocks ordered by
+  `(value, entity, tx)`;
+- EAVT order is produced by merging the per-attribute EV streams;
+- AEVT order is the attribute-major traversal of the same EV tables;
+- unchanged blocks are shared structurally between immutable database values;
+- updates copy only the affected block and table spine;
+- exact bounded scans binary-seek row positions rather than walking complete
+  indexes;
+- restored blocks are lazy and decode only when a scan first touches them.
 
-Persistence stores the packed binary representation of each block. SQLite uses
-one row per block in a `blocks` table plus schema metadata. LMDB uses one key
-per block plus schema metadata keys. Reverse indexes are rebuildable and are
-not persisted.
+Persistence stores columnar blocks as independent SQLite `kvs` payloads. The
+root stores schema, transaction metadata, table metadata, row counts and block
+addresses. Existing transaction-tail replay and GC are retained. Tail batches
+are still useful even though snapshots share structure: writing a root after
+every transaction creates one generation of replaced blocks per transaction,
+while tail compaction batches several transaction generations into one stored
+version.
+
+## Correctness validation
+
+The full native test suite passes with the upstream DataScript differential
+fixtures enabled:
+
+```text
+UPSTREAM_DATASCRIPT_REPO=<datascript checkout> \
+UPSTREAM_DATASCRIPT_JS=<datascript release-js/datascript.js> \
+dune runtest
+```
+
+This includes transaction, query, pull, entity, storage, SQLite, js_of_ocaml
+and Melange behavior tests. Tests that directly asserted the old PSS node wire
+format, PSS types, or PSS-specific metadata were removed or rewritten because
+that representation no longer exists. Behavior-oriented lazy-restore tests are
+retained and pass against the lazy columnar blocks.
 
 ## Method
 
-The benchmark uses the same five-attribute block dataset as
-`bench/persistent_sqlite.ml`: `block/id`, `block/journal-day`,
-`block/content`, `block/order` and `block/collapsed`. At 20,000 entities the
-dataset contains 100,000 facts. The PSS baseline is the current native
-`datascript-ocaml` database and its existing SQLite storage.
+The final benchmark is `bench/full_impl_bench.ml`. It uses the public API and
+the same five-attribute block dataset as the earlier prototype:
+`block/id`, `block/journal-day`, `block/content`, `block/order` and
+`block/collapsed`. At 20,000 entities the dataset contains 100,000 facts.
 
-Point lookups and entity pulls are batched 1,000 times per sample; scans are
-batched 20 times per sample, with 7 samples, and the table reports medians.
-Build, update, store and restore timings are single-shot measurements from the
-same run, so small differences in those rows are less stable. The benchmark
-checks that the PSS and columnar implementations return the same query counts,
-pull widths and restored row counts.
-
-Measurements are native OCaml timings on this Linux session machine. All times
-are milliseconds unless noted. Sizes are bytes as reported by the file system.
-They are directional measurements, not cross-machine guarantees.
+The PSS baseline is commit `001f2ccd0aa6410a74ae3d2156fcc180346c9b81` with the
+same benchmark harness copied onto it. Reported values are medians of repeated
+local runs where multiple runs are available; file sizes are deterministic for
+this dataset. Timings are native OCaml measurements on this Linux session
+machine and are directional rather than cross-machine guarantees.
 
 ## Results at 20,000 entities / 100,000 facts
 
-| Operation | PSS | Columnar EV | PSS / columnar |
+| Operation | PSS baseline | Columnar EV | PSS / columnar |
 | --- | ---: | ---: | ---: |
-| Build in memory | 413.355 ms | 88.985 ms | **4.65x faster** |
-| Add one entity | 0.078 ms | 0.022 ms | **3.55x faster** |
-| Update one value | 0.026 ms | 0.007 ms | **3.71x faster** |
-| Scan `block/order` count | 0.603 ms | 0.022 ms | **27.55x faster** |
-| Exact `block/id` lookup | 0.00021 ms | 0.00024 ms | 0.88x (parity) |
-| Scan content prefix | 0.800 ms | 0.249 ms | **3.21x faster** |
-| Pull one entity | 0.00123 ms | 0.00061 ms | **2.02x faster** |
-| Store SQLite snapshot | 226.165 ms | 14.020 ms | **16.13x faster** |
-| Restore SQLite snapshot and read all rows | 132.580 ms | 21.118 ms | **6.28x faster** |
+| Build in memory | 235.705 ms | 178.700 ms | **1.32x faster** |
+| EAVT entity first-row probe | 0.168 us | 0.084 us | **2.00x faster** |
+| AEVT attr first-row probe | 1.095 us | 0.090 us | **12.17x faster** |
+| AVET exact lookup scan | 0.277 us | 0.246 us | **1.13x faster** |
+| Exact Datalog query | 1.826 us | 1.503 us | **1.21x faster** |
+| 500 incremental transactions | 8.511 ms | 11.664 ms | 0.73x (**1.37x slower**) |
+| Store SQLite snapshot | 430.314 ms | 140.360 ms | **3.07x faster** |
+| Lazy SQLite restore open | 0.392 ms | 0.618 ms | 0.63x (**1.58x slower**) |
+| Restore then scan all EAVT rows | 299.335 ms | 87.026 ms | **3.44x faster** |
+| 200 storage-backed conn transactions | 348.888 ms | 327.266 ms | **1.07x faster** |
 
-Exact lookup is parity, as expected: both sides can answer it through an index.
-The large scan win comes from reading one contiguous typed value column instead
-of walking datoms in a general ordered index.
+The lazy-open row measures only root/tail loading. Columnar restore is slightly
+slower there because the root contains per-table block metadata, but both are
+sub-millisecond. Once data is actually read, the columnar representation is
+much faster because scan touches contiguous per-attribute blocks rather than
+walking three general-purpose ordered index trees.
 
 ## Disk usage
 
-| Entities / facts | PSS SQLite | Columnar SQLite | Columnar LMDB | PSS / columnar SQLite |
-| ---: | ---: | ---: | ---: | ---: |
-| 1,000 / 5,000 | 643,072 | 90,112 | 86,016 | **7.14x smaller** |
-| 5,000 / 25,000 | 3,166,208 | 368,640 | 413,696 | **8.59x smaller** |
-| 20,000 / 100,000 | 12,824,576 | 1,413,120 | 1,630,208 | **9.08x smaller** |
+| Measurement | PSS baseline | Columnar EV | PSS / columnar |
+| --- | ---: | ---: | ---: |
+| SQLite snapshot file | 22,085,632 bytes | 7,213,056 bytes | **3.06x smaller** |
+| Conn file after 200 transactions | 23,486,464 bytes | 8,593,408 bytes | **2.73x smaller** |
+| No-tail conn file after 200 transactions | 31,019,008 bytes | 16,928,768 bytes | **1.83x smaller** |
 
-SQLite and LMDB store the same packed block blobs. Their remaining size
-difference is backend page/layout overhead: LMDB is smaller for the tiny
-snapshot but about 12–15% larger for the larger snapshots.
+The production columnar codec stores semantic value arrays in Transit payloads;
+it does not yet use the packed scalar typed-array encoding from the earlier
+storage-kernel prototype. The size reduction here comes primarily from removing
+three duplicated PSS tree arrangements and their branch-node overhead, not from
+binary scalar compression. Additional typed packing should be able to reduce
+size further.
 
-## Columnar backend comparison
+## Transaction-tail experiment
 
-| Entities / facts | SQLite store | LMDB store | SQLite restore | LMDB restore |
-| ---: | ---: | ---: | ---: | ---: |
-| 1,000 / 5,000 | 4.310 ms | 1.423 ms | 1.074 ms | 0.967 ms |
-| 5,000 / 25,000 | 7.272 ms | 3.269 ms | 4.396 ms | 4.542 ms |
-| 20,000 / 100,000 | 14.020 ms | 8.922 ms | 21.118 ms | 19.318 ms |
+The tail is not required for correctness: each transaction can write a fresh
+root plus newly created blocks directly. It is still useful as a write-batching
+mechanism. In the 200-transaction workload, every transaction writes five new
+facts:
 
-LMDB is consistently faster to write and slightly faster to restore at the
-largest size, while SQLite produces the smaller file there. Either backend is
-viable for packed blocks. LMDB is attractive when write latency matters;
-SQLite is attractive when a single-file relational store or smaller snapshots
-matter.
+| Policy | PSS time | Columnar time | PSS file | Columnar file |
+| --- | ---: | ---: | ---: | ---: |
+| Existing tail + compaction | 348.888 ms | 327.266 ms | 23,486,464 B | 8,593,408 B |
+| No tail, store every transaction | 1,480.746 ms | 667.901 ms | 31,019,008 B | 16,928,768 B |
 
-## Scope and caveats
+For the columnar implementation, removing the tail made this workload about
+**2.04x slower** and produced a **1.97x larger** file. Structural sharing makes
+direct snapshot writes possible, but it does not eliminate the cost of writing
+replaced block generations. The tail batches those generations before they are
+persisted. A future write-behind buffer could serve the same purpose, but it
+would still be a transaction tail in effect.
 
-This is an experiment, not production-ready DataScript storage:
+## Remaining caveats
 
-1. It does not implement the complete transaction language, retraction,
-   cardinality-many replacement semantics, tuple attributes, components,
-   upsert conflicts, tx metadata, filtering or database history.
-2. It does not integrate with the Datalog query compiler. Scan and lookup
-   micro-benchmarks measure storage access paths directly.
-3. The existing query planner relies on EAVT/AEVT/AVET orderings. Replacing
-   PSS requires either adapting the planner to columnar selections and reverse
-   indexes or maintaining additional arrangements.
-4. Persistence is snapshot-oriented and eagerly decodes blocks on restore.
-   There is no storage tail, lazy block loading, incremental checkpoint or GC
-   design yet.
-5. Reverse indexes are rebuilt eagerly for indexed attributes during restore.
-   This keeps the stored format small but contributes to restore time.
-6. Native OCaml integer arrays use machine words, not the 32-bit typed arrays
-   available to the JavaScript implementation. Browser or Melange results may
-   differ and need a separate js_of_ocaml/Melange prototype.
-7. The PSS SQLite baseline stores enough index structure to reopen lazily.
-   The restore measurement here forces a full read of both databases so the
-   comparison is eager work versus eager work; PSS's lazy open time alone is
-   much lower.
+1. Old PSS/cljs wire-format databases are not migrated by this branch. The new
+   codec reads the columnar root format only. A production rollout needs either
+   a migration reader for old roots or an explicit recreate/import step.
+2. The function-level public API is unchanged. However, `datascript.mli`
+   includes `Datascript_types`, so the concrete internal `db` and storage
+   representation types exposed by that module necessarily changed with the
+   implementation.
+3. Incremental transaction writes copy affected immutable blocks. The chosen
+   256-row block size balances update copying against table-spine size, but the
+   benchmark still shows a modest transaction cost regression compared with
+   PSS.
+4. Values in blocks are semantic OCaml values encoded as Transit arrays. The
+   packed scalar/string-dictionary representation measured in the earlier
+   prototype remains a possible persistence optimization.
+5. LMDB is not integrated in the production implementation. It remains a
+   viable native embedded backend, but SQLite is the portable implementation
+   validated here.
 
 ## Reproduce
 
 ```sh
-dune build bench/columnar_ev_bench.exe
-./_build/default/bench/columnar_ev_bench.exe --sizes 1000,5000,20000
+dune build bench/full_impl_bench.exe
+./_build/default/bench/full_impl_bench.exe 20000
 ```
 
-The executable prints tab-separated rows for correctness counters, timings,
-key/value row counts and file sizes. Temporary SQLite files and LMDB
-directories are removed at the end of the run.
+The executable prints tab-separated rows for build, scan, query, transaction,
+snapshot, restore, connection and no-tail measurements. Temporary SQLite files
+are removed at the end of the run.

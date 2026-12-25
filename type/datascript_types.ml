@@ -61,12 +61,60 @@ type schema_attr =
 
 type schema = (attr * schema_attr) list
 
+type index =
+  | Eavt
+  | Aevt
+  | Avet
+
 type datom =
   { e : entity_id
   ; a : attr
   ; v : value
   ; tx : tx
   ; added : bool
+  }
+
+(* Columnar EV storage keeps the canonical fact table vertically partitioned by
+   attribute.  Each block is immutable; updates copy only the affected block and
+   the small table spine, so unchanged blocks are shared with previous db values.
+   Values stay as the semantic variant here: scalar typed-array packing is a
+   persistence/layout optimization layered on top of these columns. *)
+type columnar_ev_block =
+  { mutable cev_entities : entity_id array
+  ; mutable cev_values : value array
+  ; mutable cev_txs : tx array
+  ; cev_rows : int
+  ; mutable cev_load : (unit -> columnar_ev_block) option
+  ; cev_storage_address : string option
+  }
+
+type columnar_av_block =
+  { mutable cav_values : value array
+  ; mutable cav_entities : entity_id array
+  ; mutable cav_txs : tx array
+  ; cav_rows : int
+  ; mutable cav_load : (unit -> columnar_av_block) option
+  ; cav_storage_address : string option
+  }
+
+type columnar_attr_table =
+  { ct_attr : attr
+  ; ct_ev_blocks : columnar_ev_block array
+  ; ct_ev_starts : int array
+  ; ct_av_blocks : columnar_av_block array option
+  ; ct_av_starts : int array option
+  ; ct_rows : int
+  }
+
+type columnar_store =
+  { cs_tables : (attr * columnar_attr_table) list
+  ; cs_rows : int
+  ; cs_block_size : int
+  }
+
+type columnar_index =
+  { ci_store : columnar_store
+  ; ci_order : index
   }
 
 type serializable_db =
@@ -78,9 +126,13 @@ type serializable_db =
 
 type storage_address = string
 
-type storage_index_metadata =
-  { storage_index_count : int
-  ; storage_index_shift : int
+type columnar_table_storage =
+  { storage_table_attr : attr
+  ; storage_table_rows : int
+  ; storage_table_ev_blocks : storage_address array
+  ; storage_table_ev_rows : int array
+  ; storage_table_av_blocks : storage_address array option
+  ; storage_table_av_rows : int array option
   }
 
 type storage_root =
@@ -91,21 +143,16 @@ type storage_root =
     storage_schema_idents : (entity_id * attr) list
   ; storage_max_eid : entity_id
   ; storage_max_tx : tx
-  ; storage_eavt : storage_address
-  ; storage_aevt : storage_address
-  ; storage_avet : storage_address
-  ; storage_eavt_metadata : storage_index_metadata option
-  ; storage_aevt_metadata : storage_index_metadata option
-  ; storage_avet_metadata : storage_index_metadata option
   ; storage_duplicate_datoms : datom list
   ; storage_max_addr : int
-  ; storage_branching_factor : int
-  ; storage_ref_type : Persistent_sorted_set.ref_type
+  ; storage_block_size : int
+  ; storage_columnar_tables : columnar_table_storage list
   }
 
 type storage_payload =
   | Storage_root of storage_root
-  | Storage_node of datom Persistent_sorted_set.stored_node
+  | Storage_ev_block of columnar_ev_block
+  | Storage_av_block of columnar_av_block
   | Storage_tail of datom list list
 
 type storage =
@@ -151,9 +198,9 @@ and scan_memo_entry =
 and db =
   { db_uid : int
   ; schema : schema
-  ; eavt_index : datom Persistent_sorted_set.t
-  ; aevt_index : datom Persistent_sorted_set.t
-  ; avet_index : datom Persistent_sorted_set.t
+  ; eavt_index : columnar_index
+  ; aevt_index : columnar_index
+  ; avet_index : columnar_index
   ; aevt_by_attr : (attr, datom list) Hashtbl.t
   ; avet_by_attr : (attr, datom list) Hashtbl.t
   ; eavt_entity_memo : (entity_id, scan_memo_entry) Hashtbl.t
@@ -529,11 +576,6 @@ type query_output =
   | Query_scalar of query_result option
   | Query_relation_maps of (value * query_result) list list
   | Query_tuple_map of (value * query_result) list option
-
-type index =
-  | Eavt
-  | Aevt
-  | Avet
 
 type tx_meta = (attr * value) list
 

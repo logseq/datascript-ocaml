@@ -62,12 +62,8 @@ let counting_storage inner =
         List.iter
           (fun (_addr, payload) ->
             match payload with
-            | Storage_node (Persistent_sorted_set.Leaf _) ->
+            | Storage_ev_block _ | Storage_av_block _ ->
                 incr leaf_writes;
-                node_write_bytes :=
-                  !node_write_bytes + String.length (Datascript_sqlite_codec.encode payload)
-            | Storage_node (Persistent_sorted_set.Branch _) ->
-                incr branch_writes;
                 node_write_bytes :=
                   !node_write_bytes + String.length (Datascript_sqlite_codec.encode payload)
             | _ -> ())
