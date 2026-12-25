@@ -783,6 +783,7 @@ let transact_apply_context : Transact_impl.apply_context =
   ; refresh_tuple_attrs_for_source = refresh_tuple_attrs_for_source_db
   ; refresh_db_indexes_with_added_datoms
   ; refresh_db_indexes_with_tx_data
+  ; ensure_db_index_accessibility = Db_impl.ensure_index_accessibility
   ; refresh_db_identity
   ; tx_memo = transact_tx_memo
   }

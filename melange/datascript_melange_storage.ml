@@ -274,6 +274,9 @@ let tx_array_to_transit values = int_array_to_transit values
 let value_array_to_transit values =
   Transit.Array (List.map value_to_transit (Array.to_list values))
 
+let bool_array_to_transit values =
+  Transit.Array (List.map (fun value -> Transit.Bool value) (Array.to_list values))
+
 let address_array_to_transit values =
   Transit.Array (List.map address_to_transit (Array.to_list values))
 
@@ -283,6 +286,7 @@ let columnar_ev_block_to_transit block =
     ; Transit.Keyword "entities", int_array_to_transit block.cev_entities
     ; Transit.Keyword "values", value_array_to_transit block.cev_values
     ; Transit.Keyword "txs", tx_array_to_transit block.cev_txs
+    ; Transit.Keyword "added", bool_array_to_transit block.cev_added
     ]
 
 let columnar_av_block_to_transit block =
@@ -291,6 +295,7 @@ let columnar_av_block_to_transit block =
     ; Transit.Keyword "entities", int_array_to_transit block.cav_entities
     ; Transit.Keyword "values", value_array_to_transit block.cav_values
     ; Transit.Keyword "txs", tx_array_to_transit block.cav_txs
+    ; Transit.Keyword "added", bool_array_to_transit block.cav_added
     ]
 
 let columnar_table_to_transit table =
@@ -349,6 +354,21 @@ let value_array_of_transit label = function
       Array.of_list (List.map value_of_transit values)
   | _ -> invalid_arg (label ^ " must be a Transit array")
 
+let bool_array_of_transit label = function
+  | Transit.Array values | Transit.List values ->
+      Array.of_list
+        (List.map
+           (function
+             | Transit.Bool value -> value
+             | _ -> invalid_arg (label ^ " entries must be Transit booleans"))
+           values)
+  | _ -> invalid_arg (label ^ " must be a Transit array")
+
+let added_array_of_transit entries rows =
+  match lookup_transit_key "added" entries with
+  | Some value -> bool_array_of_transit "columnar added flags" value
+  | None -> Array.make rows true
+
 let address_array_of_transit label = function
   | Transit.Array values | Transit.List values ->
       Array.of_list (List.map (address_of_transit label) values)
@@ -359,6 +379,7 @@ let columnar_ev_block_of_transit entries =
    { Ds.cev_entities = entities
    ; cev_values = value_array_of_transit "columnar EV values" (require_key "values" entries)
    ; cev_txs = int_array_of_transit "columnar EV txs" (require_key "txs" entries)
+   ; cev_added = added_array_of_transit entries (Array.length entities)
    ; cev_rows = Array.length entities
    ; cev_load = None
    ; cev_storage_address = None
@@ -369,6 +390,7 @@ let columnar_av_block_of_transit entries =
    { Ds.cav_entities = entities
    ; cav_values = value_array_of_transit "columnar AV values" (require_key "values" entries)
    ; cav_txs = int_array_of_transit "columnar AV txs" (require_key "txs" entries)
+   ; cav_added = added_array_of_transit entries (Array.length entities)
    ; cav_rows = Array.length entities
    ; cav_load = None
    ; cav_storage_address = None

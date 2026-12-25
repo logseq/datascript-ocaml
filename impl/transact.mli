@@ -93,6 +93,7 @@ type apply_context =
   ; refresh_tuple_attrs_for_source : db -> tx -> db -> entity_id -> attr -> datom list -> db * datom list
   ; refresh_db_indexes_with_added_datoms : db -> datom list -> db
   ; refresh_db_indexes_with_tx_data : db -> datom list -> db
+  ; ensure_db_index_accessibility : db -> db
   ; refresh_db_identity : db -> db
   ; tx_memo : tx_memo
   }

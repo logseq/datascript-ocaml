@@ -55,6 +55,7 @@ let force_ev_block block =
     block.cev_entities <- loaded.cev_entities;
     block.cev_values <- loaded.cev_values;
     block.cev_txs <- loaded.cev_txs;
+    block.cev_added <- loaded.cev_added;
     block.cev_load <- None
 
 let force_av_block block =
@@ -65,6 +66,7 @@ let force_av_block block =
     block.cav_values <- loaded.cav_values;
     block.cav_entities <- loaded.cav_entities;
     block.cav_txs <- loaded.cav_txs;
+    block.cav_added <- loaded.cav_added;
     block.cav_load <- None
 
 let ev_len block = block.cev_rows
@@ -118,19 +120,21 @@ let find_av_position block v e tx =
     (av_len block)
     (av_key block)
 
-let make_ev_block entities values txs =
+let make_ev_block entities values txs added =
   { cev_entities = entities
   ; cev_values = values
   ; cev_txs = txs
+  ; cev_added = added
   ; cev_rows = Array.length entities
   ; cev_load = None
   ; cev_storage_address = None
   }
 
-let make_av_block values entities txs =
+let make_av_block values entities txs added =
   { cav_values = values
   ; cav_entities = entities
   ; cav_txs = txs
+  ; cav_added = added
   ; cav_rows = Array.length values
   ; cav_load = None
   ; cav_storage_address = None
@@ -140,6 +144,7 @@ let lazy_ev_block rows address load =
   { cev_entities = [||]
   ; cev_values = [||]
   ; cev_txs = [||]
+  ; cev_added = [||]
   ; cev_rows = rows
   ; cev_load = Some load
   ; cev_storage_address = Some address
@@ -149,15 +154,16 @@ let lazy_av_block rows address load =
   { cav_values = [||]
   ; cav_entities = [||]
   ; cav_txs = [||]
+  ; cav_added = [||]
   ; cav_rows = rows
   ; cav_load = Some load
   ; cav_storage_address = Some address
   }
 
-let singleton_ev e v tx = make_ev_block [| e |] [| v |] [| tx |]
-let singleton_av v e tx = make_av_block [| v |] [| e |] [| tx |]
+let singleton_ev e v tx added = make_ev_block [| e |] [| v |] [| tx |] [| added |]
+let singleton_av v e tx added = make_av_block [| v |] [| e |] [| tx |] [| added |]
 
-let insert_ev_block block e v tx =
+let insert_ev_block block e v tx added =
   force_ev_block block;
   match find_ev_position block e v tx with
   | `Found _ -> block, false
@@ -166,9 +172,10 @@ let insert_ev_block block e v tx =
         (insert_array block.cev_entities position e)
         (insert_array block.cev_values position v)
         (insert_array block.cev_txs position tx)
+        (insert_array block.cev_added position added)
     , true )
 
-let insert_av_block block v e tx =
+let insert_av_block block v e tx added =
   force_av_block block;
   match find_av_position block v e tx with
   | `Found _ -> block, false
@@ -177,6 +184,7 @@ let insert_av_block block v e tx =
         (insert_array block.cav_values position v)
         (insert_array block.cav_entities position e)
         (insert_array block.cav_txs position tx)
+        (insert_array block.cav_added position added)
     , true )
 
 let remove_ev_block block e v tx =
@@ -188,6 +196,7 @@ let remove_ev_block block e v tx =
         (remove_array block.cev_entities position)
         (remove_array block.cev_values position)
         (remove_array block.cev_txs position)
+        (remove_array block.cev_added position)
     , true )
 
 let remove_av_block block v e tx =
@@ -199,6 +208,7 @@ let remove_av_block block v e tx =
         (remove_array block.cav_values position)
         (remove_array block.cav_entities position)
         (remove_array block.cav_txs position)
+        (remove_array block.cav_added position)
     , true )
 
 let first_ev_key block = ev_key block 0
@@ -240,11 +250,11 @@ let find_av_block_for_insert blocks v e tx =
     done;
     !result
 
-let insert_ev_blocks block_size blocks e v tx =
-  if Array.length blocks = 0 then [| singleton_ev e v tx |], true
+let insert_ev_blocks block_size blocks e v tx added =
+  if Array.length blocks = 0 then [| singleton_ev e v tx added |], true
   else
     let index = find_ev_block_for_insert blocks e v tx in
-    let block, inserted = insert_ev_block blocks.(index) e v tx in
+    let block, inserted = insert_ev_block blocks.(index) e v tx added in
     if not inserted then blocks, false
     else
       let len = ev_len block in
@@ -257,19 +267,21 @@ let insert_ev_blocks block_size blocks e v tx =
                (Array.sub block.cev_entities 0 left_len)
                (Array.sub block.cev_values 0 left_len)
                (Array.sub block.cev_txs 0 left_len)
+               (Array.sub block.cev_added 0 left_len)
            ; make_ev_block
                (Array.sub block.cev_entities left_len right_len)
                (Array.sub block.cev_values left_len right_len)
                (Array.sub block.cev_txs left_len right_len)
+               (Array.sub block.cev_added left_len right_len)
           |]
       in
       splice_array blocks index 1 pieces, true
 
-let insert_av_blocks block_size blocks v e tx =
-  if Array.length blocks = 0 then [| singleton_av v e tx |], true
+let insert_av_blocks block_size blocks v e tx added =
+  if Array.length blocks = 0 then [| singleton_av v e tx added |], true
   else
     let index = find_av_block_for_insert blocks v e tx in
-    let block, inserted = insert_av_block blocks.(index) v e tx in
+    let block, inserted = insert_av_block blocks.(index) v e tx added in
     if not inserted then blocks, false
     else
       let len = av_len block in
@@ -282,10 +294,12 @@ let insert_av_blocks block_size blocks v e tx =
                (Array.sub block.cav_values 0 left_len)
                (Array.sub block.cav_entities 0 left_len)
                (Array.sub block.cav_txs 0 left_len)
+               (Array.sub block.cav_added 0 left_len)
            ; make_av_block
                (Array.sub block.cav_values left_len right_len)
                (Array.sub block.cav_entities left_len right_len)
                (Array.sub block.cav_txs left_len right_len)
+               (Array.sub block.cav_added left_len right_len)
           |]
       in
       splice_array blocks index 1 pieces, true
@@ -323,14 +337,55 @@ let refresh_table table =
   ; ct_av_starts = Option.map av_starts table.ct_av_blocks
   }
 
+let table_av_row_count table =
+  match table.ct_av_blocks, table.ct_av_starts with
+  | Some blocks, Some starts when Array.length blocks > 0 ->
+    let last = Array.length blocks - 1 in
+    starts.(last) + av_len blocks.(last)
+  | Some _, Some _ -> 0
+  | _ -> invalid_arg "columnar table has no AV index"
+
+let datoms_of_ev_blocks attr blocks =
+  let acc = ref [] in
+  Array.iter
+    (fun block ->
+      force_ev_block block;
+      for row = ev_len block - 1 downto 0 do
+        acc :=
+          { e = block.cev_entities.(row)
+          ; a = attr
+          ; v = block.cev_values.(row)
+          ; tx = block.cev_txs.(row)
+          ; added = block.cev_added.(row)
+          }
+          :: !acc
+      done)
+    blocks;
+  Array.of_list !acc
+
+let av_blocks_from_ev_table table block_size =
+  let datoms = datoms_of_ev_blocks table.ct_attr table.ct_ev_blocks in
+  Array.sort (fun left right -> compare_av_key left.v left.e left.tx right.v right.e right.tx) datoms;
+  let rows = Array.length datoms in
+  Array.init ((rows + block_size - 1) / block_size) (fun block_index ->
+    let start = block_index * block_size in
+    let len = min block_size (rows - start) in
+    make_av_block
+      (Array.init len (fun index -> datoms.(start + index).v))
+      (Array.init len (fun index -> datoms.(start + index).e))
+      (Array.init len (fun index -> datoms.(start + index).tx))
+      (Array.init len (fun index -> datoms.(start + index).added)))
+
 let insert_table table avet_accessible block_size datom =
-  let ev_blocks, inserted = insert_ev_blocks block_size table.ct_ev_blocks datom.e datom.v datom.tx in
+  let ev_blocks, inserted = insert_ev_blocks block_size table.ct_ev_blocks datom.e datom.v datom.tx datom.added in
   if not inserted then table, false
   else
     let av_blocks =
       match table.ct_av_blocks, avet_accessible with
-      | Some blocks, _ -> fst (insert_av_blocks block_size blocks datom.v datom.e datom.tx)
-      | None, true -> fst (insert_av_blocks block_size [||] datom.v datom.e datom.tx)
+      | Some blocks, _ -> fst (insert_av_blocks block_size blocks datom.v datom.e datom.tx datom.added)
+      | None, true ->
+        let existing = av_blocks_from_ev_table table block_size in
+        fst (insert_av_blocks block_size existing datom.v datom.e datom.tx datom.added)
       | None, false -> [||]
     in
     let table =
@@ -380,6 +435,21 @@ let replace_table tables attr table =
   in
   loop [] tables
 
+let ensure_av_indexes avet_accessible store =
+  let changed = ref false in
+  let tables =
+    List.map
+      (fun (attr, table) ->
+        if avet_accessible attr && Option.is_none table.ct_av_blocks then begin
+          changed := true;
+          let av_blocks = av_blocks_from_ev_table table store.cs_block_size in
+          attr, refresh_table { table with ct_av_blocks = Some av_blocks }
+        end else
+          attr, table)
+      store.cs_tables
+  in
+  if !changed then { store with cs_tables = tables } else store
+
 let add_datom_to_store avet_accessible store datom =
   let table =
     match find_table_attr store.cs_tables datom.a with
@@ -425,7 +495,8 @@ let build_ev_blocks datoms block_size =
     make_ev_block
       (Array.init len (fun i -> datoms.(start + i).e))
       (Array.init len (fun i -> datoms.(start + i).v))
-      (Array.init len (fun i -> datoms.(start + i).tx)))
+      (Array.init len (fun i -> datoms.(start + i).tx))
+      (Array.init len (fun i -> datoms.(start + i).added)))
 
 let build_av_blocks datoms block_size =
   let rows = Array.length datoms in
@@ -435,7 +506,8 @@ let build_av_blocks datoms block_size =
     make_av_block
       (Array.init len (fun i -> datoms.(start + i).v))
       (Array.init len (fun i -> datoms.(start + i).e))
-      (Array.init len (fun i -> datoms.(start + i).tx)))
+      (Array.init len (fun i -> datoms.(start + i).tx))
+      (Array.init len (fun i -> datoms.(start + i).added)))
 
 let compare_datom_ev left right = compare_ev_key left.e left.v left.tx right.e right.v right.tx
 let compare_datom_av left right = compare_av_key left.v left.e left.tx right.v right.e right.tx
@@ -513,7 +585,7 @@ let ev_row attr block index =
   ; a = attr
   ; v = block.cev_values.(index)
   ; tx = block.cev_txs.(index)
-  ; added = true
+  ; added = block.cev_added.(index)
   }
 
 let av_row attr block index =
@@ -522,7 +594,7 @@ let av_row attr block index =
   ; a = attr
   ; v = block.cav_values.(index)
   ; tx = block.cav_txs.(index)
-  ; added = true
+  ; added = block.cav_added.(index)
   }
 
 let ev_rows_seq table =
@@ -837,7 +909,7 @@ let table_ev_row table row_index =
 let table_av_row table row_index =
   match table.ct_av_blocks, table.ct_av_starts with
   | Some blocks, Some starts ->
-    let block_index, offset = block_position starts table.ct_rows row_index in
+    let block_index, offset = block_position starts (table_av_row_count table) row_index in
     av_row table.ct_attr blocks.(block_index) offset
   | _ -> invalid_arg "columnar table has no AV index"
 
@@ -850,7 +922,7 @@ let ev_entity_at table row_index =
 let av_value_at table row_index =
   match table.ct_av_blocks, table.ct_av_starts with
   | Some blocks, Some starts ->
-    let block_index, offset = block_position starts table.ct_rows row_index in
+    let block_index, offset = block_position starts (table_av_row_count table) row_index in
     let block = blocks.(block_index) in
     force_av_block block;
     block.cav_values.(offset)
@@ -867,10 +939,11 @@ let table_ev_entity_seq table entity_id =
 let table_av_value_seq table value =
   if table.ct_rows = 0 || Option.is_none table.ct_av_blocks then Seq.empty
   else
+    let row_count = table_av_row_count table in
     let compare_at index value = Util.compare_value (av_value_at table index) value in
     let lower =
       let low = ref 0 in
-      let high = ref table.ct_rows in
+      let high = ref row_count in
       while !low < !high do
         let middle = (!low + !high) / 2 in
         if compare_at middle value < 0 then low := middle + 1 else high := middle
@@ -879,7 +952,7 @@ let table_av_value_seq table value =
     in
     let upper =
       let low = ref 0 in
-      let high = ref table.ct_rows in
+      let high = ref row_count in
       while !low < !high do
         let middle = (!low + !high) / 2 in
         if compare_at middle value <= 0 then low := middle + 1 else high := middle
@@ -981,8 +1054,9 @@ let table_ev_rows_from table row_index =
 let av_row_at table row_index = table_av_row table row_index
 
 let table_av_rows_from table row_index =
+  let row_count = table_av_row_count table in
   let rec row_seq index () =
-    if index >= table.ct_rows then Seq.Nil else Seq.Cons (av_row_at table index, row_seq (index + 1))
+    if index >= row_count then Seq.Nil else Seq.Cons (av_row_at table index, row_seq (index + 1))
   in
   row_seq row_index
 
@@ -1049,7 +1123,7 @@ let seek_avet index e a v tx =
           if attr_cmp > 0 then av_rows_seq table
           else if Option.is_some table.ct_av_blocks then
             let first =
-              lower_row_position table.ct_rows (table_av_row table) (fun row ->
+              lower_row_position (table_av_row_count table) (table_av_row table) (fun row ->
                 compare_av_row_avet table.ct_attr row e a v tx)
             in
             table_av_rows_from table first
@@ -1129,14 +1203,14 @@ let rseek_avet index e a v tx =
       if attr_cmp > 0 then tables_seq rest ()
       else
         let rows =
-          if attr_cmp < 0 then table_rev_av_rows_from table (table.ct_rows - 1)
-          else if Option.is_some table.ct_av_blocks then
+          if Option.is_none table.ct_av_blocks then Seq.empty
+          else if attr_cmp < 0 then table_rev_av_rows_from table (table_av_row_count table - 1)
+          else
             let count =
-              upper_row_count table.ct_rows (table_av_row table) (fun row ->
+              upper_row_count (table_av_row_count table) (table_av_row table) (fun row ->
                 compare_av_row_avet table.ct_attr row e a v tx)
             in
             table_rev_av_rows_from table (count - 1)
-          else Seq.empty
         in
         Seq.append rows (tables_seq rest) ()
   in
@@ -1219,16 +1293,29 @@ let scan_prefix ?e ?a ?v ?tx index =
     && (match tx with Some expected -> datom.tx = expected | None -> true))
 
 let scan_avet_range index attr start stop =
-  let base =
-    match find_table_attr index.ci_store.cs_tables attr with
-    | None -> Seq.empty
-    | Some table -> av_rows_seq table
-  in
-  base
-  |> Seq.filter (fun datom ->
-    String.equal datom.a attr
-    && (match start with Some lower -> Util.compare_value datom.v lower >= 0 | None -> true)
-    && (match stop with Some upper -> Util.compare_value datom.v upper <= 0 | None -> true))
+  match find_table_attr index.ci_store.cs_tables attr with
+  | None -> Seq.empty
+  | Some table when Option.is_none table.ct_av_blocks -> Seq.empty
+  | Some table ->
+    let row_count = table_av_row_count table in
+    let lower_row =
+      match start with
+      | None -> 0
+      | Some lower ->
+        lower_row_position row_count (table_av_row table) (fun row ->
+          Util.compare_value row.v lower)
+    in
+    let upper_row =
+      match stop with
+      | None -> row_count
+      | Some upper ->
+        upper_row_count row_count (table_av_row table) (fun row ->
+          Util.compare_value row.v upper)
+    in
+    let rec rows index () =
+      if index >= upper_row then Seq.Nil else Seq.Cons (table_av_row table index, rows (index + 1))
+    in
+    rows lower_row
 
 let add_datom index datom =
   let existing_has_av =

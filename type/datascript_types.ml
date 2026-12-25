@@ -83,6 +83,7 @@ type columnar_ev_block =
   { mutable cev_entities : entity_id array
   ; mutable cev_values : value array
   ; mutable cev_txs : tx array
+  ; mutable cev_added : bool array
   ; cev_rows : int
   ; mutable cev_load : (unit -> columnar_ev_block) option
   ; cev_storage_address : string option
@@ -92,6 +93,7 @@ type columnar_av_block =
   { mutable cav_values : value array
   ; mutable cav_entities : entity_id array
   ; mutable cav_txs : tx array
+  ; mutable cav_added : bool array
   ; cav_rows : int
   ; mutable cav_load : (unit -> columnar_av_block) option
   ; cav_storage_address : string option

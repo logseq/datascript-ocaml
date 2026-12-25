@@ -279,6 +279,9 @@ let int_array_to_transit values =
 let value_array_to_transit values =
   Transit.Array (List.map value_to_transit (Array.to_list values))
 
+let bool_array_to_transit values =
+  Transit.Array (List.map (fun value -> Transit.Bool value) (Array.to_list values))
+
 let address_array_to_transit values =
   Transit.Array (List.map (fun value -> Transit.String value) (Array.to_list values))
 
@@ -482,6 +485,21 @@ let value_array_of_transit label = function
       Array.of_list (List.map value_of_transit values)
   | _ -> invalid_arg (label ^ " must be a Transit array")
 
+let bool_array_of_transit label = function
+  | Transit.Array values | Transit.List values ->
+      Array.of_list
+        (List.map
+           (function
+             | Transit.Bool value -> value
+             | _ -> invalid_arg (label ^ " entries must be Transit booleans"))
+           values)
+  | _ -> invalid_arg (label ^ " must be a Transit array")
+
+let added_array_of_transit entries rows =
+  match lookup_transit_key "added" entries with
+  | Some value -> bool_array_of_transit "columnar added flags" value
+  | None -> Array.make rows true
+
 let address_array_of_transit label = function
   | Transit.Array values | Transit.List values ->
       Array.of_list
@@ -504,6 +522,7 @@ let columnar_ev_block_of_transit entries =
    { cev_entities = entities
    ; cev_values = value_array_of_transit "columnar EV values" (require_transit_key "values" entries)
    ; cev_txs = int_array_of_transit "columnar EV txs" (require_transit_key "txs" entries)
+   ; cev_added = added_array_of_transit entries (Array.length entities)
    ; cev_rows = Array.length entities
    ; cev_load = None
    ; cev_storage_address = None
@@ -514,6 +533,7 @@ let columnar_av_block_of_transit entries =
    { cav_entities = entities
    ; cav_values = value_array_of_transit "columnar AV values" (require_transit_key "values" entries)
    ; cav_txs = int_array_of_transit "columnar AV txs" (require_transit_key "txs" entries)
+   ; cav_added = added_array_of_transit entries (Array.length entities)
    ; cav_rows = Array.length entities
    ; cav_load = None
    ; cav_storage_address = None
@@ -589,6 +609,22 @@ let payload_of_content ?addresses content =
 
 let create_kvs_table db_path =
   exec_sql db_path (kvs_schema ^ ";")
+
+let restore_payload_at_address ?(read_only = false) db_path address =
+  let addr = sqlite_addr_of_storage_address address in
+  let sql = Printf.sprintf "select content, addresses from kvs where addr = %d limit 1;" addr in
+  match
+    select_map ~read_only db_path sql (fun stmt ->
+      let content = Sqlite3.column_text stmt 0 in
+      let addresses =
+        match Sqlite3.column stmt 1 with
+        | Sqlite3.Data.NULL -> None
+        | _ -> Some (Sqlite3.column_text stmt 1)
+      in
+      content, addresses)
+  with
+  | [] -> None
+  | (content, addresses) :: _ -> payload_of_content ?addresses content
 
 let select_single_int ?(read_only = false) db_path sql =
   match select_map ~read_only db_path sql (fun stmt -> Sqlite3.column_int stmt 0) with
@@ -1338,18 +1374,44 @@ let parse_logseq_query_with_schema ?(read_only = false) db_path query_string =
   in
   schema, return, return_map, query
 
+let logseq_graph_has_columnar_storage ?(read_only = false) db_path =
+  try
+    match Transit.of_string (logseq_root_content ~read_only db_path) with
+    | Transit.Map entries -> Option.is_some (lookup_transit_key "tables" entries)
+    | _ -> false
+  with
+  | Transit.Decode_error _ | Yojson.Json_error _ | Invalid_argument _ -> false
+
 let query_logseq_graph ?(read_only = false) ?inputs db_path query_string =
   let schema, _, _, query = parse_logseq_query_with_schema ~read_only db_path query_string in
-  let has_rules_input =
-    match inputs with
-    | Some inputs -> List.exists (function Arg_rules _ -> true | _ -> false) inputs
-    | None -> false
-  in
-  let graph_datoms =
-    datoms_of_logseq_graph_for_attrs ~read_only db_path (if has_rules_input then [] else query_attrs query)
-  in
-  let db = init_db ~schema graph_datoms in
-  q_return_map_string ?inputs db query_string
+  if logseq_graph_has_columnar_storage ~read_only db_path then
+    let read_storage =
+      { storage_store = (fun _ -> invalid_arg "cannot write through a read-only graph query")
+      ; storage_restore = restore_payload_at_address ~read_only db_path
+      ; storage_list_addresses =
+          (fun () ->
+            select_map
+              ~read_only
+              db_path
+              "select addr from kvs order by addr;"
+              (fun stmt -> storage_address_of_sqlite_addr (Sqlite3.column_int stmt 0)))
+      ; storage_delete = (fun _ -> invalid_arg "cannot delete through a read-only graph query")
+      }
+    in
+    (match Datascript.restore read_storage with
+     | Some db -> q_return_map_string ?inputs db query_string
+     | None -> invalid_arg "columnar Logseq graph has no restorable root metadata")
+  else
+    let has_rules_input =
+      match inputs with
+      | Some inputs -> List.exists (function Arg_rules _ -> true | _ -> false) inputs
+      | None -> false
+    in
+    let graph_datoms =
+      datoms_of_logseq_graph_for_attrs ~read_only db_path (if has_rules_input then [] else query_attrs query)
+    in
+    let db = init_db ~schema graph_datoms in
+    q_return_map_string ?inputs db query_string
 
 let delete_sql addresses =
   match addresses with
@@ -1386,22 +1448,7 @@ let storage db_path =
        One transaction costs one commit's worth of syncs. *)
     if sql <> "" then exec_sql db_path ("begin immediate;" ^ sql ^ "commit;")
   in
-  let restore address =
-    let addr = sqlite_addr_of_storage_address address in
-    let sql = Printf.sprintf "select content, addresses from kvs where addr = %d limit 1;" addr in
-    match
-      select_map db_path sql (fun stmt ->
-        let content = Sqlite3.column_text stmt 0 in
-        let addresses =
-          match Sqlite3.column stmt 1 with
-          | Sqlite3.Data.NULL -> None
-          | _ -> Some (Sqlite3.column_text stmt 1)
-        in
-        content, addresses)
-    with
-    | [] -> None
-    | (content, addresses) :: _ -> payload_of_content ?addresses content
-  in
+  let restore address = restore_payload_at_address db_path address in
   let list_addresses () =
     select_map
       db_path

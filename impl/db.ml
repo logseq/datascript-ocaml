@@ -172,10 +172,18 @@ let add_datoms_to_columnar_store schema datoms store =
     store
     datoms
 
+let ensure_index_accessibility db =
+  let store =
+    CStore.ensure_av_indexes
+      (Schema.schema_attr_is_avet_accessible db.schema)
+      db.eavt_index.ci_store
+  in
+  with_index_store db store
+
 let refresh_indexes_with_added_datoms db added_datoms =
   let max_datom_e = List.fold_left (fun max_e d -> max max_e d.e) db.max_datom_e added_datoms in
   let store = add_datoms_to_columnar_store db.schema added_datoms db.eavt_index.ci_store in
-  { (with_index_store db store) with
+  { (ensure_index_accessibility (with_index_store db store)) with
     duplicate_datoms = db.duplicate_datoms
   ; duplicate_aevt_datoms = db.duplicate_aevt_datoms
   ; duplicate_avet_datoms = db.duplicate_avet_datoms
@@ -284,7 +292,10 @@ let refresh_indexes_with_tx_data db tx_data =
       tx_data
   in
   let db = remove_facts_from_duplicate_tables db removed_actives in
-  invalidate_attr_tables db
+  let schema_may_have_changed =
+    List.exists (fun datom -> List.mem datom.a Schema.schema_fields) tx_data
+  in
+  invalidate_attr_tables (if schema_may_have_changed then ensure_index_accessibility db else db)
 
 let with_datoms db datoms =
   set_indexes_from_datoms db datoms
