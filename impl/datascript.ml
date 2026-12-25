@@ -1051,12 +1051,11 @@ let search_attr_value db attr value =
     Db_access_impl.search_datoms db Aevt ~a:attr ()
     |> Seq.filter (fun datom -> values_compare_equal_fast datom.v value)
 
-(* Bounded entity slices must stream: direct PSet.slice materializes the
-   whole slice before returning a sequence, which dominates hostile wide-entity
-   render traffic on storage-backed indexes. Whole-entity reads go through the
-   datoms accessor so repeated scans can reuse its per-db memo; attr lookups
-   keep the narrower direct path below when duplicate/filter handling does not
-   apply. *)
+(* Entity lookups skip the full datoms accessor (arg resolution, duplicate
+   merge, filter_pred) when none of it applies, but still stream the bounded
+   slice. Direct PSet.slice materializes the whole entity slice before
+   returning a sequence, which dominates hostile wide-entity render traffic on
+   storage-backed indexes. *)
 let entity_index_datoms_seq db entity_id =
   let bound = datom ~e:entity_id ~a:"" ~v:Nil () in
   let cmp left right = compare left.e right.e in
@@ -1072,7 +1071,9 @@ let entity_attr_index_datoms_seq db entity_id attr =
   PSet.slice_seq ~from_:bound ~to_:bound ~cmp db.eavt_index |> PSet.to_seq
 
 let entity_eavt_seq db entity_id =
-  datoms db Eavt ~e:entity_id ()
+  match db.duplicate_datoms, db.filter_pred with
+  | [], None -> entity_index_datoms_seq db entity_id
+  | _ -> datoms db Eavt ~e:entity_id ()
 
 let entity_attr_eavt_seq db entity_id attr =
   match db.duplicate_datoms, db.filter_pred with
