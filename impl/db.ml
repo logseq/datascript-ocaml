@@ -544,7 +544,10 @@ let apply_filter_pred db seq =
   | None -> seq
   | Some pred -> Seq.filter pred seq
 
-let matches maybe expected = Option.fold ~none:true ~some:(fun actual -> actual = expected) maybe
+let matches maybe expected =
+  match maybe with
+  | None -> true
+  | Some actual -> actual = expected
 
 let values_compare_equal context actual expected =
   match actual, expected with
@@ -569,7 +572,9 @@ let values_compare_equal context actual expected =
   | _ -> context.compare_value actual expected = 0
 
 let matches_value context maybe expected =
-  Option.fold ~none:true ~some:(fun actual -> values_compare_equal context actual expected) maybe
+  match maybe with
+  | None -> true
+  | Some actual -> values_compare_equal context actual expected
 
 type bound_fields =
   { bound_e : bool
