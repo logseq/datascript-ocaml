@@ -395,8 +395,12 @@ let join_namespaced_attr namespace name =
   | Some namespace -> namespace ^ "/" ^ name
 
 let is_reverse_ref attr =
-  let _, name = split_namespaced_attr attr in
-  String.length name > 0 && name.[0] = '_'
+  let name_start =
+    match String.index_opt attr '/' with
+    | None -> 0
+    | Some index -> index + 1
+  in
+  String.length attr > name_start && attr.[name_start] = '_'
 
 let reverse_ref attr =
   let namespace, name = split_namespaced_attr attr in
