@@ -16629,6 +16629,9 @@ let test_filter_limits_read_apis () =
     "filtered datoms only include matching datoms"
     [ 1, "active", Bool true; 1, "name", String "Ivan" ]
     (datoms filtered Eavt ());
+  assert_raises_invalid_arg
+    "serializable rejects filtered dbs like upstream"
+    (fun () -> ignore (serializable filtered));
   (match entity filtered (Entity_id 2) with
    | None -> ()
    | Some _ -> failwith "filtered entity should hide filtered-out datoms");
