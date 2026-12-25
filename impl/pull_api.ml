@@ -174,7 +174,7 @@ let tx_value_of_attr_values context db attr values =
          rest)
 
 let forward_entity context db entity_id attrs =
-  let datoms = context.datoms_by_entity db entity_id in
+  let datoms = Query_timeout.scan (context.datoms_by_entity db entity_id) in
   match Seq.uncons datoms with
   | None -> None
   | Some (first, rest) ->
