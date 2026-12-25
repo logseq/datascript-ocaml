@@ -12,23 +12,23 @@ storage GC.
 
 At 20,000 entities / 100,000 facts, the full implementation shows:
 
-- in-memory build is about **1.32x faster** than the PSS baseline;
-- exact query latency is about **1.21x faster**;
-- AEVT first-row probes are about **12.2x faster**;
-- SQLite snapshot writes are about **3.07x faster**;
+- in-memory build is about **1.25x faster** than the PSS baseline;
+- exact query latency is about **1.12x faster**;
+- AEVT first-row probes are about **13.0x faster**;
+- SQLite snapshot writes are about **2.92x faster**;
 - SQLite snapshots are about **3.06x smaller**;
-- restoring and scanning the complete EAVT index is about **3.43x faster**;
+- restoring and scanning the complete EAVT index is about **3.57x faster**;
 - storage-backed connection files are about **2.73x smaller**.
 
 Incremental transactions are close to the PSS baseline but still slower in
-this benchmark (about **1.37x**, median). The tradeoff is discussed below.
+this benchmark (about **1.59x**, median). The tradeoff is discussed below.
 
 ## Implementation design
 
 The canonical fact table is vertically partitioned by attribute:
 
 - each attribute has an EV table ordered by `(entity, value, tx)`;
-- rows are stored in immutable columnar blocks of up to 256 rows;
+- rows are stored as entity/value/tx/added columns in immutable blocks of up to 256 rows;
 - AVET-accessible attributes also have reverse AV blocks ordered by
   `(value, entity, tx)`;
 - EAVT order is produced by merging the per-attribute EV streams;
@@ -81,16 +81,16 @@ machine and are directional rather than cross-machine guarantees.
 
 | Operation | PSS baseline | Columnar EV | PSS / columnar |
 | --- | ---: | ---: | ---: |
-| Build in memory | 235.705 ms | 178.700 ms | **1.32x faster** |
-| EAVT entity first-row probe | 0.168 us | 0.084 us | **2.00x faster** |
-| AEVT attr first-row probe | 1.095 us | 0.090 us | **12.17x faster** |
-| AVET exact lookup scan | 0.277 us | 0.246 us | **1.13x faster** |
-| Exact Datalog query | 1.826 us | 1.503 us | **1.21x faster** |
-| 500 incremental transactions | 8.511 ms | 11.664 ms | 0.73x (**1.37x slower**) |
-| Store SQLite snapshot | 430.314 ms | 140.360 ms | **3.07x faster** |
-| Lazy SQLite restore open | 0.392 ms | 0.618 ms | 0.63x (**1.58x slower**) |
-| Restore then scan all EAVT rows | 299.335 ms | 87.026 ms | **3.44x faster** |
-| 200 storage-backed conn transactions | 348.888 ms | 327.266 ms | **1.07x faster** |
+| Build in memory | 235.705 ms | 189.105 ms | **1.25x faster** |
+| EAVT entity first-row probe | 0.168 us | 0.086 us | **1.95x faster** |
+| AEVT attr first-row probe | 1.095 us | 0.084 us | **13.04x faster** |
+| AVET exact lookup scan | 0.277 us | 0.276 us | **1.00x faster** |
+| Exact Datalog query | 1.826 us | 1.625 us | **1.12x faster** |
+| 500 incremental transactions | 8.511 ms | 13.506 ms | 0.63x (**1.59x slower**) |
+| Store SQLite snapshot | 430.314 ms | 147.532 ms | **2.92x faster** |
+| Lazy SQLite restore open | 0.392 ms | 0.611 ms | 0.64x (**1.56x slower**) |
+| Restore then scan all EAVT rows | 299.335 ms | 83.957 ms | **3.57x faster** |
+| 200 storage-backed conn transactions | 348.888 ms | 266.466 ms | **1.31x faster** |
 
 The lazy-open row measures only root/tail loading. Columnar restore is slightly
 slower there because the root contains per-table block metadata, but both are
@@ -122,11 +122,11 @@ facts:
 
 | Policy | PSS time | Columnar time | PSS file | Columnar file |
 | --- | ---: | ---: | ---: | ---: |
-| Existing tail + compaction | 348.888 ms | 327.266 ms | 23,486,464 B | 8,593,408 B |
-| No tail, store every transaction | 1,480.746 ms | 667.901 ms | 31,019,008 B | 16,928,768 B |
+| Existing tail + compaction | 348.888 ms | 266.466 ms | 23,486,464 B | 8,593,408 B |
+| No tail, store every transaction | 1,480.746 ms | 637.157 ms | 31,019,008 B | 16,928,768 B |
 
 For the columnar implementation, removing the tail made this workload about
-**2.04x slower** and produced a **1.97x larger** file. Structural sharing makes
+**2.39x slower** and produced a **1.97x larger** file. Structural sharing makes
 direct snapshot writes possible, but it does not eliminate the cost of writing
 replaced block generations. The tail batches those generations before they are
 persisted. A future write-behind buffer could serve the same purpose, but it

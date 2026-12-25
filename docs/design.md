@@ -26,7 +26,7 @@ it no longer uses `persistent_sorted_set` for the production representation.
 Instead, one columnar store holds the canonical fact table:
 
 - each attribute has an EV table ordered by `(entity, value, tx)`;
-- rows are stored in immutable blocks of up to 256 rows;
+- rows are stored as entity/value/tx/added columns in immutable blocks of up to 256 rows;
 - AVET-accessible attributes also have reverse AV blocks ordered by
   `(value, entity, tx)`;
 - `EAVT`, `AEVT`, and `AVET` index values are lightweight ordered views over
@@ -120,7 +120,7 @@ SQLite persistence stores the columnar layout directly:
 - address `0` stores root metadata: schema, max tx/eid, duplicate datoms,
   block size, and per-attribute table metadata;
 - table metadata contains block addresses and row counts;
-- EV and AV blocks are independent payloads;
+- EV and AV blocks are independent payloads and preserve the source datom added flag;
 - address `1` stores the transaction tail.
 
 Unchanged blocks keep their addresses and are not rewritten by later stores.
