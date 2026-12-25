@@ -318,6 +318,16 @@ let schema_from_transaction_datoms
       datoms
   =
   folded_datoms := !folded_datoms + List.length datoms;
+  let no_schema_inputs =
+    datoms = [] && removed_attrs = [] && removed_fields = []
+    && (match removed_field_attrs with None | Some [] -> true | Some _ -> false)
+  in
+  if no_schema_inputs then
+    (* Ordinary transactions carry no schema datoms. Returning the immutable
+       assoc list unchanged preserves physical schema identity, so the
+       memoized attr lookup does not rebuild its table once per transaction. *)
+    (if validate then validate_schema current else current)
+  else
   let schema =
     (* Re-derive only attrs whose entities carry schema-field datoms in
        this tx (or had fields retracted); upstream update-schema merges
