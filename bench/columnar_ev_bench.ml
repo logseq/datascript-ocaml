@@ -3,7 +3,8 @@ open Datascript
 (* Experimental columnar EV storage benchmark.
    This is a storage prototype, not a feature-complete DataScript replacement:
    one EV table per attribute, entity-ordered blocks, typed value columns, and
-   optional persistent reverse indexes. *)
+   optional persistent reverse indexes. The datascript-engine measurements use
+   the current in-tree engine; they are not a PSS baseline. *)
 
 type scalar =
   | SInt of int
@@ -984,7 +985,7 @@ let bench_repeated_batch label samples iterations f =
 
 let expect_equal label left right =
   if left <> right then
-    failwith (Printf.sprintf "%s mismatch: pss=%d columnar=%d" label left right)
+    failwith (Printf.sprintf "%s mismatch: engine=%d columnar=%d" label left right)
 
 let seq_count seq = Seq.fold_left (fun count _ -> count + 1) 0 seq
 
@@ -1025,86 +1026,86 @@ let run_size size =
   Printf.printf "size\t%d\n%!" size;
   let tx = block_tx size in
   let ds_db =
-    time_once "pss-memory-build" (fun () -> db_with tx (empty_db ~schema:datascript_schema ()))
+    time_once "engine-memory-build" (fun () -> db_with tx (empty_db ~schema:datascript_schema ()))
   in
   let col_db =
     time_once "columnar-memory-build" (fun () -> stage_columnar_tx columnar_schema tx)
   in
-  Printf.printf "pss-datoms\t%d\n%!" (seq_count (datoms ds_db Eavt ()));
+  Printf.printf "engine-datoms\t%d\n%!" (seq_count (datoms ds_db Eavt ()));
   Printf.printf "columnar-rows\t%d\n%!" (columnar_row_count col_db);
 
   let ds_db =
-    time_once "pss-add-one" (fun () -> db_with (add_block_tx "block-new" (Float.of_int (size + 1))) ds_db)
+    time_once "engine-add-one" (fun () -> db_with (add_block_tx "block-new" (Float.of_int (size + 1))) ds_db)
   in
   let col_db =
     time_once "columnar-add-one" (fun () -> columnar_apply_tx columnar_schema col_db (add_block_tx "block-new" (Float.of_int (size + 1))))
   in
   let update_id = if size > 0 then "block-00001" else "block-new" in
   let ds_db =
-    time_once "pss-update-one" (fun () -> db_with (update_content_tx update_id "Edited") ds_db)
+    time_once "engine-update-one" (fun () -> db_with (update_content_tx update_id "Edited") ds_db)
   in
   let col_db =
     time_once "columnar-update-one" (fun () -> columnar_apply_tx columnar_schema col_db (update_content_tx update_id "Edited"))
   in
 
   let threshold = Float.of_int (size / 2) in
-  let order_count_pss = datascript_count_order ds_db threshold in
+  let order_count_engine = datascript_count_order ds_db threshold in
   let order_count_col = count_float_where (List.assoc "block/order" col_db.tables) threshold in
-  expect_equal "order scan count" order_count_pss order_count_col;
-  let exact_count_pss = datascript_exact_count ds_db "block-00042" in
+  expect_equal "order scan count" order_count_engine order_count_col;
+  let exact_count_engine = datascript_exact_count ds_db "block-00042" in
   let exact_count_col = List.length (table_exact_ids (List.assoc "block/id" col_db.tables) (SString "block-00042")) in
-  expect_equal "exact id count" exact_count_pss exact_count_col;
-  let prefix_count_pss = datascript_count_prefix ds_db "Block 007" in
+  expect_equal "exact id count" exact_count_engine exact_count_col;
+  let prefix_count_engine = datascript_count_prefix ds_db "Block 007" in
   let prefix_count_col = count_string_prefix (List.assoc "block/content" col_db.tables) "Block 007" in
-  expect_equal "content prefix count" prefix_count_pss prefix_count_col;
+  expect_equal "content prefix count" prefix_count_engine prefix_count_col;
   let pull_e = max 1 (size / 2) in
   expect_equal "pull width" (datascript_pull_width ds_db pull_e) (List.length (columnar_pull col_db pull_e));
-  bench_repeated_batch "pss-scan-order-count" 7 20 (fun () -> consume (datascript_count_order ds_db threshold));
+  bench_repeated_batch "engine-scan-order-count" 7 20 (fun () -> consume (datascript_count_order ds_db threshold));
   bench_repeated_batch "columnar-scan-order-count" 7 20 (fun () ->
       consume (count_float_where (List.assoc "block/order" col_db.tables) threshold));
-  bench_repeated_batch "pss-exact-id" 7 1000 (fun () -> consume (datascript_exact_count ds_db "block-00042"));
+  bench_repeated_batch "engine-exact-id" 7 1000 (fun () -> consume (datascript_exact_count ds_db "block-00042"));
   bench_repeated_batch "columnar-exact-id" 7 1000 (fun () ->
       consume (List.length (table_exact_ids (List.assoc "block/id" col_db.tables) (SString "block-00042"))));
-  bench_repeated_batch "pss-prefix-content" 7 20 (fun () -> consume (datascript_count_prefix ds_db "Block 007"));
+  bench_repeated_batch "engine-prefix-content" 7 20 (fun () -> consume (datascript_count_prefix ds_db "Block 007"));
   bench_repeated_batch "columnar-prefix-content" 7 20 (fun () ->
       consume (count_string_prefix (List.assoc "block/content" col_db.tables) "Block 007"));
-  bench_repeated_batch "pss-pull-entity" 7 1000 (fun () -> consume (datascript_pull_width ds_db pull_e));
+  bench_repeated_batch "engine-pull-entity" 7 1000 (fun () -> consume (datascript_pull_width ds_db pull_e));
   bench_repeated_batch "columnar-pull-entity" 7 1000 (fun () -> consume (List.length (columnar_pull col_db pull_e)));
 
-  let pss_path = Filename.concat (Filename.get_temp_dir_name ()) (Printf.sprintf "columnar-pss-%d-%d.sqlite3" (Unix.getpid ()) size) in
+  let engine_path = Filename.concat (Filename.get_temp_dir_name ()) (Printf.sprintf "columnar-engine-%d-%d.sqlite3" (Unix.getpid ()) size) in
   let col_path = Filename.concat (Filename.get_temp_dir_name ()) (Printf.sprintf "columnar-ev-%d-%d.sqlite3" (Unix.getpid ()) size) in
   let lmdb_dir = Filename.concat (Filename.get_temp_dir_name ()) (Printf.sprintf "columnar-ev-%d-%d-lmdb" (Unix.getpid ()) size) in
-  remove_if_exists pss_path;
+  remove_if_exists engine_path;
   remove_if_exists col_path;
   remove_tree lmdb_dir;
-  let session = Datascript_sqlite.open_session pss_path in
+  let session = Datascript_sqlite.open_session engine_path in
   Fun.protect
     ~finally:(fun () ->
       Datascript_sqlite.close session;
-      remove_if_exists pss_path;
+      remove_if_exists engine_path;
       remove_if_exists col_path;
       remove_tree lmdb_dir)
     (fun () ->
       let storage = Datascript_sqlite.storage session in
-      let stored_ds = time_once "pss-sqlite-store" (fun () -> store ~storage ds_db) in
+      let stored_ds = time_once "engine-sqlite-store" (fun () -> store ~storage ds_db) in
       ignore stored_ds;
-      Printf.printf "pss-sqlite-kvs-rows\t%d\n%!" (sqlite_count_kvs pss_path);
-      Printf.printf "pss-sqlite-file-bytes\t%d\n%!" (file_size pss_path);
+      Printf.printf "engine-sqlite-kvs-rows\t%d\n%!" (sqlite_count_kvs engine_path);
+      Printf.printf "engine-sqlite-file-bytes\t%d\n%!" (file_size engine_path);
       time_once "columnar-sqlite-store" (fun () -> columnar_sqlite_save col_db col_path);
       Printf.printf "columnar-sqlite-block-rows\t%d\n%!" (sqlite_count_columnar_blocks col_path);
       Printf.printf "columnar-sqlite-file-bytes\t%d\n%!" (file_size col_path);
-      let pss_restored_rows =
-        time_once "pss-sqlite-restore" (fun () ->
+      let engine_restored_rows =
+        time_once "engine-sqlite-restore" (fun () ->
             match restore storage with
             | Some restored -> consume (seq_count (datoms restored Eavt ()))
-            | None -> failwith "pss restore failed")
+            | None -> failwith "engine restore failed")
       in
       let columnar_restored_rows =
         time_once "columnar-sqlite-restore" (fun () ->
             let restored = columnar_sqlite_restore col_path in
             consume (columnar_row_count restored))
       in
-      expect_equal "restored row count" pss_restored_rows columnar_restored_rows;
+      expect_equal "restored row count" engine_restored_rows columnar_restored_rows;
       time_once "columnar-lmdb-store" (fun () -> columnar_lmdb_save col_db lmdb_dir);
       Printf.printf "columnar-lmdb-kv-rows\t%d\n%!" (lmdb_key_value_count col_db);
       Printf.printf "columnar-lmdb-file-bytes\t%d\n%!" (file_size (columnar_lmdb_file lmdb_dir));
@@ -1113,7 +1114,7 @@ let run_size size =
             let restored = columnar_lmdb_restore lmdb_dir in
             consume (columnar_row_count restored))
       in
-      expect_equal "LMDB restored row count" pss_restored_rows lmdb_restored_rows)
+      expect_equal "LMDB restored row count" engine_restored_rows lmdb_restored_rows)
 
 let parse_sizes () =
   let rec loop sizes = function
