@@ -829,7 +829,12 @@ let exact_prefix_datoms context db index e a v tx =
            | [] -> Some (stored_slice ())
            | _ ->
              let indexed = stored_slice () in
-             let duplicates = duplicate_prefix_datoms db index e a |> exact_sorted_slice cmp bound in
+             let duplicates = duplicate_prefix_datoms db index e a in
+             let duplicates =
+               match index, v with
+               | Eavt, Some _ -> List.filter (fun datom -> cmp datom bound = 0) duplicates
+               | _ -> exact_sorted_slice cmp bound duplicates
+             in
              Some (merge_sorted_datom_seqs (Util.compare_datom index) indexed (List.to_seq duplicates)))))
 
 let exact_prefix_datoms_list context db index e a v tx =

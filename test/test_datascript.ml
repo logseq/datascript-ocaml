@@ -437,7 +437,11 @@ let test_find_datom_exact_value_with_mixed_numeric_ordering () =
       let instant = at 1 (Instant 5L) and text = at 2 (String "at") in
       List.iter
         (fun rows -> check (init_db rows) instant (wrap (Int64 5L)))
-        [ [ instant; text ]; [ text; instant ] ])
+        [ [ instant; text ]; [ text; instant ] ];
+      let repeated = init_db [ text; text; instant; instant ] in
+      assert_bool "exact range should include duplicate timestamps"
+        (datoms repeated Eavt ~e:1 ~a:"at" ~v:(wrap (Int64 5L)) ()
+         = [ instant; instant ]))
     [ Fun.id; (fun v -> Vector [ v ]) ];
   (* Numeric inserts can move the binary search midpoint past an earlier string. *)
   let db =
