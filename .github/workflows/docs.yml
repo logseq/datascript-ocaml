@@ -67,21 +67,21 @@ jobs:
             echo "restored=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Install opam binary
-        if: steps.opam-env.outputs.restored == 'true'
-        run: |
-          mkdir -p ~/.local/bin
-          curl -fsSL https://github.com/ocaml/opam/releases/download/2.6.1/opam-2.6.1-x86_64-linux -o ~/.local/bin/opam
-          chmod +x ~/.local/bin/opam
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          eval "$(opam env)"
-          opam --version && ocaml -version
-
       - name: Set up OCaml
         if: steps.opam-env.outputs.restored != 'true'
         uses: ocaml/setup-ocaml@v3
         with:
           ocaml-compiler: "5.5.2"
+
+      - name: Install opam binary
+        run: |
+          mkdir -p ~/.local/bin
+          curl -fsSL https://github.com/ocaml/opam/releases/download/2.6.1/opam-2.6.1-x86_64-linux -o ~/.local/bin/opam
+          chmod +x ~/.local/bin/opam
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:$PATH"
+          eval "$(opam env)"
+          opam --version && ocaml -version
 
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev pkg-config
