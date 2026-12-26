@@ -21,26 +21,8 @@ let tx_value_of_attr_values context db attr values =
   | One, [] -> Many_values []
   | One, values -> One_value (List.hd (List.rev values))
 
-let entity_exists_memo_cap = 4096
-
-(* Existence is pure within one immutable db value and is often checked twice
-   for the same ref target: once while filtering visible ref values and again
-   when constructing the target entity. Keep only a small per-db boolean memo;
-   filtered dbs bypass it because their visibility predicate changes the answer. *)
 let entity_has_forward_attrs context db entity_id =
-  let scan () =
-    Option.is_some (Seq.uncons (context.datoms_by_entity db entity_id))
-  in
-  match db.filter_pred with
-  | Some _ -> scan ()
-  | None ->
-    (match Hashtbl.find_opt db.entity_exists_memo entity_id with
-     | Some exists -> exists
-     | None ->
-         let exists = scan () in
-         if Hashtbl.length db.entity_exists_memo < entity_exists_memo_cap then
-           Hashtbl.replace db.entity_exists_memo entity_id exists;
-         exists)
+  Option.is_some (Seq.uncons (context.datoms_by_entity db entity_id))
 
 let entity_visible_attr_values context db attr values =
   if context.is_ref_attr db attr then begin
@@ -98,12 +80,26 @@ let tx_value_of_raw_attr context db attr values =
   | [] -> None
   | values -> Some (tx_value_of_attr_values context db attr values)
 
-let sorted_forward_entity_attrs context db entity_id =
-  raw_forward_entity_attrs context db entity_id
+let forward_attrs context db groups =
+  groups
   |> List.filter_map (fun (attr, values) ->
     Option.map (fun v -> attr, v) (tx_value_of_raw_attr context db attr values))
   (* the eavt slice emits datoms in (e, a, v) index order, so the attr
      groups above are already sorted — no final sort needed *)
+
+let sorted_forward_entity_attrs context db entity_id =
+  forward_attrs context db (raw_forward_entity_attrs context db entity_id)
+
+(* Materialization already needs every forward datom. Check existence from
+   those rows before dropping dangling references, so custom contexts never
+   share a result and entities with only hidden references still exist. *)
+let resolved_forward_attrs context db entity_id =
+  match context.entity_id_of_ref db (Entity_id entity_id) with
+  | None -> None
+  | Some id ->
+    match raw_forward_entity_attrs context db id with
+    | [] -> None
+    | groups -> Some (id, forward_attrs context db groups)
 
 let reverse_entity_attr context db entity_id attr =
   let forward_attr = context.reverse_ref attr in
@@ -193,11 +189,9 @@ let rec materialized_tx_entity context db visited entity_id =
   if List.mem entity_id visited then
     Some { db_id = Some (Entity_id entity_id); attrs = [] }
   else
-    match entity context db (Entity_id entity_id) with
+    match resolved_forward_attrs context db entity_id with
     | None -> None
-    | Some entity ->
-      let attrs = sorted_forward_entity_attrs context db entity.id in
-      Some { db_id = Some (Entity_id entity_id); attrs }
+    | Some (_, attrs) -> Some { db_id = Some (Entity_id entity_id); attrs }
 
 and materialize_ref_values context db visited = function
   | One_value (Ref entity_id) ->
@@ -263,13 +257,13 @@ let touch context ent =
     if List.mem entity_id visited then
       Some { db_id = Some (Entity_id entity_id); attrs = [] }
     else
-      match entity context db (Entity_id entity_id) with
+      match resolved_forward_attrs context db entity_id with
       | None -> None
-      | Some entity ->
+      | Some (id, attrs) ->
         let attrs =
-          sorted_forward_entity_attrs context db entity.id
-          |> List.map (fun (attr, tx_value) -> attr, touch_attr_value entity.db (entity_id :: visited) attr tx_value)
+          List.map (fun (attr, tx_value) ->
+            attr, touch_attr_value db (entity_id :: visited) attr tx_value) attrs
         in
-        Some { db_id = Some (Entity_id entity.id); attrs }
+        Some { db_id = Some (Entity_id id); attrs }
   in
   touch_entity [ ent.id ] ent

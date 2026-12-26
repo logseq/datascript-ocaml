@@ -158,7 +158,6 @@ and db =
   ; avet_by_attr : (attr, datom list) Hashtbl.t
   ; eavt_entity_memo : (entity_id, scan_memo_entry) Hashtbl.t
   ; avet_scan_memo : (attr * value, scan_memo_entry) Hashtbl.t
-  ; entity_exists_memo : (entity_id, bool) Hashtbl.t
   ; duplicate_datoms : datom list
   ; duplicate_aevt_datoms : datom list
   ; duplicate_avet_datoms : datom list

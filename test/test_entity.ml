@@ -339,6 +339,13 @@ let test_entity__test_entity_attr_lookup_is_lazy () =
     ; entity_id_of_ref
     }
   in
+  let hidden = { context with datoms_by_entity = (fun _ _ -> Seq.empty) } in
+  assert_bool "custom visibility should hide an existing entity"
+    (Option.is_none (Entity.entity hidden db (Entity_id 1)));
+  assert_bool "custom visibility must not affect standard entity lookup"
+    (Option.is_some (entity db (Entity_id 1)));
+  assert_bool "standard lookup must not override custom visibility"
+    (Option.is_none (Entity.entity hidden db (Entity_id 1)));
   let entity =
     match Entity.entity context db (Entity_id 1) with
     | Some entity -> entity
