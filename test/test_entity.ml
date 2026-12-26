@@ -282,7 +282,7 @@ let test_entity__test_entity_hash () =
 
 let test_entity__test_entity_attr_lookup_is_lazy () =
   let db =
-    empty_db ~schema:[ "friend", ref_attr ] ()
+    empty_db ~schema:[ "friend", ref_attr; "name", unique_identity ] ()
     |> db_with
          (Entity { db_id = Some (Entity_id 1); attrs = [ "name", One_value (String "Ivan") ] }
           :: List.init 5000 (fun index ->
@@ -308,11 +308,6 @@ let test_entity__test_entity_attr_lookup_is_lazy () =
     | Some { is_component = true; _ } -> true
     | _ -> false
   in
-  let entity_id_of_ref db = function
-    | Entity_id entity_id ->
-      if datoms db Eavt ~e:entity_id () = [] then None else Some entity_id
-    | _ -> None
-  in
   let context : Entity.context =
     { datoms_by_entity =
         (fun db entity_id ->
@@ -336,9 +331,12 @@ let test_entity__test_entity_attr_lookup_is_lazy () =
     ; is_component
     ; reverse_ref
     ; is_reverse_ref
-    ; entity_id_of_ref
+    ; entity_id_of_ref = entid_ref
     }
   in
+  assert_bool "a lookup ref resolves the existing entity"
+    (Option.is_some (Entity.entity context db (Lookup_ref ("name", String "Ivan"))));
+  assert_equal_int "a resolved lookup ref needs no second entity scan" 0 !datoms_by_entity_calls;
   let entity =
     match Entity.entity context db (Entity_id 1) with
     | Some entity -> entity
