@@ -210,6 +210,53 @@ let i32_shift_right_logical value bits = Int32.shift_right_logical value bits
 let i32_rotate_left value bits =
   Int32.logor (Int32.shift_left value bits) (Int32.shift_right_logical value (32 - bits))
 
+let int32_bits_mask = (1 lsl 32) - 1
+let int32_sign_bit = 1 lsl 31
+let int32_modulus = 1 lsl 32
+
+let native_int32_arithmetic = Sys.backend_type = Native && Sys.word_size >= 64
+
+(* Values here are the low 32 bits of an int32 stored in a native int. Even
+   when intermediate multiplication overflows the native word, discarding all
+   but the low 32 bits preserves the required modulo-2^32 result. *)
+let u32 value = value land int32_bits_mask
+let u32_add left right = (left + right) land int32_bits_mask
+let u32_mul left right = (left * right) land int32_bits_mask
+let u32_shift_left value bits = (value lsl bits) land int32_bits_mask
+
+let u32_shift_right_logical value bits = value lsr bits
+
+let u32_shift_right value bits =
+  let signed =
+    if value land int32_sign_bit = 0 then value else value - int32_modulus
+  in
+  (signed asr bits) land int32_bits_mask
+
+let u32_rotate_left value bits =
+  u32_shift_left value bits lor u32_shift_right_logical value (32 - bits)
+
+let int32_signed_of_bits bits =
+  if bits land int32_sign_bit = 0 then bits else bits - int32_modulus
+
+let murmur3_mix_k1_native value =
+  value
+  |> fun value -> u32_mul value (-862048943)
+  |> fun value -> u32_rotate_left value 15
+  |> fun value -> u32_mul value 461845907
+
+let murmur3_mix_h1_native hash value =
+  let hash = hash lxor value in
+  let hash = u32_rotate_left hash 13 in
+  u32_add (u32_mul hash 5) (-430675100)
+
+let murmur3_fmix_native hash length =
+  hash lxor u32 length
+  |> fun hash -> hash lxor u32_shift_right_logical hash 16
+  |> fun hash -> u32_mul hash (-2048144789)
+  |> fun hash -> hash lxor u32_shift_right_logical hash 13
+  |> fun hash -> u32_mul hash (-1028477387)
+  |> fun hash -> hash lxor u32_shift_right_logical hash 16
+
 let murmur3_mix_k1 value =
   value
   |> fun value -> i32_mul value (i32 (-862048943))
@@ -231,6 +278,13 @@ let murmur3_fmix hash length =
 
 let murmur3_hash_int value =
   if value = 0 then 0
+  else if native_int32_arithmetic then
+    value
+    |> u32
+    |> murmur3_mix_k1_native
+    |> murmur3_mix_h1_native 0
+    |> fun hash -> murmur3_fmix_native hash 4
+    |> int32_signed_of_bits
   else
     value
     |> i32
@@ -241,6 +295,14 @@ let murmur3_hash_int value =
 
 let murmur3_hash_long value =
   if value = Int64.zero then 0
+  else if native_int32_arithmetic then
+    let low = Int64.to_int value |> u32 in
+    let high = Int64.shift_right_logical value 32 |> Int64.to_int |> u32 in
+    0
+    |> fun hash -> murmur3_mix_h1_native hash (murmur3_mix_k1_native low)
+    |> fun hash -> murmur3_mix_h1_native hash (murmur3_mix_k1_native high)
+    |> fun hash -> murmur3_fmix_native hash 8
+    |> int32_signed_of_bits
   else
     let low = Int64.to_int value |> i32 in
     let high = Int64.shift_right_logical value 32 |> Int64.to_int |> i32 in
@@ -251,32 +313,40 @@ let murmur3_hash_long value =
     |> i32_to_int
 
 let murmur3_hash_unencoded_chars text =
-  let hash = ref Int32.zero in
-  let index = ref 1 in
   let length = String.length text in
-  while !index < length do
-    let code =
-      Char.code text.[!index - 1] lor (Char.code text.[!index] lsl 16)
-    in
-    hash := murmur3_mix_h1 !hash (murmur3_mix_k1 (i32 code));
-    index := !index + 2
-  done;
-  if length land 1 = 1 then
-    hash := i32_xor !hash (murmur3_mix_k1 (i32 (Char.code text.[length - 1])));
-  murmur3_fmix !hash (2 * length) |> i32_to_int
-
-let int32_bits_mask = (1 lsl 32) - 1
-let int32_sign_bit = 1 lsl 31
-let int32_modulus = 1 lsl 32
+  if native_int32_arithmetic then begin
+    let hash = ref 0 in
+    let index = ref 1 in
+    while !index < length do
+      let code =
+        Char.code text.[!index - 1] lor (Char.code text.[!index] lsl 16)
+      in
+      hash := murmur3_mix_h1_native !hash (murmur3_mix_k1_native code);
+      index := !index + 2
+    done;
+    if length land 1 = 1 then
+      hash := !hash lxor murmur3_mix_k1_native (Char.code text.[length - 1]);
+    murmur3_fmix_native !hash (2 * length) |> int32_signed_of_bits
+  end else begin
+    let hash = ref Int32.zero in
+    let index = ref 1 in
+    while !index < length do
+      let code =
+        Char.code text.[!index - 1] lor (Char.code text.[!index] lsl 16)
+      in
+      hash := murmur3_mix_h1 !hash (murmur3_mix_k1 (i32 code));
+      index := !index + 2
+    done;
+    if length land 1 = 1 then
+      hash := i32_xor !hash (murmur3_mix_k1 (i32 (Char.code text.[length - 1])));
+    murmur3_fmix !hash (2 * length) |> i32_to_int
+  end
 
 let rec java_string_hash_loop text length index hash =
   if index = length then hash
   else
     java_string_hash_loop text length (index + 1)
       (((hash * 31) + Char.code text.[index]) land int32_bits_mask)
-
-let int32_signed_of_bits bits =
-  if bits land int32_sign_bit = 0 then bits else bits - int32_modulus
 
 let java_string_hash_i32 text =
   let hash = ref Int32.zero in
@@ -289,7 +359,7 @@ let java_string_hash text =
   (* Native 64-bit ints can carry the low 32 bits without allocating an Int32
      for every character. Keep the boxed implementation on narrow/JavaScript
      integer backends where native-int arithmetic does not have those bits. *)
-  if Sys.backend_type = Native && Sys.word_size >= 64 then
+  if native_int32_arithmetic then
     int32_signed_of_bits
       (java_string_hash_loop text (String.length text) 0 0)
   else java_string_hash_i32 text
@@ -400,12 +470,21 @@ let java_uuid_hash uuid =
   |> i32_to_int
 
 let clojure_hash_combine seed hash =
-  i32_xor
-    (i32 seed)
-    (i32_add
-       (i32_add (i32 hash) (i32 (-1640531527)))
-       (i32_add (i32_shift_left (i32 seed) 6) (i32_shift_right (i32 seed) 2)))
-  |> i32_to_int
+  if native_int32_arithmetic then begin
+    let seed = u32 seed in
+    let hash = u32 hash in
+    let combined =
+      u32_add (u32_add hash (-1640531527))
+        (u32_add (u32_shift_left seed 6) (u32_shift_right seed 2))
+    in
+    seed lxor combined |> int32_signed_of_bits
+  end else
+    i32_xor
+      (i32 seed)
+      (i32_add
+         (i32_add (i32 hash) (i32 (-1640531527)))
+         (i32_add (i32_shift_left (i32 seed) 6) (i32_shift_right (i32 seed) 2)))
+    |> i32_to_int
 
 let clojure_symbol_hash symbol =
   let namespace, name = split_keyword symbol in
@@ -413,34 +492,66 @@ let clojure_symbol_hash symbol =
   clojure_hash_combine (murmur3_hash_unencoded_chars name) namespace_hash
 
 let clojure_keyword_hash name =
-  i32_add (i32 (clojure_symbol_hash name)) (i32 (-1640531527)) |> i32_to_int
+  if native_int32_arithmetic then
+    u32_add (clojure_symbol_hash name) (-1640531527) |> int32_signed_of_bits
+  else
+    i32_add (i32 (clojure_symbol_hash name)) (i32 (-1640531527)) |> i32_to_int
 
 let murmur3_mix_coll_hash hash count =
-  hash
-  |> i32
-  |> murmur3_mix_k1
-  |> murmur3_mix_h1 Int32.zero
-  |> fun hash -> murmur3_fmix hash count
-  |> i32_to_int
+  if native_int32_arithmetic then
+    hash
+    |> u32
+    |> murmur3_mix_k1_native
+    |> murmur3_mix_h1_native 0
+    |> fun hash -> murmur3_fmix_native hash count
+    |> int32_signed_of_bits
+  else
+    hash
+    |> i32
+    |> murmur3_mix_k1
+    |> murmur3_mix_h1 Int32.zero
+    |> fun hash -> murmur3_fmix hash count
+    |> i32_to_int
 
 let murmur3_hash_ordered hashes =
-  let count, hash =
-    List.fold_left
-      (fun (count, hash) value_hash ->
-        count + 1, i32_add (i32_mul (i32 31) hash) (i32 value_hash))
-      (0, i32 1)
-      hashes
-  in
-  murmur3_mix_coll_hash (i32_to_int hash) count
+  if native_int32_arithmetic then begin
+    let count, hash =
+      List.fold_left
+        (fun (count, hash) value_hash ->
+          count + 1, u32_add (u32_mul 31 hash) value_hash)
+        (0, 1)
+        hashes
+    in
+    murmur3_mix_coll_hash hash count
+  end else begin
+    let count, hash =
+      List.fold_left
+        (fun (count, hash) value_hash ->
+          count + 1, i32_add (i32_mul (i32 31) hash) (i32 value_hash))
+        (0, i32 1)
+        hashes
+    in
+    murmur3_mix_coll_hash (i32_to_int hash) count
+  end
 
 let murmur3_hash_unordered hashes =
-  let count, hash =
-    List.fold_left
-      (fun (count, hash) value_hash -> count + 1, i32_add hash (i32 value_hash))
-      (0, Int32.zero)
-      hashes
-  in
-  murmur3_mix_coll_hash (i32_to_int hash) count
+  if native_int32_arithmetic then begin
+    let count, hash =
+      List.fold_left
+        (fun (count, hash) value_hash -> count + 1, u32_add hash value_hash)
+        (0, 0)
+        hashes
+    in
+    murmur3_mix_coll_hash hash count
+  end else begin
+    let count, hash =
+      List.fold_left
+        (fun (count, hash) value_hash -> count + 1, i32_add hash (i32 value_hash))
+        (0, Int32.zero)
+        hashes
+    in
+    murmur3_mix_coll_hash (i32_to_int hash) count
+  end
 
 let rec clojure_hasheq = function
   | Nil -> 0
