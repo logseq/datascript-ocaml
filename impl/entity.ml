@@ -43,11 +43,17 @@ let entity_has_forward_attrs context db entity_id =
          exists)
 
 let entity_visible_attr_values context db attr values =
-  if context.is_ref_attr db attr then
+  if context.is_ref_attr db attr then begin
     (* upstream entity-attr wraps (:v datom) into an entity whenever the
        schema marks attr a ref, so a plain number stored before the schema
        gained :db.type/ref (e.g. a :db/add applied while the attr was not
        yet ref-typed) is read back as an entity id. *)
+    List.iter
+      (function
+        | Int64 entity_id when Util.int64_to_int entity_id = None ->
+            invalid_arg ("entity id out of range: " ^ Int64.to_string entity_id)
+        | _ -> ())
+      values;
     let rec loop acc = function
       | [] -> List.rev acc
       | raw :: rest ->
@@ -67,7 +73,7 @@ let entity_visible_attr_values context db attr values =
           loop (if keep then value :: acc else acc) rest
     in
     loop [] values
-  else
+  end else
     values
 
 (* Raw forward groups without ref wrapping / visibility filtering — a
