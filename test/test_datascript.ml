@@ -421,6 +421,21 @@ let test_find_datom_returns_first_index_match () =
   if find_datom db Eavt ~e:42 () <> None then
     failwith "find_datom should return None when no datom matches"
 
+let test_find_datom_exact_value_with_mixed_numeric_ordering () =
+  let instant_datom = datom ~tx:(tx0 + 1) ~e:1 ~a:"at" ~v:(Instant 5L) () in
+  let string_datom = datom ~tx:(tx0 + 2) ~e:1 ~a:"at" ~v:(String "at") () in
+  List.iteri
+    (fun case datoms ->
+      let db = init_db datoms in
+      match find_datom db Eavt ~e:1 ~a:"at" ~v:(Int64 5L) () with
+      | Some _ -> ()
+      | None ->
+          failwith
+            (Printf.sprintf
+               "find_datom should find a comparably ordered timestamp in mixed-value order case %d"
+               case))
+    [ [ instant_datom; string_datom ]; [ string_datom; instant_datom ] ]
+
 let test_avet_index_returns_ref_datoms_by_attr_and_value () =
   let db =
     empty_db ~schema:[ "friend", ref_many; "spouse", ref_attr; "name", indexed ] ()
@@ -18073,6 +18088,7 @@ let () =
   test_raw_datom_counts_tx_in_max_tx ();
   test_transact__test_with_datoms ();
   test_find_datom_returns_first_index_match ();
+  test_find_datom_exact_value_with_mixed_numeric_ordering ();
   test_avet_index_returns_ref_datoms_by_attr_and_value ();
   test_incremental_writes_keep_public_datoms_indexes_correct ();
   test_index_range_returns_avet_values_between_bounds ();
