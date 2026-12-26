@@ -159,7 +159,10 @@ let entity context db entity_ref =
   match context.entity_id_of_ref db entity_ref with
   | None -> None
   | Some entity_id ->
-    if entity_has_forward_attrs context db entity_id then
+    (* A successful lookup-ref resolution is itself a forward-index datom
+       match, so it already proves that the entity exists. *)
+    let proven_by_lookup = match entity_ref with Lookup_ref _ -> true | _ -> false in
+    if proven_by_lookup || entity_has_forward_attrs context db entity_id then
       Some (lazy_entity context db entity_id)
     else
       None
