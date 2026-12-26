@@ -790,9 +790,12 @@ let memoized_avet_scan context db attr value =
 (* Cross-type equality (including inside vectors) can interrupt value
    ordering. Seek the contiguous entity/attribute range, then test the
    full bound, including the transaction when supplied. *)
-let exact_eavt_values context db bound cmp =
+let eavt_attribute_slice context db bound =
   let by_attr = exact_prefix_slice_cmp context Eavt bound (fields ~e:true ~a:true ()) in
   PSet.slice_seq ~from_:bound ~to_:bound ~cmp:by_attr (stored_index db Eavt)
+
+let exact_eavt_values context db bound cmp =
+  eavt_attribute_slice context db bound
   |> PSet.to_seq
   |> Seq.filter (fun datom -> cmp datom bound = 0)
 
@@ -1019,40 +1022,30 @@ let fold_datoms f init context db index ?e ?a ?v ?tx () =
     | Aevt, None, Some _, None, None -> true
     | _ -> false
   in
-  let fold_filter acc datom =
+  let visible =
+    match db.filter_pred with
+    | None -> f
+    | Some pred -> fun acc datom -> if pred datom then f acc datom else acc
+  in
+  let fold_matching acc datom =
     if matches e datom.e && matches a datom.a && matches_value context v datom.v && matches tx datom.tx then
-      f acc datom
+      visible acc datom
     else
       acc
   in
-  let fold_filter_pred acc datom =
-    match db.filter_pred with
-    | None -> f acc datom
-    | Some pred -> if pred datom then f acc datom else acc
-  in
-  let fold_filter_and_pred acc datom =
-    match db.filter_pred with
-    | Some pred when not (pred datom) -> acc
-    | _ -> fold_filter acc datom
-  in
   match db.duplicate_datoms, exact_prefix_bound index e a prefix_v prefix_tx with
   | [], Some (bound, bound_fields) ->
-    let cmp = exact_prefix_slice_cmp context index bound bound_fields in
-    let seq = (PSet.slice_seq ~from_:bound ~to_:bound ~cmp (stored_index db index)) in
-    let fold =
-      match exact_attr_prefix || (e, a, v, tx) = (None, None, None, None), db.filter_pred with
-      | true, None -> f
-      | true, Some _ -> fold_filter_pred
-      | false, None -> fold_filter
-      | false, Some _ -> fold_filter_and_pred
+    let seq =
+      if index = Eavt && bound_fields.bound_v then
+        eavt_attribute_slice context db bound
+      else
+        let cmp = exact_prefix_slice_cmp context index bound bound_fields in
+        PSet.slice_seq ~from_:bound ~to_:bound ~cmp (stored_index db index)
     in
+    let fold = if exact_attr_prefix then visible else fold_matching in
     PSet.fold_seq (Query_timeout.fold fold) init seq
   | [], None when (e, a, v, tx) = (None, None, None, None) ->
-    (match db.filter_pred with
-     | None -> PSet.fold (Query_timeout.fold f) init (stored_index db index)
-     | Some pred ->
-       let fold acc datom = if pred datom then f acc datom else acc in
-       PSet.fold (Query_timeout.fold fold) init (stored_index db index))
+    PSet.fold (Query_timeout.fold visible) init (stored_index db index)
   | _ ->
     search_datoms context db index ?e ?a ?v ?tx () |> Seq.fold_left f init
 
