@@ -422,19 +422,32 @@ let test_find_datom_returns_first_index_match () =
     failwith "find_datom should return None when no datom matches"
 
 let test_find_datom_exact_value_with_mixed_numeric_ordering () =
-  let instant_datom = datom ~tx:(tx0 + 1) ~e:1 ~a:"at" ~v:(Instant 5L) () in
-  let string_datom = datom ~tx:(tx0 + 2) ~e:1 ~a:"at" ~v:(String "at") () in
-  List.iteri
-    (fun case datoms ->
-      let db = init_db datoms in
-      match find_datom db Eavt ~e:1 ~a:"at" ~v:(Int64 5L) () with
-      | Some _ -> ()
-      | None ->
-          failwith
-            (Printf.sprintf
-               "find_datom should find a comparably ordered timestamp in mixed-value order case %d"
-               case))
-    [ [ instant_datom; string_datom ]; [ string_datom; instant_datom ] ]
+  let check db expected v =
+    let first = find_datom db Eavt ~e:1 ~a:"at" ~v () in
+    assert_bool "exact lookup should find the stored value" (first = Some expected);
+    assert_bool "exact range should contain only the matching datom"
+      (datoms db Eavt ~e:1 ~a:"at" ~v () = [ expected ]);
+    assert_bool "exact lookup should respect the transaction"
+      (find_datom db Eavt ~e:1 ~a:"at" ~v ~tx:expected.tx () = first
+       && find_datom db Eavt ~e:1 ~a:"at" ~v ~tx:(expected.tx + 1) () = None)
+  in
+  List.iter
+    (fun wrap ->
+      let at tx v = datom ~tx:(tx0 + tx) ~e:1 ~a:"at" ~v:(wrap v) () in
+      let instant = at 1 (Instant 5L) and text = at 2 (String "at") in
+      List.iter
+        (fun rows -> check (init_db rows) instant (wrap (Int64 5L)))
+        [ [ instant; text ]; [ text; instant ] ])
+    [ Fun.id; (fun v -> Vector [ v ]) ];
+  (* Numeric inserts can move the binary search midpoint past an earlier string. *)
+  let db =
+    List.fold_left
+      (fun db v -> (transact db [ Add (Entity_id 1, "at", v) ]).db_after)
+      (empty_db ~schema:[ "at", many ] ())
+      [ String "x"; Instant 1L; Instant 2L; Int64 3L; Int64 4L; Int64 5L; Int64 6L ]
+  in
+  let text = List.find (fun d -> d.v = String "x") (datoms db Eavt ~e:1 ~a:"at" ()) in
+  check db text (String "x")
 
 let test_avet_index_returns_ref_datoms_by_attr_and_value () =
   let db =

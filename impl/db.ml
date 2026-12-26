@@ -652,16 +652,6 @@ let single_field_prefix_cmp index bound left right =
   else
     Util.compare_datom index left right
 
-(* Value ordering intentionally compares numeric representations across
-   Int64/Float/Ref/Instant and lists across List/Tuple. Those cross-type
-   equalities are not transitive with the type rank ordering, so an exact
-   slice bounded by such a value can be interrupted by a different type.
-   Entity scans preserve the prior lookup semantics for those values. *)
-let exact_value_needs_entity_scan = function
-  | Int64 _ | Float _ | Ref _ | Instant _ | List _ | Tuple _ -> true
-  | Nil | Keyword _ | Symbol _ | Map _ | Set _ | Vector _ | Bool _ | String _
-  | Regex _ | Uuid _ | TxRef | Ref_to _ -> false
-
 let exact_prefix_slice_cmp context index bound bound_fields =
   match index, bound_fields with
   | Eavt, { bound_e = true; bound_a = false; bound_v = false; bound_tx = false }
@@ -797,6 +787,15 @@ let memoized_avet_scan context db attr value =
       in
       memoized_scan db.avet_scan_memo key scan
 
+(* Cross-type equality (including inside vectors) can interrupt value
+   ordering. Seek the contiguous entity/attribute range, then test the
+   full bound, including the transaction when supplied. *)
+let exact_eavt_values context db bound cmp =
+  let by_attr = exact_prefix_slice_cmp context Eavt bound (fields ~e:true ~a:true ()) in
+  PSet.slice_seq ~from_:bound ~to_:bound ~cmp:by_attr (stored_index db Eavt)
+  |> PSet.to_seq
+  |> Seq.filter (fun datom -> cmp datom bound = 0)
+
 let exact_prefix_datoms context db index e a v tx =
   match exact_prefix_bound index e a v tx with
   | None -> None
@@ -816,9 +815,8 @@ let exact_prefix_datoms context db index e a v tx =
         | _ ->
           let stored_slice () =
             match index, e, a, v, tx with
-            | Eavt, Some eid, _, Some value, _ when exact_value_needs_entity_scan value ->
-              memoized_entity_scan context db eid
-              |> Seq.filter (fun datom -> cmp datom bound = 0)
+            | Eavt, Some _, Some _, Some _, _ ->
+              exact_eavt_values context db bound cmp
             | Eavt, Some eid, None, _, _ ->
               memoized_entity_scan context db eid
               |> Seq.filter (fun datom -> cmp datom bound = 0)
@@ -842,11 +840,8 @@ let exact_prefix_datoms_list context db index e a v tx =
     (match db.duplicate_datoms with
      | [] ->
        (match index, e, a, v, tx with
-        | Eavt, Some eid, _, Some value, _ when exact_value_needs_entity_scan value ->
-          Some
-            (memoized_entity_scan context db eid
-             |> Seq.filter (fun datom -> cmp datom bound = 0)
-             |> List.of_seq)
+        | Eavt, Some _, Some _, Some _, _ ->
+          Some (exact_eavt_values context db bound cmp |> List.of_seq)
         | Eavt, Some eid, None, _, _ ->
           Some
             (memoized_entity_scan context db eid
