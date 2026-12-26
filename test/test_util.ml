@@ -138,7 +138,19 @@ let test_util__uuid_canonicalize () =
   (* short input zero-pads the tail *)
   check "ab000000-0000-0000-0000-000000000000" "ab";
   (* extra leading chars shift the parse, matching substring windows *)
-  check "aabbccdd-eeff-0011-2233-445566778899" "aabbccddeeff00112233445566778899aabb"
+  check "aabbccdd-eeff-0011-2233-445566778899" "aabbccddeeff00112233445566778899aabb";
+  Gc.full_major ();
+  let before = Gc.allocated_bytes () in
+  let total = ref 0 in
+  for _ = 1 to 100 do
+    total := !total + String.length
+      (Sys.opaque_identity (Util.uuid_canonicalize "3b8e1234-5678-4a9b-8c1d-2e3f4a5b6c7d"))
+  done;
+  let allocated = (Gc.allocated_bytes () -. before) /. 100. in
+  if !total <> 3600 then failf "uuid canonicalization loop length mismatch: %d" !total;
+  Printf.printf "uuid canonicalize allocations: %.0f bytes/call\n%!" allocated;
+  if allocated > 256. then
+    failf "uuid canonicalize should scan bytes without sequence/list intermediates: %.0f bytes/call" allocated
 
 let () =
   test_util__value_semantics ();

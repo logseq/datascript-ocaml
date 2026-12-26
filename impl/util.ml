@@ -312,57 +312,57 @@ let uuid_halves uuid =
    keeps in-memory and materialized values identical. *)
 
 let uuid_canonicalize uuid =
-  let hex_opt ch =
+  let hex_value ch =
     match ch with
-    | '0' .. '9' -> Some (Char.code ch - Char.code '0')
-    | 'a' .. 'f' -> Some (10 + Char.code ch - Char.code 'a')
-    | 'A' .. 'F' -> Some (10 + Char.code ch - Char.code 'A')
-    | _ -> None
+    | '0' .. '9' -> Char.code ch - Char.code '0'
+    | 'a' .. 'f' -> 10 + Char.code ch - Char.code 'a'
+    | 'A' .. 'F' -> 10 + Char.code ch - Char.code 'A'
+    | _ -> -1
   in
-  let pair_value first second =
-    match hex_opt first, second with
-    | Some h1, Some c2 -> (
-        match hex_opt c2 with
-        | Some h2 -> (h1 * 16) + h2
-        | None -> h1)
-    | Some h1, None -> h1
-    | None, _ -> 0
-  in
-  let digits =
-    uuid
-    |> String.to_seq
-    |> Seq.filter (fun ch -> ch <> '-')
-    |> List.of_seq
-  in
-  let bytes = Array.make 16 0 in
-  let rec loop index ds =
-    if index >= 16 then ()
-    else
-      match ds with
-      | first :: second :: rest ->
-          bytes.(index) <- pair_value first (Some second);
-          loop (index + 1) rest
-      | [ first ] -> bytes.(index) <- pair_value first None
-      | [] -> ()
-  in
-  loop 0 digits;
-  let b = Bytes.make 36 '-' in
-  for i = 0 to 15 do
+  let out = Bytes.make 36 '0' in
+  Bytes.set out 8 '-';
+  Bytes.set out 13 '-';
+  Bytes.set out 18 '-';
+  Bytes.set out 23 '-';
+  let write_byte index value =
     let offset =
-      i * 2
-      + (if i >= 10 then 4
-         else if i >= 8 then 3
-         else if i >= 6 then 2
-         else if i >= 4 then 1
+      index * 2
+      + (if index >= 10 then 4
+         else if index >= 8 then 3
+         else if index >= 6 then 2
+         else if index >= 4 then 1
          else 0)
     in
-    let hi = bytes.(i) lsr 4 and lo = bytes.(i) land 0xf in
-    Bytes.set b offset
+    let hi = value lsr 4 and lo = value land 0xf in
+    Bytes.set out offset
       (Char.chr (hi + (if hi < 10 then Char.code '0' else Char.code 'a' - 10)));
-    Bytes.set b (offset + 1)
+    Bytes.set out (offset + 1)
       (Char.chr (lo + (if lo < 10 then Char.code '0' else Char.code 'a' - 10)))
+  in
+  let byte_index = ref 0 in
+  let has_first = ref false and first = ref 0 in
+  for pos = 0 to String.length uuid - 1 do
+    let ch = uuid.[pos] in
+    if ch <> '-' && !byte_index < 16 then begin
+      if not !has_first then begin
+        first := hex_value ch;
+        has_first := true
+      end else begin
+        let value =
+          if !first < 0 then 0
+          else
+            let second = hex_value ch in
+            if second < 0 then !first else (!first * 16) + second
+        in
+        write_byte !byte_index value;
+        incr byte_index;
+        has_first := false
+      end
+    end
   done;
-  Bytes.unsafe_to_string b
+  if !has_first && !byte_index < 16 then
+    write_byte !byte_index (if !first < 0 then 0 else !first);
+  Bytes.unsafe_to_string out
 
 let int64_low_i32 value =
   Int64.logand value 0xffffffffL |> Int64.to_int |> i32
