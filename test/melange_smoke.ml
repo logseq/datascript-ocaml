@@ -27,6 +27,20 @@ let () =
     (Built_ins.regex_seq "[0-9]+" "a123b456")
 
 let () =
+  let schema = schema_of_edn_string "{:tag {:db/cardinality :db.cardinality/many}}" in
+  let db =
+    empty_db ~schema ()
+    |> db_with
+         [ Add (Entity_id 1, "tag", String "a")
+         ; Add (Entity_id 1, "extra", String "a")
+         ; Add (Entity_id 1, "tag", String "b")
+         ; Add (Entity_id 1, "extra", String "b") ]
+  in
+  let values a = datoms db Eavt ~e:1 ~a () |> Seq.map (fun d -> d.v) |> List.of_seq in
+  if values "tag" <> [String "a"; String "b"] || values "extra" <> [String "b"] then
+    fail "An undeclared attribute must retain cardinality one alongside a many attribute"
+
+let () =
   let base = memory_storage () in
   let reads = ref 0 in
   let storage = { base with storage_restore = (fun address ->
