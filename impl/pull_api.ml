@@ -286,34 +286,34 @@ and pull_selector_attrs ?visitor ~root_id ~root_reexpanded context db visited co
           pull_key_of_attr attr, pulled_attr_value ?visitor ~root_id ~root_reexpanded context db visited entity attr (default_limit_tx_value value)))
   | Pull_attr attr ->
     visit_pull_attr context visitor entity.id attr;
-    context.entity_attr_raw entity attr
-    |> Option.map (fun value ->
-      [ pull_key_of_attr attr, pulled_attr_value ?visitor ~root_id ~root_reexpanded context db visited entity attr (default_limit_tx_value value) ])
-    |> Option.value ~default:[]
+    (match context.entity_attr_raw entity attr with
+     | None -> []
+     | Some value ->
+       [ pull_key_of_attr attr, pulled_attr_value ?visitor ~root_id ~root_reexpanded context db visited entity attr (default_limit_tx_value value) ])
   | Pull_attr_default (attr, default) ->
     visit_pull_attr context visitor entity.id attr;
-    context.entity_attr_raw entity attr
-    |> Option.map (fun value ->
-      [ pull_key_of_attr attr, pulled_attr_value ?visitor ~root_id ~root_reexpanded context db visited entity attr (default_limit_tx_value value) ])
-    |> Option.value ~default:[ pull_key_of_attr attr, Pulled_scalar default ]
+    (match context.entity_attr_raw entity attr with
+     | None -> [ pull_key_of_attr attr, Pulled_scalar default ]
+     | Some value ->
+       [ pull_key_of_attr attr, pulled_attr_value ?visitor ~root_id ~root_reexpanded context db visited entity attr (default_limit_tx_value value) ])
   | Pull_attr_limit (attr, limit) ->
     visit_pull_attr context visitor entity.id attr;
-    context.entity_attr_raw entity attr
-    |> Option.map (fun value ->
-      [ pull_key_of_attr attr, pulled_attr_value ?visitor ~root_id ~root_reexpanded context db visited entity attr (limit_tx_value limit value) ])
-    |> Option.value ~default:[]
+    (match context.entity_attr_raw entity attr with
+     | None -> []
+     | Some value ->
+       [ pull_key_of_attr attr, pulled_attr_value ?visitor ~root_id ~root_reexpanded context db visited entity attr (limit_tx_value limit value) ])
   | Pull_attr_unlimited attr ->
     visit_pull_attr context visitor entity.id attr;
-    context.entity_attr_raw entity attr
-    |> Option.map (fun value ->
-      [ pull_key_of_attr attr, pulled_attr_value ?visitor ~root_id ~root_reexpanded context db visited entity attr value ])
-    |> Option.value ~default:[]
+    (match context.entity_attr_raw entity attr with
+     | None -> []
+     | Some value ->
+       [ pull_key_of_attr attr, pulled_attr_value ?visitor ~root_id ~root_reexpanded context db visited entity attr value ])
   | Pull_attr_xform (attr, f) ->
     visit_pull_attr context visitor entity.id attr;
     let pulled =
-      context.entity_attr_raw entity attr
-      |> Option.map (fun value -> pulled_attr_value ?visitor ~root_id ~root_reexpanded context db visited entity attr (default_limit_tx_value value))
-      |> Option.value ~default:(Pulled_scalar Nil)
+      (match context.entity_attr_raw entity attr with
+       | None -> Pulled_scalar Nil
+       | Some value -> pulled_attr_value ?visitor ~root_id ~root_reexpanded context db visited entity attr (default_limit_tx_value value))
       |> f
     in
     (match pulled with
@@ -374,9 +374,9 @@ and pull_selector_attrs ?visitor ~root_id ~root_reexpanded context db visited co
   | Pull_ref_xform (attr, selector, f) ->
     visit_pull_attr context visitor entity.id attr;
     let pulled =
-      context.entity_attr_raw entity attr
-      |> Option.map (pull_ref_value ?visitor ~root_id ~root_reexpanded context db visited attr selector default_pull_limit)
-      |> Option.value ~default:(Pulled_scalar Nil)
+      (match context.entity_attr_raw entity attr with
+       | None -> Pulled_scalar Nil
+       | Some value -> pull_ref_value ?visitor ~root_id ~root_reexpanded context db visited attr selector default_pull_limit value)
       |> f
     in
     (match pulled with
