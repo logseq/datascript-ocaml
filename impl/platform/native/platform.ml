@@ -40,13 +40,17 @@ let decode_storage_address encoded =
 let storage_payload_path dir address =
   Filename.concat dir (encode_storage_address address ^ ".bin")
 
+let file_storage_magic = "datascript-columnar-file-v1\n"
+
 let file_storage dir =
   ensure_storage_dir dir;
   let write_payload address payload =
     let channel = open_out_bin (storage_payload_path dir address) in
     Fun.protect
       ~finally:(fun () -> close_out_noerr channel)
-      (fun () -> Marshal.to_channel channel payload [])
+      (fun () ->
+        output_string channel file_storage_magic;
+        Marshal.to_channel channel payload [])
   in
   let read_payload address =
     let path = storage_payload_path dir address in
@@ -55,7 +59,12 @@ let file_storage dir =
       let channel = open_in_bin path in
       Fun.protect
         ~finally:(fun () -> close_in_noerr channel)
-        (fun () -> Some (Marshal.from_channel channel : storage_payload))
+        (fun () ->
+          let magic_length = String.length file_storage_magic in
+          if in_channel_length channel < magic_length
+             || really_input_string channel magic_length <> file_storage_magic then
+            invalid_arg ("unsupported file storage format: " ^ path);
+          Some (Marshal.from_channel channel : storage_payload))
   in
   let list_addresses () =
     Sys.readdir dir

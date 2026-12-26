@@ -158,12 +158,16 @@ boundary. Added coverage checks that:
 - public `datoms` returns a lazy sequence
 - bounded datoms slicing happens before filtered-db predicate checks
 
-### Persistent Sorted Indexes
+### Persistent Sorted Indexes (pre-columnar implementation)
 
-The DB stores EAVT, AEVT, AVET, and VAET as `Persistent_sorted_set.t` values.
-This matches upstream DataScript's persistent sorted set model better than
-whole-index arrays because transactions must preserve the old immutable DB while
-producing a new DB with updated indexes.
+This subsection is retained as historical context for the earlier PSS-backed
+implementation. The production DB now uses the columnar EV store documented in
+`docs/design.md` and `docs/columnar-ev-storage-benchmark.md`.
+
+The PSS-backed DB stored EAVT, AEVT, AVET, and VAET as
+`Persistent_sorted_set.t` values. This matched upstream DataScript's persistent
+sorted set model better than whole-index arrays because transactions must
+preserve the old immutable DB while producing a new DB with updated indexes.
 
 2026-06-19 root-cause fix: `persistent-sorted-set-ocaml` now exposes
 `to_seq : 'a seq -> 'a Seq.t`, and tree-backed `seq`/`slice_seq` sources stream

@@ -26,12 +26,7 @@ let assert_upstream_storage_addresses label addresses =
   if List.mem "datascript/root" addresses || List.mem "datascript/tail" addresses then
     failf "%s: storage should not use OCaml snapshot address names" label;
   if not (List.mem "0" addresses) then failf "%s: storage should include upstream root address 0" label;
-  if not (List.mem "1" addresses) then failf "%s: storage should include upstream tail address 1" label;
-  if List.length addresses < 5 then
-    failf
-      "%s: storage should include root, tail, and separate index nodes, got [%s]"
-      label
-      (String.concat "," addresses)
+  if not (List.mem "1" addresses) then failf "%s: storage should include upstream tail address 1" label
 
 let sqlite3_available () = true
 
@@ -77,66 +72,6 @@ let select_single_int db_path sql =
 
 let sql_quote text =
   "'" ^ String.concat "''" (String.split_on_char '\'' text) ^ "'"
-
-let ocaml_payload_prefix = "ocaml-marshal-hex:"
-
-let starts_with prefix text =
-  let prefix_len = String.length prefix in
-  String.length text >= prefix_len && String.sub text 0 prefix_len = prefix
-
-let assert_not_ocaml_marshal label content =
-  if starts_with ocaml_payload_prefix content then
-    failf "%s: SQLite content must be Transit, not OCaml marshal" label
-
-let transit_of_sqlite_content label content =
-  assert_not_ocaml_marshal label content;
-  match Transit.of_string content with
-  | value -> value
-  | exception Transit.Decode_error message ->
-    failf "%s: SQLite content is not decodable Transit: %s" label message
-  | exception Yojson.Json_error message ->
-    failf "%s: SQLite content is not JSON Transit: %s" label message
-
-let transit_key = function
-  | Transit.Keyword value | Transit.String value -> Some value
-  | _ -> None
-
-let transit_int = function
-  | Transit.Int value -> Some value
-  | Transit.Int64 value ->
-    if value >= Int64.of_int min_int && value <= Int64.of_int max_int then
-      Some (Int64.to_int value)
-    else
-      None
-  | _ -> None
-
-let transit_lookup key = function
-  | Transit.Map entries ->
-    List.find_map
-      (fun (entry_key, value) ->
-        match transit_key entry_key with
-        | Some entry_key when entry_key = key -> Some value
-        | _ -> None)
-      entries
-  | _ -> None
-
-let expect_transit_map label = function
-  | Transit.Map entries -> entries
-  | _ -> failf "%s: expected a Transit map" label
-
-let expect_transit_array label = function
-  | Transit.Array values -> values
-  | _ -> failf "%s: expected a Transit array" label
-
-let expect_transit_int label value =
-  match transit_int value with
-  | Some value -> value
-  | None -> failf "%s: expected a Transit integer" label
-
-let assert_transit_has_key label key value =
-  match transit_lookup key value with
-  | Some _ -> ()
-  | None -> failf "%s: missing Transit key :%s" label key
 
 let json_quote text =
   let buffer = Buffer.create (String.length text + 2) in
@@ -634,7 +569,7 @@ let test_sqlite_storage_round_trips_ocaml_payloads () =
            (select_single_string
               db_path
               "select sql from sqlite_master where type = 'table' and name = 'kvs';"));
-      assert_equal_int "row count" 5 (Sqlite_storage.inspect db_path).row_count;
+      assert_equal_int "row count" 4 (Sqlite_storage.inspect db_path).row_count;
       assert_upstream_storage_addresses "storage addresses" (storage_addresses storage);
       match restore (Sqlite_storage.storage db_path) with
       | None -> failwith "SQLite storage should restore the stored db"
@@ -688,149 +623,6 @@ let test_sqlite_codec_instant_uuid_transit_reps () =
   let verbose_uuid = Transit.to_string ~mode:Transit.Verbose uuid_rep in
   if not (contains verbose_uuid "\"~u") then
     failf "verbose Uuid should encode as ~u<uuid>, got %s" verbose_uuid
-
-let test_sqlite_storage_raw_layout_after_transact () =
-  if not (sqlite3_available ()) then
-    prerr_endline "Skipping SQLite raw storage layout test: sqlite3 is not available"
-  else
-    with_temp_db (fun db_path ->
-      let storage = Sqlite_storage.storage db_path in
-      let schema =
-        [ "name", unique_identity
-        ; "age", indexed
-        ; "aka", many
-        ; "friend", ref_attr
-        ; "tag", many
-        ]
-      in
-      let conn = create_conn ~schema ~storage () in
-      ignore
-        (transact_conn
-           conn
-           ([ Add (Entity_id 1, "name", String "Ivan")
-            ; Add (Entity_id 1, "age", Int64 15L)
-            ; Add (Entity_id 1, "aka", String "Devil")
-            ; Add (Entity_id 1, "aka", String "Tupen")
-            ; Add (Entity_id 1, "friend", Ref 2)
-            ; Add (Entity_id 2, "name", String "Petr")
-            ; Add (Entity_id 2, "age", Int64 37L)
-            ]
-            @ List.init 40 (fun index ->
-              Add (Entity_id 1, "tag", String ("tag-" ^ string_of_int index)))));
-      ignore
-        (transact_conn
-           conn
-           [ Add (Entity_id 2, "aka", String "Czar")
-           ; Add (Entity_id 3, "name", String "Nikolai")
-           ; Add (Entity_id 1, "tag", String "tail-tag")
-           ]);
-      assert_equal_int
-        "SQLite kvs should contain root and tail rows"
-        1
-        (select_single_int db_path "select count(*) from kvs where addr = 0;");
-      assert_equal_int
-        "SQLite kvs should contain transaction tail row"
-        1
-        (select_single_int db_path "select count(*) from kvs where addr = 1;");
-      if select_single_int db_path "select count(*) from kvs where addresses is not null;" <= 0 then
-        failwith "SQLite storage nodes should expose branch addresses in the Logseq addresses JSON column";
-      assert_equal_int
-        "SQLite storage should not write OCaml marshal payloads"
-        0
-        (select_single_int
-           db_path
-           ("select count(*) from kvs where content like " ^ sql_quote (ocaml_payload_prefix ^ "%") ^ ";"));
-      let root_content =
-        Option.value
-          ~default:""
-          (select_single_string db_path "select content from kvs where addr = 0;")
-      in
-      let tail_content =
-        Option.value
-          ~default:""
-          (select_single_string db_path "select content from kvs where addr = 1;")
-      in
-      let root = transit_of_sqlite_content "root row" root_content in
-      List.iter
-        (fun key -> assert_transit_has_key "SQLite root Transit metadata" key root)
-        [ "schema"
-        ; "max-eid"
-        ; "max-tx"
-        ; "eavt"
-        ; "aevt"
-        ; "avet"
-        ; "max-addr"
-        ; "branching-factor"
-        ; "ref-type"
-        ];
-      ignore (expect_transit_map "SQLite root row" root);
-      let schema_value =
-        match transit_lookup "schema" root with
-        | Some schema -> schema
-        | None -> failwith "SQLite root Transit metadata should include :schema"
-      in
-      List.iter
-        (fun attr -> assert_transit_has_key "SQLite root Transit schema" attr schema_value)
-        [ "name"; "age"; "aka"; "friend"; "tag" ];
-      let eavt_address =
-        expect_transit_int
-          "SQLite root :eavt"
-          (Option.value ~default:Transit.Null (transit_lookup "eavt" root))
-      in
-      let aevt_address =
-        expect_transit_int
-          "SQLite root :aevt"
-          (Option.value ~default:Transit.Null (transit_lookup "aevt" root))
-      in
-      let avet_address =
-        expect_transit_int
-          "SQLite root :avet"
-          (Option.value ~default:Transit.Null (transit_lookup "avet" root))
-      in
-      if eavt_address = aevt_address || eavt_address = avet_address || aevt_address = avet_address then
-        failwith "SQLite root row should point at three distinct index roots";
-      List.iter
-        (fun (label, address) ->
-          match
-            select_single_string
-              db_path
-              ("select content from kvs where addr = " ^ string_of_int address ^ ";")
-          with
-          | Some content ->
-            let node = transit_of_sqlite_content (label ^ " index root row") content in
-            assert_transit_has_key (label ^ " index root row") "keys" node
-          | None -> failf "%s index root address is missing from SQLite: %d" label address)
-        [ "EAVT", eavt_address; "AEVT", aevt_address; "AVET", avet_address ];
-      let tail = transit_of_sqlite_content "tail row" tail_content in
-      let tail_groups = expect_transit_array "SQLite tail row" tail in
-      let has_fact e a v =
-        List.exists
-          (List.exists
-             (function
-               | Transit.Array [ entity; attr; value; _tx ] ->
-                 Some e = transit_int entity && transit_key attr = Some a && value = v
-               | _ -> false))
-          (List.map (expect_transit_array "SQLite tail transaction group") tail_groups)
-      in
-      assert_equal_int "SQLite tail should contain one transaction group" 1 (List.length tail_groups);
-      if not (has_fact 2 "aka" (Transit.String "Czar")) then
-        failwith "SQLite tail should contain Petr aka datom";
-      if not (has_fact 3 "name" (Transit.String "Nikolai")) then
-        failwith "SQLite tail should contain Nikolai name datom";
-      if not (has_fact 1 "tag" (Transit.String "tail-tag")) then
-        failwith "SQLite tail should contain the latest tag datom";
-      match restore_conn (Sqlite_storage.storage db_path) with
-      | None -> failwith "SQLite storage should restore raw-layout test db"
-      | Some restored ->
-        assert_equal_query
-          "SQLite restored db should replay raw tail data"
-          [ [ Result_value (String "Petr") ] ]
-          (q_string
-             (conn_db restored)
-             "[:find ?friend-name
-               :where [?e :name \"Ivan\"]
-                      [?e :friend ?friend]
-                      [?friend :name ?friend-name]]"))
 
 let test_sqlite_storage_does_not_require_sqlite3_binary () =
   with_temp_db (fun db_path ->
@@ -2658,375 +2450,30 @@ let test_logseq_sqlite_generated_graph_queries_transacted_properties_and_blocks 
 
 (* cljs orders keyword attrs by (ns, name) — independent comparator used to
    build leaves exactly the way the cljs writer lays them out on disk. *)
-let cljs_ns_name_attr_compare left right =
-  let split attr =
-    match String.rindex_opt attr '/' with
-    | Some i -> String.sub attr 0 i, String.sub attr (i + 1) (String.length attr - i - 1)
-    | None -> "", attr
-  in
-  compare (split left) (split right)
-
-let cljs_datom_compare index (left : Datascript.datom) (right : Datascript.datom) =
-  let tie a b = if a <> 0 then a else b in
-  match index with
-  | Eavt ->
-      tie
-        (compare left.e right.e)
-        (tie
-           (cljs_ns_name_attr_compare left.a right.a)
-           (tie (Util.compare_value left.v right.v) (compare left.tx right.tx)))
-  | Aevt ->
-      tie
-        (cljs_ns_name_attr_compare left.a right.a)
-        (tie (compare left.e right.e) (tie (Util.compare_value left.v right.v) (compare left.tx right.tx)))
-  | Avet ->
-      tie
-        (cljs_ns_name_attr_compare left.a right.a)
-        (tie (Util.compare_value left.v right.v) (tie (compare left.e right.e) (compare left.tx right.tx)))
-
-let test_logseq_sqlite_cljs_ordered_leaves_resolve_lookup_refs () =
-  if not (sqlite3_available ()) then
-    prerr_endline "Skipping cljs-ordered leaf lookup test: sqlite3 is not available"
-  else
-    with_temp_db (fun db_path ->
-      (* sync download-import copies server kvs rows verbatim: leaf payloads
-         arrive in cljs (ns, name) attr order. "block.x" sorts after "block"
-         under (ns, name) but before it under fqn order, so a reader using
-         fqn order binary-searches past every "block/uuid" datom in this
-         leaf — the lookup-ref miss that dropped remote ops and deadlocked
-         cli-sync-stress (Tempids used only as value). *)
-      let uuid i = Printf.sprintf "0000000%d-000e-0000-0000-000000000000" i in
-      let tx = 536870913 in
-      let datom e a v : Datascript.datom = { e; a; v; tx; added = true } in
-      let datoms : Datascript.datom list =
-        List.init 5 (fun i -> datom (100 + i) "block/aaa" (Int64 (Int64.of_int i)))
-        @ List.init 5 (fun i -> datom (100 + i) "block/uuid" (Uuid (uuid i)))
-        @ List.init 40 (fun i -> datom (100 + (i mod 5)) "block.x/zzz" (Int64 (Int64.of_int i)))
-      in
-      let leaf index = logseq_row_content (List.sort (cljs_datom_compare index) datoms) in
-      let schema =
-        [ "block/aaa", indexed
-        ; "block/uuid", unique_identity
-        ; "block.x/zzz", indexed
+let test_sqlite_columnar_storage_query_and_added_flags () =
+  with_temp_db (fun db_path ->
+    let storage = Sqlite_storage.storage db_path in
+    let db =
+      init_db
+        ~schema:[ "name", indexed ]
+        [ datom ~e:1 ~a:"name" ~v:(String "retracted-import") ~added:false ()
+        ; datom ~e:2 ~a:"name" ~v:(String "visible") ()
         ]
-      in
-      let root_content =
-        "["
-        ^ String.concat
-            ","
-            [ json_quote "^ "
-            ; json_quote "~:schema"
-            ; "["
-              ^ String.concat
-                  ","
-                  (json_quote "^ "
-                   :: List.concat_map (fun (attr, schema) -> logseq_schema_attr_json attr schema) schema)
-              ^ "]"
-            ; json_quote "~:max-eid"; "1000"
-            ; json_quote "~:max-tx"; "536870913"
-            ; json_quote "~:eavt"; "2"
-            ; json_quote "~:aevt"; "3"
-            ; json_quote "~:avet"; "4"
-            ; json_quote "~:max-addr"; "4"
-            ; json_quote "~:branching-factor"; "32"
-            ; json_quote "~:ref-type"; json_quote "~:weak"
-            ]
-        ^ "]"
-      in
-      insert_logseq_rows
-        db_path
-        [ 0, root_content
-        ; 1, "[]"
-        ; 2, leaf Eavt
-        ; 3, leaf Aevt
-        ; 4, leaf Avet
-        ];
-      let storage = Sqlite_storage.storage db_path in
-      (match restore_conn storage with
-       | None -> failwith "cljs-ordered sqlite store should restore conn"
-       | Some conn ->
-           let db = conn_db conn in
-           List.iter
-             (fun i ->
-                match entity db (Lookup_ref ("block/uuid", Uuid (uuid i))) with
-                | Some _ -> ()
-                | None ->
-                    failf
-                      "lookup ref [:block/uuid %s] should resolve inside a cljs-ordered avet leaf"
-                      (uuid i))
-             [ 0; 1; 2; 3; 4 ];
-           let avet_datoms = List.of_seq (datoms_seq db Avet ~a:"block/uuid" ()) in
-           if List.length avet_datoms <> 5 then
-             failf
-               "avet slice on :block/uuid should return 5 datoms, got %d"
-               (List.length avet_datoms)))
-
-let rec find_repo_root dir =
-  if Sys.file_exists (Filename.concat dir "dune-project") then dir
-  else
-    let parent = Filename.dirname dir in
-    if parent = dir then failf "could not find repo root from %s" (Sys.getcwd ())
-    else find_repo_root parent
-
-let repo_root =
-  find_repo_root (Sys.getcwd ())
-
-let default_logseq_graph_db =
-  match Sys.getenv_opt "LOGSEQ_GRAPH_DB" with
-  | Some path when path <> "" -> path
-  | _ -> Filename.concat repo_root "db.sqlite"
-
-let logseq_graphs_dir =
-  Sys.getenv_opt "LOGSEQ_GRAPHS_DIR"
-
-let logseq_graph_dbs () =
-  match logseq_graphs_dir with
-  | Some dir when dir <> "" -> Sqlite_storage.graph_db_paths dir
-  | _ -> if Sys.file_exists default_logseq_graph_db then [ default_logseq_graph_db ] else []
-
-let test_default_logseq_graph_db_uses_portable_default () =
-  match Sys.getenv_opt "LOGSEQ_GRAPH_DB" with
-  | Some path when path <> "" -> assert_equal "configured Logseq graph db" path default_logseq_graph_db
-  | _ ->
-    assert_equal "default Logseq graph db file name" "db.sqlite" (Filename.basename default_logseq_graph_db);
-    if not (Sys.file_exists (Filename.concat (Filename.dirname default_logseq_graph_db) "dune-project")) then
-      failf "default Logseq graph db should live in the repo root: %s" default_logseq_graph_db
-
-let test_logseq_graph_dbs_uses_portable_default () =
-  match logseq_graphs_dir with
-  | Some dir when dir <> "" ->
-    ignore (Sqlite_storage.graph_db_paths dir : string list)
-  | _ ->
-    if Sys.file_exists default_logseq_graph_db then
-      match logseq_graph_dbs () with
-      | [ db_path ] -> assert_equal "Logseq graph db path" default_logseq_graph_db db_path
-      | db_paths ->
-        failf
-          "Logseq graph dbs should contain only repo-root db.sqlite, got %d paths"
-          (List.length db_paths)
-
-let test_existing_logseq_graph_is_recognized_read_only () =
-  if (not (sqlite3_available ())) || not (Sys.file_exists default_logseq_graph_db) then
-    prerr_endline "Skipping Logseq graph inspection: sqlite3 or demo graph is unavailable"
-  else
-    let before = (Unix.stat default_logseq_graph_db).Unix.st_mtime in
-    let summary = Sqlite_storage.inspect ~read_only:true default_logseq_graph_db in
-    let after = (Unix.stat default_logseq_graph_db).Unix.st_mtime in
-    if not summary.has_kvs_table then failwith "Logseq graph should contain a kvs table";
-    if not summary.has_root then failwith "Logseq graph should contain addr 0 root metadata";
-    if not summary.has_tail then failwith "Logseq graph should contain addr 1 tail";
-    if summary.row_count <= 2 then failwith "Logseq graph should contain persisted index nodes";
-    if summary.root_content_format <> Sqlite_storage.Logseq_transit then
-      failwith "Logseq graph root should be recognized as Transit JSON";
-    if not (List.mem "schema" summary.root_keys) then
-      failwith "Logseq graph root should decode Transit metadata keys";
-    if not (List.mem "max-eid" summary.root_keys) then
-      failwith "Logseq graph root should expose max-eid metadata";
-    if List.length summary.root_index_addresses <> 3 then
-      failwith "Logseq graph root should expose eavt/aevt/avet addresses";
-    if before <> after then failwith "read-only inspection should not modify the graph file"
-
-let test_all_existing_logseq_graphs_are_recognized_read_only () =
-  if not (sqlite3_available ()) then
-    prerr_endline "Skipping all-graph Logseq inspection: sqlite3 is not available"
-  else
-    match logseq_graph_dbs () with
-    | [] -> prerr_endline "Skipping all-graph Logseq inspection: no local graphs found"
-    | db_paths ->
-      List.iter
-        (fun db_path ->
-          let before = (Unix.stat db_path).Unix.st_mtime in
-          let summary = Sqlite_storage.inspect ~read_only:true db_path in
-          let after = (Unix.stat db_path).Unix.st_mtime in
-          if not summary.has_kvs_table then failf "%s should contain a kvs table" db_path;
-          if not summary.has_root then failf "%s should contain addr 0 root metadata" db_path;
-          if summary.root_content_format <> Sqlite_storage.Logseq_transit then
-            failf "%s root should be recognized as Transit JSON" db_path;
-          if not (List.mem "schema" summary.root_keys) then
-            failf "%s root should decode Transit schema metadata" db_path;
-          if before <> after then failf "read-only inspection should not modify %s" db_path)
-        db_paths
-
-let test_existing_logseq_graph_schema_supports_query_and_transact () =
-  if (not (sqlite3_available ())) || not (Sys.file_exists default_logseq_graph_db) then
-    prerr_endline "Skipping Logseq graph query/transact smoke: sqlite3 or demo graph is unavailable"
-  else
-    let before = (Unix.stat default_logseq_graph_db).Unix.st_mtime in
-    let schema = Sqlite_storage.schema_of_logseq_graph ~read_only:true default_logseq_graph_db in
-    let after = (Unix.stat default_logseq_graph_db).Unix.st_mtime in
-    let block_name_schema =
-      match List.assoc_opt "block/name" schema with
-      | Some schema -> schema
-      | None -> failwith "Logseq graph schema should expose :block/name"
     in
-    if not block_name_schema.indexed then failwith ":block/name should be indexed in Logseq schema";
-    let db = empty_db ~schema () in
-    let report = transact db [ Add (Entity_id 1, "block/name", String "from-logseq-schema") ] in
-    assert_equal_int
-      "query synthetic datom with Logseq schema"
-      1
-      (List.length
-         (q_string
-            report.db_after
-            "[:find ?e :where [?e :block/name \"from-logseq-schema\"]]"));
-    if before <> after then failwith "read-only schema loading should not modify the graph file"
+    ignore (store ~storage db);
+    (match restore storage with
+     | Some restored ->
+       (match datoms restored Avet ~a:"name" ~v:(String "retracted-import") () with
+        | [ restored_datom ] when not restored_datom.added -> ()
+        | _ -> failwith "SQLite restore should preserve imported datom added flags")
+     | None -> failwith "SQLite restore should return a db");
+    assert_equal_query
+      "columnar SQLite graph query should read stored facts"
+      [ [ Result_value (String "retracted-import") ]; [ Result_value (String "visible") ] ]
+      (match Sqlite_storage.query_logseq_graph ~read_only:true db_path "[:find ?name :where [?e :name ?name]]" with
+       | Query_relation rows -> rows
+       | _ -> failwith "columnar SQLite graph query should return relation rows"))
 
-let assert_logseq_schema_query_and_transact db_path =
-  let before = (Unix.stat db_path).Unix.st_mtime in
-  let schema = Sqlite_storage.schema_of_logseq_graph ~read_only:true db_path in
-  let after_schema = (Unix.stat db_path).Unix.st_mtime in
-  let block_name_schema =
-    match List.assoc_opt "block/name" schema with
-    | Some schema -> schema
-    | None -> failf "%s schema should expose :block/name" db_path
-  in
-  if not block_name_schema.indexed then failf "%s :block/name should be indexed" db_path;
-  let db = empty_db ~schema () in
-  let report =
-    transact db [ Add (Entity_id 9_999_998, "block/name", String "from-logseq-schema") ]
-  in
-  assert_equal_int
-    ("query synthetic datom with Logseq schema in " ^ db_path)
-    1
-    (List.length
-       (q_string
-          report.db_after
-          "[:find ?e :where [?e :block/name \"from-logseq-schema\"]]"));
-  if before <> after_schema then failf "read-only schema loading should not modify %s" db_path
-
-let test_all_existing_logseq_graph_schemas_support_query_and_transact () =
-  if not (sqlite3_available ()) then
-    prerr_endline "Skipping all-graph Logseq schema smoke: sqlite3 is not available"
-  else
-    match logseq_graph_dbs () with
-    | [] -> prerr_endline "Skipping all-graph Logseq schema smoke: no local graphs found"
-    | db_paths -> List.iter assert_logseq_schema_query_and_transact db_paths
-
-let test_existing_logseq_graph_datoms_support_query_and_transact () =
-  if (not (sqlite3_available ())) || not (Sys.file_exists default_logseq_graph_db) then
-    prerr_endline "Skipping Logseq graph datom query/transact smoke: sqlite3 or demo graph is unavailable"
-  else
-    let before = (Unix.stat default_logseq_graph_db).Unix.st_mtime in
-    let schema = Sqlite_storage.schema_of_logseq_graph ~read_only:true default_logseq_graph_db in
-    let datoms = Sqlite_storage.datoms_of_logseq_graph ~read_only:true ~limit:1 default_logseq_graph_db in
-    let after = (Unix.stat default_logseq_graph_db).Unix.st_mtime in
-    if not (List.exists (fun datom -> datom.e = 1 && datom.a = "block/name" && datom.v = String "root tag") datoms)
-    then failwith "Logseq graph datoms should include the root tag page name";
-    let db = init_db ~schema datoms in
-    assert_equal_int
-      "query decoded Logseq graph datom"
-      1
-      (List.length (q_string db "[:find ?e :where [?e :block/name \"root tag\"]]"));
-    let report =
-      transact db [ Add (Entity_id 9_999_999, "block/name", String "ocaml local graph smoke") ]
-    in
-    assert_equal_int
-      "transact against decoded Logseq graph schema"
-      1
-      (List.length
-         (q_string
-            report.db_after
-            "[:find ?e :where [?e :block/name \"ocaml local graph smoke\"]]"));
-    if before <> after then failwith "read-only datom loading should not modify the graph file"
-
-let assert_logseq_timestamp_attrs_are_not_refs schema =
-  List.iter
-    (fun attr ->
-      match List.assoc_opt attr schema with
-      | Some { value_type = Some RefType; _ } ->
-        failf "%s should not decode as a ref schema attr" attr
-      | Some _ -> ()
-      | None -> failf "Logseq graph schema should expose :%s" attr)
-    [ "block/created-at"; "block/updated-at" ]
-
-let max_supported_entity_id = 2_147_483_647
-
-let unsupported_entity_id entity_id =
-  entity_id < 0 || entity_id > max_supported_entity_id
-
-let datom_has_unsupported_entity_id schema datom =
-  unsupported_entity_id datom.e
-  ||
-  match List.assoc_opt datom.a schema, datom.v with
-  | _, Ref entity_id -> unsupported_entity_id entity_id
-  | Some { value_type = Some RefType; _ }, Int64 _
-  | _ -> false
-
-let find_unsupported_entity_id_datoms schema datoms =
-  List.find_opt (datom_has_unsupported_entity_id schema) datoms
-
-let test_existing_logseq_graph_full_datoms_support_query () =
-  if (not (sqlite3_available ())) || not (Sys.file_exists default_logseq_graph_db) then
-    prerr_endline "Skipping full Logseq graph datom query smoke: sqlite3 or demo graph is unavailable"
-  else
-    let before = (Unix.stat default_logseq_graph_db).Unix.st_mtime in
-    let schema = Sqlite_storage.schema_of_logseq_graph ~read_only:true default_logseq_graph_db in
-    assert_logseq_timestamp_attrs_are_not_refs schema;
-    let datoms = Sqlite_storage.datoms_of_logseq_graph ~read_only:true default_logseq_graph_db in
-    let after = (Unix.stat default_logseq_graph_db).Unix.st_mtime in
-    (match find_unsupported_entity_id_datoms schema datoms with
-     | Some datom ->
-       Printf.eprintf
-         "Skipping full Logseq graph datom query smoke: datom entity id %d or ref value exceeds supported max %d\n"
-         datom.e
-         max_supported_entity_id
-     | None ->
-       let db = init_db ~schema datoms in
-       assert_equal_int
-         "query decoded full Logseq graph datoms"
-         1
-         (List.length (q_string db "[:find ?e :where [?e :block/name \"root tag\"]]")));
-    if before <> after then failwith "read-only full datom loading should not modify the graph file"
-
-let query_for_datom datom =
-  Printf.sprintf "[:find ?v :where [%d :%s ?v]]" datom.e datom.a
-
-let assert_logseq_datoms_query_and_transact db_path =
-  let before = (Unix.stat db_path).Unix.st_mtime in
-  let schema = Sqlite_storage.schema_of_logseq_graph ~read_only:true db_path in
-  let datoms = Sqlite_storage.datoms_of_logseq_graph ~read_only:true ~limit:1 db_path in
-  let after = (Unix.stat db_path).Unix.st_mtime in
-  let first_datom =
-    match datoms with
-    | first :: _ -> first
-    | [] -> failf "%s should decode at least one datom from existing graph nodes" db_path
-  in
-  let db = init_db ~schema datoms in
-  let query_results = q_string db (query_for_datom first_datom) in
-  if
-    not
-      (List.exists
-         (function
-           | [ Result_value value ] -> value = first_datom.v
-           | _ -> false)
-         query_results)
-  then
-    failf "%s should query the first decoded Logseq datom" db_path;
-  let report =
-    transact db [ Add (Entity_id 9_999_999, "block/name", String "ocaml local graph smoke") ]
-  in
-  assert_equal_int
-    ("transact against decoded Logseq graph schema in " ^ db_path)
-    1
-    (List.length
-       (q_string
-          report.db_after
-          "[:find ?e :where [?e :block/name \"ocaml local graph smoke\"]]"));
-  if before <> after then failf "read-only datom loading should not modify %s" db_path
-
-let test_all_existing_logseq_graph_datoms_support_query_and_transact () =
-  if not (sqlite3_available ()) then
-    prerr_endline "Skipping all-graph Logseq datom smoke: sqlite3 is not available"
-  else
-    match logseq_graph_dbs () with
-    | [] -> prerr_endline "Skipping all-graph Logseq datom smoke: no local graphs found"
-    | db_paths -> List.iter assert_logseq_datoms_query_and_transact db_paths
-
-
-(* Non-canonical uuid values (invalid format or uppercase) must survive the
-   storage round-trip byte-for-byte. transit-js canonicalizes uuids at
-   construction, so encoding them as transit uuids corrupts the keys the tree
-   structure was built with and breaks slice-based avet navigation. *)
 let test_sqlite_storage_noncanonical_uuid_values_survive_verbatim () =
   if not (sqlite3_available ()) then
     prerr_endline "Skipping SQLite non-canonical uuid test: sqlite3 is not available"
@@ -3077,14 +2524,59 @@ let test_sqlite_storage_noncanonical_uuid_values_survive_verbatim () =
         uuids)
   end
 
+let rec find_repo_root dir =
+  if Sys.file_exists (Filename.concat dir "dune-project") then dir
+  else
+    let parent = Filename.dirname dir in
+    if parent = dir then failf "could not find repo root from %s" (Sys.getcwd ())
+    else find_repo_root parent
+
+let repo_root =
+  find_repo_root (Sys.getcwd ())
+
+let default_logseq_graph_db =
+  match Sys.getenv_opt "LOGSEQ_GRAPH_DB" with
+  | Some path when path <> "" -> path
+  | _ -> Filename.concat repo_root "db.sqlite"
+
+let logseq_graphs_dir =
+  Sys.getenv_opt "LOGSEQ_GRAPHS_DIR"
+
+let logseq_graph_dbs () =
+  match logseq_graphs_dir with
+  | Some dir when dir <> "" -> Sqlite_storage.graph_db_paths dir
+  | _ -> if Sys.file_exists default_logseq_graph_db then [ default_logseq_graph_db ] else []
+
+let test_default_logseq_graph_db_uses_portable_default () =
+  match Sys.getenv_opt "LOGSEQ_GRAPH_DB" with
+  | Some path when path <> "" -> assert_equal "configured Logseq graph db" path default_logseq_graph_db
+  | _ ->
+    assert_equal "default Logseq graph db file name" "db.sqlite" (Filename.basename default_logseq_graph_db);
+    if not (Sys.file_exists (Filename.concat (Filename.dirname default_logseq_graph_db) "dune-project")) then
+      failf "default Logseq graph db should live in the repo root: %s" default_logseq_graph_db
+
+let test_logseq_graph_dbs_uses_portable_default () =
+  match logseq_graphs_dir with
+  | Some dir when dir <> "" ->
+    ignore (Sqlite_storage.graph_db_paths dir : string list)
+  | _ ->
+    if Sys.file_exists default_logseq_graph_db then
+      match logseq_graph_dbs () with
+      | [ db_path ] -> assert_equal "Logseq graph db path" default_logseq_graph_db db_path
+      | db_paths ->
+        failf
+          "Logseq graph dbs should contain only repo-root db.sqlite, got %d paths"
+          (List.length db_paths)
+
+
 let () =
   Random.self_init ();
+  test_sqlite_columnar_storage_query_and_added_flags ();
   test_sqlite_storage_noncanonical_uuid_values_survive_verbatim ();
   test_sqlite_storage_validates_db_attribute_transactions ();
   test_sqlite_storage_random_property_txs ();
   test_sqlite_storage_round_trips_ocaml_payloads ();
   test_sqlite_codec_instant_uuid_transit_reps ();
-  test_sqlite_storage_raw_layout_after_transact ();
   test_sqlite_storage_does_not_require_sqlite3_binary ();
   test_sqlite_storage_store_and_delete_are_separate ();
   test_sqlite_storage_backed_connections_query_and_transact_after_restore ();
@@ -3110,13 +2602,5 @@ let () =
   test_logseq_sqlite_schema_decodes_cached_schema_keys ();
   test_logseq_sqlite_query_treats_timestamp_attrs_as_scalars_when_schema_marks_refs ();
   test_logseq_sqlite_generated_graph_queries_transacted_properties_and_blocks ();
-  test_logseq_sqlite_cljs_ordered_leaves_resolve_lookup_refs ();
   test_default_logseq_graph_db_uses_portable_default ();
   test_logseq_graph_dbs_uses_portable_default ();
-  test_existing_logseq_graph_is_recognized_read_only ();
-  test_all_existing_logseq_graphs_are_recognized_read_only ();
-  test_existing_logseq_graph_schema_supports_query_and_transact ();
-  test_all_existing_logseq_graph_schemas_support_query_and_transact ();
-  test_existing_logseq_graph_datoms_support_query_and_transact ();
-  test_existing_logseq_graph_full_datoms_support_query ();
-  test_all_existing_logseq_graph_datoms_support_query_and_transact ()

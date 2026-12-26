@@ -1,6 +1,6 @@
 open Datascript_types
 
-module PSet = Persistent_sorted_set
+module CStore = Columnar_store
 
 let tx0 = 0x20000000
 
@@ -63,13 +63,14 @@ let normalize_datom_for_schema schema d =
   Util.normalize_datom_value d
 
 let empty_index index =
-  PSet.empty_by ~cmp:(Util.compare_datom index) ()
+  CStore.view (CStore.empty_store ()) index
 
-let build_index index datoms =
-  let cmp = Util.compare_datom index in
-  let items = Array.of_list datoms in
-  Array.sort cmp items;
-  PSet.of_sorted_array_by ~cmp items
+let views_of_store store =
+  CStore.view store Eavt, CStore.view store Aevt, CStore.view store Avet
+
+let with_index_store db store =
+  let eavt_index, aevt_index, avet_index = views_of_store store in
+  { db with eavt_index; aevt_index; avet_index }
 
 let duplicate_datoms datoms =
   let datoms = List.sort (Util.compare_datom Eavt) datoms in
@@ -103,11 +104,6 @@ let duplicate_datoms_by_attr duplicate_datoms =
   Hashtbl.iter (fun attr datoms -> Hashtbl.replace table attr (List.rev datoms)) table;
   table
 
-let build_avet_index schema datoms =
-  datoms
-  |> List.filter (fun d -> Schema.schema_attr_is_avet_accessible schema d.a)
-  |> build_index Avet
-
 let datoms_by_attr datoms =
   let table = Hashtbl.create 1024 in
   List.iter
@@ -133,9 +129,8 @@ let invalidate_attr_tables db =
     }
 
 let set_indexes_from_datoms db datoms =
-  let eavt_index = build_index Eavt datoms in
-  let aevt_index = build_index Aevt datoms in
-  let avet_index = build_avet_index db.schema datoms in
+  let store = CStore.build_store (Schema.schema_attr_is_avet_accessible db.schema) datoms in
+  let eavt_index, aevt_index, avet_index = views_of_store store in
   let duplicate_datoms = duplicate_datoms datoms in
   let duplicate_aevt_datoms = List.sort (Util.compare_datom Aevt) duplicate_datoms in
   let duplicate_avet_datoms =
@@ -151,8 +146,8 @@ let set_indexes_from_datoms db datoms =
     eavt_index
   ; aevt_index
   ; avet_index
-  ; aevt_by_attr = datoms_by_attr (PSet.to_list aevt_index)
-  ; avet_by_attr = datoms_by_attr (PSet.to_list avet_index)
+  ; aevt_by_attr = datoms_by_attr (CStore.to_list aevt_index)
+  ; avet_by_attr = datoms_by_attr (CStore.to_list avet_index)
   ; eavt_entity_memo = Hashtbl.create 0
   ; avet_scan_memo = Hashtbl.create 0
   ; duplicate_datoms
@@ -165,29 +160,31 @@ let set_indexes_from_datoms db datoms =
   }
 
 let eavt_datoms db =
-  PSet.to_list db.eavt_index @ db.duplicate_datoms |> List.sort (Util.compare_datom Eavt)
+  CStore.to_list db.eavt_index @ db.duplicate_datoms |> List.sort (Util.compare_datom Eavt)
 
 let refresh_indexes db =
   set_indexes_from_datoms db (eavt_datoms db)
 
-let add_datoms_to_index include_datom datoms index_set =
+let add_datoms_to_columnar_store schema datoms store =
   List.fold_left
-    (fun index_set datom ->
-      if include_datom datom then PSet.add datom index_set else index_set)
-    index_set
+    (fun store datom ->
+      fst (CStore.add_datom_to_store (Schema.schema_attr_is_avet_accessible schema datom.a) store datom))
+    store
     datoms
+
+let ensure_index_accessibility db =
+  let store =
+    CStore.ensure_av_indexes
+      (Schema.schema_attr_is_avet_accessible db.schema)
+      db.eavt_index.ci_store
+  in
+  with_index_store db store
 
 let refresh_indexes_with_added_datoms db added_datoms =
   let max_datom_e = List.fold_left (fun max_e d -> max max_e d.e) db.max_datom_e added_datoms in
-  { db with
-    eavt_index = add_datoms_to_index (fun _ -> true) added_datoms db.eavt_index
-  ; aevt_index = add_datoms_to_index (fun _ -> true) added_datoms db.aevt_index
-  ; avet_index =
-      add_datoms_to_index
-        (fun d -> Schema.schema_attr_is_avet_accessible db.schema d.a)
-        added_datoms
-        db.avet_index
-  ; duplicate_datoms = db.duplicate_datoms
+  let store = add_datoms_to_columnar_store db.schema added_datoms db.eavt_index.ci_store in
+  { (ensure_index_accessibility (with_index_store db store)) with
+    duplicate_datoms = db.duplicate_datoms
   ; duplicate_aevt_datoms = db.duplicate_aevt_datoms
   ; duplicate_avet_datoms = db.duplicate_avet_datoms
   ; duplicate_eavt_by_entity = db.duplicate_eavt_by_entity
@@ -198,25 +195,12 @@ let refresh_indexes_with_added_datoms db added_datoms =
   |> invalidate_attr_tables
 
 let find_active_datom_by_fact db datom =
-  let bound = { datom with tx = tx0; added = true } in
-  let compare_to_fact left right =
-    let cmp = compare left.e right.e in
-    if cmp <> 0 then cmp
-    else
-      let cmp = Util.compare_attr left.a right.a in
-      if cmp <> 0 then cmp else Util.compare_value left.v right.v
-  in
-  let cmp left right =
-    if right == bound then
-      compare_to_fact left right
-    else
-      Util.compare_datom Eavt left right
-  in
   let duplicate_matches =
     Option.value (Hashtbl.find_opt db.duplicate_eavt_by_entity datom.e) ~default:[]
     |> List.filter (fun active -> active.a = datom.a && value_equal active.v datom.v)
   in
-  match PSet.slice ~from_:bound ~to_:bound ~cmp db.eavt_index @ duplicate_matches with
+  let indexed_matches = CStore.scan_prefix ~e:datom.e ~a:datom.a ~v:datom.v db.eavt_index |> List.of_seq in
+  match indexed_matches @ duplicate_matches with
   | [] -> None
   | first :: rest ->
     Some
@@ -239,15 +223,14 @@ let with_fresh_scan_memos db =
   }
 
 let add_datom_to_indexes db datom =
-  { (with_fresh_scan_memos db) with
-    eavt_index = PSet.add datom db.eavt_index
-  ; aevt_index = PSet.add datom db.aevt_index
-  ; avet_index =
-      if Schema.schema_attr_is_avet_accessible db.schema datom.a then
-        PSet.add datom db.avet_index
-      else
-        db.avet_index
-  ; max_datom_e = max db.max_datom_e datom.e
+  let store, _ =
+    CStore.add_datom_to_store
+      (Schema.schema_attr_is_avet_accessible db.schema datom.a)
+      db.eavt_index.ci_store
+      datom
+  in
+  { (with_index_store (with_fresh_scan_memos db) store) with
+    max_datom_e = max db.max_datom_e datom.e
   }
 
 let remove_facts_from_duplicate_tables db actives =
@@ -303,17 +286,16 @@ let refresh_indexes_with_tx_data db tx_data =
           match find_active_datom_by_fact db datom with
           | None -> db, removed
           | Some active ->
-            ( { (with_fresh_scan_memos db) with
-                eavt_index = PSet.remove active db.eavt_index
-              ; aevt_index = PSet.remove active db.aevt_index
-              ; avet_index = PSet.remove active db.avet_index
-              }
-            , active :: removed ))
+            let store, _ = CStore.remove_datom_from_store db.eavt_index.ci_store active in
+            (with_index_store (with_fresh_scan_memos db) store, active :: removed))
       (db, [])
       tx_data
   in
   let db = remove_facts_from_duplicate_tables db removed_actives in
-  invalidate_attr_tables db
+  let schema_may_have_changed =
+    List.exists (fun datom -> List.mem datom.a Schema.schema_fields) tx_data
+  in
+  invalidate_attr_tables (if schema_may_have_changed then ensure_index_accessibility db else db)
 
 let with_datoms db datoms =
   set_indexes_from_datoms db datoms
@@ -470,52 +452,14 @@ let duplicate_attr_datoms db index attr =
   | Avet -> Option.value (Hashtbl.find_opt db.duplicate_avet_by_attr attr) ~default:[]
   | Eavt -> duplicate_index_datoms db index
 
-let primary_attr_datoms db index attr =
-  let attr_prefix_datoms index index_set =
-    let bound = datom ~e:0 ~a:attr ~v:Nil () in
-    let compare_prefix left right = Util.compare_attr left.a right.a in
-    let cmp left right =
-      if right == bound then compare_prefix left right
-      else if left == bound then -compare_prefix right left
-      else Util.compare_datom index left right
-    in
-    PSet.slice ~from_:bound ~to_:bound ~cmp index_set
-  in
-  match index with
-  | Aevt ->
-    (match Hashtbl.find_opt db.aevt_by_attr attr with
-     | Some datoms -> datoms
-     | None ->
-       let datoms = attr_prefix_datoms Aevt db.aevt_index in
-       Hashtbl.replace db.aevt_by_attr attr datoms;
-       datoms)
-  | Avet ->
-    (match Hashtbl.find_opt db.avet_by_attr attr with
-     | Some datoms -> datoms
-     | None ->
-       let datoms = attr_prefix_datoms Avet db.avet_index in
-       Hashtbl.replace db.avet_by_attr attr datoms;
-       datoms)
-  | Eavt -> PSet.to_list db.eavt_index
-
 let duplicate_prefix_datoms db index e a =
   match index, e, a with
   | Eavt, Some entity_id, _ -> Option.value (Hashtbl.find_opt db.duplicate_eavt_by_entity entity_id) ~default:[]
   | (Aevt | Avet), _, Some attr -> duplicate_attr_datoms db index attr
   | _ -> duplicate_index_datoms db index
 
-let exact_sorted_slice cmp bound datoms =
-  let rec drop_before = function
-    | datom :: rest when cmp datom bound < 0 -> drop_before rest
-    | datoms -> take_equal [] datoms
-  and take_equal acc = function
-    | datom :: rest when cmp datom bound = 0 -> take_equal (datom :: acc) rest
-    | _ -> List.rev acc
-  in
-  drop_before datoms
-
 let raw_index_datoms_list db index =
-  merge_sorted_datoms index (stored_index db index |> PSet.to_list) (duplicate_index_datoms db index)
+  merge_sorted_datoms index (stored_index db index |> CStore.to_list) (duplicate_index_datoms db index)
 
 let visible_index_datoms db index =
   let datoms = raw_index_datoms_list db index in
@@ -525,14 +469,14 @@ let visible_index_datoms db index =
 
 let index_datoms_seq db index =
   match db.duplicate_datoms with
-  | [] -> stored_index db index |> PSet.seq |> PSet.to_seq
+  | [] -> stored_index db index |> CStore.seq
   | _ -> raw_index_datoms_list db index |> List.to_seq
 
 let reverse_index_datoms_seq db index =
   match db.duplicate_datoms with
-  | [] -> stored_index db index |> PSet.rslice_seq |> PSet.to_seq
+  | [] -> stored_index db index |> CStore.rseq
   | _ ->
-    let indexed = stored_index db index |> PSet.rslice_seq |> PSet.to_seq in
+    let indexed = stored_index db index |> CStore.rseq in
     let duplicates = duplicate_index_datoms db index |> List.rev |> List.to_seq in
     merge_sorted_datom_seqs
       (fun left right -> Util.compare_datom index right left)
@@ -571,145 +515,64 @@ let values_compare_equal context actual expected =
 let matches_value context maybe expected =
   Option.fold ~none:true ~some:(fun actual -> values_compare_equal context actual expected) maybe
 
-type bound_fields =
-  { bound_e : bool
-  ; bound_a : bool
-  ; bound_v : bool
-  ; bound_tx : bool
-  }
-
-let bound_datom ?(e = 0) ?(a = "") ?(v = Nil) ?(tx = tx0) () =
-  { e; a; v; tx; added = true }
-
 let first_nonzero4 first second third fourth =
   if first <> 0 then first
   else if second <> 0 then second
   else if third <> 0 then third
   else fourth
 
-let compare_bound_e fields left right =
-  if fields.bound_e then compare left.e right.e else 0
+let compare_optional actual = function
+  | Some expected -> compare actual expected
+  | None -> 0
 
-let compare_bound_a fields left right =
-  if fields.bound_a then Util.compare_attr left.a right.a else 0
+let compare_optional_with compare_item actual = function
+  | Some expected -> compare_item actual expected
+  | None -> 0
 
-let compare_bound_v context fields left right =
-  if fields.bound_v then context.compare_value left.v right.v else 0
-
-let compare_bound_tx fields left right =
-  if fields.bound_tx then compare left.tx right.tx else 0
-
-let compare_bound_fields context fields left right = function
+let compare_datom_to_bound context index d e a v tx =
+  match index with
   | Eavt ->
-    let cmp = compare_bound_e fields left right in
-    if cmp <> 0 then cmp else
-    let cmp = compare_bound_a fields left right in
-    if cmp <> 0 then cmp else
-    let cmp = compare_bound_v context fields left right in
-    if cmp <> 0 then cmp else compare_bound_tx fields left right
+    first_nonzero4
+      (compare_optional d.e e)
+      (compare_optional_with Util.compare_attr d.a a)
+      (compare_optional_with context.compare_value d.v v)
+      (compare_optional d.tx tx)
   | Aevt ->
-    let cmp = compare_bound_a fields left right in
-    if cmp <> 0 then cmp else
-    let cmp = compare_bound_e fields left right in
-    if cmp <> 0 then cmp else
-    let cmp = compare_bound_v context fields left right in
-    if cmp <> 0 then cmp else compare_bound_tx fields left right
+    first_nonzero4
+      (compare_optional_with Util.compare_attr d.a a)
+      (compare_optional d.e e)
+      (compare_optional_with context.compare_value d.v v)
+      (compare_optional d.tx tx)
   | Avet ->
-    let cmp = compare_bound_a fields left right in
-    if cmp <> 0 then cmp else
-    let cmp = compare_bound_v context fields left right in
-    if cmp <> 0 then cmp else
-    let cmp = compare_bound_e fields left right in
-    if cmp <> 0 then cmp else compare_bound_tx fields left right
+    first_nonzero4
+      (compare_optional_with Util.compare_attr d.a a)
+      (compare_optional_with context.compare_value d.v v)
+      (compare_optional d.e e)
+      (compare_optional d.tx tx)
 
-let slice_cmp context index from_bound from_fields to_bound to_fields left right =
-  if right == from_bound then
-    compare_bound_fields context from_fields left right index
-  else if left == from_bound then
-    -compare_bound_fields context from_fields right left index
-  else if right == to_bound then
-    compare_bound_fields context to_fields left right index
-  else if left == to_bound then
-    -compare_bound_fields context to_fields right left index
-  else
-    Util.compare_datom index left right
-
-let single_field_prefix_cmp index bound left right =
-  let compare_bound left right =
-    match index with
-    | Eavt -> compare left.e right.e
-    | Aevt | Avet -> Util.compare_attr left.a right.a
-  in
-  if right == bound then
-    compare_bound left right
-  else if left == bound then
-    -compare_bound right left
-  else
-    Util.compare_datom index left right
-
-let exact_prefix_slice_cmp context index bound bound_fields =
-  match index, bound_fields with
-  | Eavt, { bound_e = true; bound_a = false; bound_v = false; bound_tx = false }
-  | Aevt, { bound_e = false; bound_a = true; bound_v = false; bound_tx = false }
-  | Avet, { bound_e = false; bound_a = true; bound_v = false; bound_tx = false } ->
-    single_field_prefix_cmp index bound
-  | _ -> slice_cmp context index bound bound_fields bound bound_fields
-
-let fields ?(e = false) ?(a = false) ?(v = false) ?(tx = false) () =
-  { bound_e = e; bound_a = a; bound_v = v; bound_tx = tx }
-
-let exact_prefix_bound index e a v tx =
+let exact_prefix_supported index e a v tx =
   match index with
   | Eavt ->
     (match e, a, v, tx with
-     | Some e, None, None, None ->
-       Some (bound_datom ~e (), fields ~e:true ())
-     | Some e, Some a, None, None ->
-       Some (bound_datom ~e ~a (), fields ~e:true ~a:true ())
-     | Some e, Some a, Some v, None ->
-       Some (bound_datom ~e ~a ~v (), fields ~e:true ~a:true ~v:true ())
-     | Some e, Some a, Some v, Some tx ->
-       Some (bound_datom ~e ~a ~v ~tx (), fields ~e:true ~a:true ~v:true ~tx:true ())
-     | _ -> None)
+     | Some _, None, None, None
+     | Some _, Some _, None, None
+     | Some _, Some _, Some _, None
+     | Some _, Some _, Some _, Some _ -> true
+     | _ -> false)
   | Aevt ->
     (match a, e, v, tx with
-     | Some a, None, None, None ->
-       Some (bound_datom ~a (), fields ~a:true ())
-     | Some a, Some e, None, None ->
-       Some (bound_datom ~e ~a (), fields ~e:true ~a:true ())
-     | Some a, Some e, Some v, None ->
-       Some (bound_datom ~e ~a ~v (), fields ~e:true ~a:true ~v:true ())
-     | Some a, Some e, Some v, Some tx ->
-       Some (bound_datom ~e ~a ~v ~tx (), fields ~e:true ~a:true ~v:true ~tx:true ())
-     | _ -> None)
+     | Some _, None, None, None
+     | Some _, Some _, None, None
+     | Some _, Some _, Some _, None
+     | Some _, Some _, Some _, Some _ -> true
+     | _ -> false)
   | Avet ->
     (match a, v, e, tx with
-     | Some a, None, None, None ->
-       Some (bound_datom ~a (), fields ~a:true ())
-     | Some a, Some v, None, None ->
-       Some (bound_datom ~a ~v (), fields ~a:true ~v:true ())
-     | Some a, Some v, Some e, None ->
-       Some (bound_datom ~e ~a ~v (), fields ~e:true ~a:true ~v:true ())
-     | Some a, Some v, Some e, Some tx ->
-       Some (bound_datom ~e ~a ~v ~tx (), fields ~e:true ~a:true ~v:true ~tx:true ())
-     | _ -> None)
-
-(* Upstream `-rseek-datoms` bounds the reverse slice at the *end* of the
-   matched component range: missing e/tx components default to emax/txmax
-   while missing a/v components act as wildcards (cmp returns 0 for nil).
-   Reusing [bound_datom] defaults (e = 0, tx = tx0) would instead position
-   the bound at the *start* of the range. *)
-let rseek_prefix_bound e a v tx =
-  let emax = max_int in
-  let txmax = max_int in
-  Some
-    ( bound_datom
-        ~e:(Option.value e ~default:emax)
-        ~a:(Option.value a ~default:"")
-        ~v:(Option.value v ~default:Nil)
-        ~tx:(Option.value tx ~default:txmax)
-        ()
-    , fields ~e:true ~a:(Option.is_some a) ~v:(Option.is_some v) ~tx:true () )
+     | Some _, None, None, None
+     | Some _, Some _, None, None
+     | Some _, Some _, Some _, None
+     | Some _, Some _, Some _, Some _ -> true
+     | _ -> false)
 
 (* Bounded index scans repeat many times per page render: attribute
    lookups, reference visibility checks and batch assembly re-seek the
@@ -756,153 +619,87 @@ let memoized_scan memo key scan =
       Hashtbl.replace memo key Scan_observed;
       scan ()
 
-let memoized_entity_scan context db eid =
-  match exact_prefix_bound Eavt (Some eid) None None None with
-  | None -> Seq.empty
-  | Some (entity_bound, entity_fields) ->
-      let entity_cmp = exact_prefix_slice_cmp context Eavt entity_bound entity_fields in
-      let scan () =
-        PSet.slice_seq ~from_:entity_bound ~to_:entity_bound ~cmp:entity_cmp (stored_index db Eavt)
-        |> PSet.to_seq
-      in
-      memoized_scan db.eavt_entity_memo eid scan
+let memoized_entity_scan db eid =
+  let scan () = CStore.scan_prefix ~e:eid (stored_index db Eavt) in
+  memoized_scan db.eavt_entity_memo eid scan
 
 (* Same per-db memoization for exact (attr, value) Avet seeks: reverse-ref
    and reaction lookups repeat the same bounded scan many times within a
    page render. *)
-let memoized_avet_scan context db attr value =
-  let key = (attr, value) in
-  match exact_prefix_bound Avet None (Some attr) (Some value) None with
-  | None -> Seq.empty
-  | Some (scan_bound, scan_fields) ->
-      let scan_cmp = exact_prefix_slice_cmp context Avet scan_bound scan_fields in
-      let scan () =
-        PSet.slice_seq ~from_:scan_bound ~to_:scan_bound ~cmp:scan_cmp (stored_index db Avet)
-        |> PSet.to_seq
-      in
-      memoized_scan db.avet_scan_memo key scan
+let memoized_avet_scan db attr value =
+  let scan () = CStore.scan_prefix ~a:attr ~v:value (stored_index db Avet) in
+  memoized_scan db.avet_scan_memo (attr, value) scan
+
+let scan_constraints_match context e a v tx datom =
+  matches e datom.e
+  && matches a datom.a
+  && matches_value context v datom.v
+  && matches tx datom.tx
+
+let exact_component_matches a v tx datom =
+  (match a with Some expected -> String.equal datom.a expected | None -> true)
+  && (match v with Some expected -> Util.compare_value datom.v expected = 0 | None -> true)
+  && (match tx with Some expected -> datom.tx = expected | None -> true)
+
+let primary_exact_scan db index e a v tx =
+  match index, e, a, v with
+  | Eavt, Some eid, _, _ ->
+    memoized_entity_scan db eid |> Seq.filter (exact_component_matches a v tx)
+  | Avet, None, Some attr, Some value ->
+    memoized_avet_scan db attr value |> Seq.filter (exact_component_matches a v tx)
+  | _ -> CStore.scan_prefix ?e ?a ?v ?tx (stored_index db index)
 
 let exact_prefix_datoms context db index e a v tx =
-  match exact_prefix_bound index e a v tx with
-  | None -> None
-  | Some (bound, bound_fields) ->
-    (match index, e, a, v, tx with
-     | (Aevt | Avet), None, Some attr, None, None when db.duplicate_datoms <> [] ->
-       let indexed = primary_attr_datoms db index attr in
-       let duplicates = duplicate_attr_datoms db index attr in
-       Some (merge_sorted_datom_seqs (Util.compare_datom index) (List.to_seq indexed) (List.to_seq duplicates))
-     | _ ->
-       let cmp = exact_prefix_slice_cmp context index bound bound_fields in
-       (match index, a, db.duplicate_datoms with
-        | (Aevt | Avet), Some attr, _ :: _ ->
-          let indexed = primary_attr_datoms db index attr |> exact_sorted_slice cmp bound in
-          let duplicates = duplicate_prefix_datoms db index e a |> exact_sorted_slice cmp bound in
-          Some (merge_sorted_datom_seqs (Util.compare_datom index) (List.to_seq indexed) (List.to_seq duplicates))
-        | _ ->
-          let stored_slice () =
-            match index, e, a, v, tx with
-            | Eavt, Some eid, _, _, _ ->
-              memoized_entity_scan context db eid
-              |> Seq.filter (fun datom -> cmp datom bound = 0)
-            | Avet, None, Some attr, Some value, None ->
-              memoized_avet_scan context db attr value
-            | _ ->
-              (PSet.slice_seq ~from_:bound ~to_:bound ~cmp (stored_index db index)) |> PSet.to_seq
-          in
-          (match db.duplicate_datoms with
-           | [] -> Some (stored_slice ())
-           | _ ->
-             let indexed = stored_slice () in
-             let duplicates = duplicate_prefix_datoms db index e a |> exact_sorted_slice cmp bound in
-             Some (merge_sorted_datom_seqs (Util.compare_datom index) indexed (List.to_seq duplicates)))))
+  if not (exact_prefix_supported index e a v tx) then None
+  else
+    let indexed = primary_exact_scan db index e a v tx in
+    match db.duplicate_datoms with
+    | [] -> Some indexed
+    | _ ->
+      let duplicates =
+        duplicate_prefix_datoms db index e a
+        |> List.filter (scan_constraints_match context e a v tx)
+        |> List.to_seq
+      in
+      Some (merge_sorted_datom_seqs (Util.compare_datom index) indexed duplicates)
 
 let exact_prefix_datoms_list context db index e a v tx =
-  match exact_prefix_bound index e a v tx with
-  | None -> None
-  | Some (bound, bound_fields) ->
-    let cmp = exact_prefix_slice_cmp context index bound bound_fields in
-    (match db.duplicate_datoms with
-     | [] ->
-       (match index, e, a, v, tx with
-        | Eavt, Some eid, _, _, _ ->
-          Some
-            (memoized_entity_scan context db eid
-             |> Seq.filter (fun datom -> cmp datom bound = 0)
-             |> List.of_seq)
-        | Avet, None, Some attr, Some value, None ->
-          Some (memoized_avet_scan context db attr value |> List.of_seq)
-        | _ ->
-          Some
-            ((PSet.slice_seq ~from_:bound ~to_:bound ~cmp (stored_index db index))
-             |> PSet.seq_to_list))
-     | _ ->
-       exact_prefix_datoms context db index e a v tx
-       |> Option.map List.of_seq)
+  exact_prefix_datoms context db index e a v tx |> Option.map List.of_seq
 
 let lower_prefix_datoms context db index e a v tx =
-  match exact_prefix_bound index e a v tx with
-  | None -> None
-  | Some (bound, bound_fields) ->
-    let cmp = slice_cmp context index bound bound_fields bound bound_fields in
-    let indexed =
-      match index, e, a, v, tx with
-      | (Aevt | Avet), None, Some attr, None, None when db.duplicate_datoms <> [] ->
-        primary_attr_datoms db index attr
-        |> List.filter (fun datom -> cmp datom bound >= 0)
+  if not (exact_prefix_supported index e a v tx) then None
+  else
+    let indexed = CStore.seek_prefix ?e ?a ?v ?tx (stored_index db index) in
+    match db.duplicate_datoms with
+    | [] -> Some indexed
+    | _ ->
+      let duplicates =
+        duplicate_prefix_datoms db index e a
+        |> List.filter (fun datom -> compare_datom_to_bound context index datom e a v tx >= 0)
         |> List.to_seq
-      | _ -> (PSet.slice_seq ~from_:bound ~cmp (stored_index db index)) |> PSet.to_seq
-    in
-    (match db.duplicate_datoms with
-     | [] -> Some indexed
-     | _ ->
-       let duplicates = duplicate_prefix_datoms db index e a |> List.filter (fun datom -> cmp datom bound >= 0) in
-       Some (merge_sorted_datom_seqs (Util.compare_datom index) indexed (List.to_seq duplicates)))
+      in
+      Some (merge_sorted_datom_seqs (Util.compare_datom index) indexed duplicates)
 
 let reverse_upper_prefix_datoms context db index e a v tx =
-  match rseek_prefix_bound e a v tx with
-  | None -> None
-  | Some (bound, bound_fields) ->
-    let cmp = slice_cmp context index bound bound_fields bound bound_fields in
-    let indexed =
-      match index, e, a, v, tx with
-      | (Aevt | Avet), None, Some attr, None, None when db.duplicate_datoms <> [] ->
-        primary_attr_datoms db index attr
-        |> List.filter (fun datom -> cmp datom bound <= 0)
+  if not (exact_prefix_supported index e a v tx) then None
+  else
+    let indexed = CStore.rseek_prefix ?e ?a ?v ?tx (stored_index db index) in
+    match db.duplicate_datoms with
+    | [] -> Some indexed
+    | _ ->
+      let duplicates =
+        duplicate_prefix_datoms db index e a
+        |> List.filter (fun datom -> compare_datom_to_bound context index datom e a v tx <= 0)
         |> List.rev
         |> List.to_seq
-      | _ -> PSet.rslice_seq ~from_:bound ~cmp (stored_index db index) |> PSet.to_seq
-    in
-    (match db.duplicate_datoms with
-     | [] -> Some indexed
-     | _ ->
-       let duplicates = duplicate_prefix_datoms db index e a |> List.filter (fun datom -> cmp datom bound <= 0) |> List.rev in
-       Some
-         (merge_sorted_datom_seqs
-            (fun left right -> Util.compare_datom index right left)
-            indexed
-            (List.to_seq duplicates)))
+      in
+      Some
+        (merge_sorted_datom_seqs
+           (fun left right -> Util.compare_datom index right left)
+           indexed
+           duplicates)
 
 let avet_range_datoms context db attr start stop =
-  let from_bound =
-    match start with
-    | Some value -> bound_datom ~a:attr ~v:value ()
-    | None -> bound_datom ~a:attr ()
-  in
-  let from_fields =
-    match start with
-    | Some _ -> fields ~a:true ~v:true ()
-    | None -> fields ~a:true ()
-  in
-  let to_bound =
-    match stop with
-    | Some value -> bound_datom ~a:attr ~v:value ()
-    | None -> bound_datom ~a:attr ()
-  in
-  let to_fields =
-    match stop with
-    | Some _ -> fields ~a:true ~v:true ()
-    | None -> fields ~a:true ()
-  in
   let lower_matches datom =
     match start with
     | None -> datom.a = attr
@@ -913,16 +710,7 @@ let avet_range_datoms context db attr start stop =
     | None -> datom.a = attr
     | Some stop -> datom.a = attr && context.compare_value datom.v stop <= 0
   in
-  let indexed =
-    match db.duplicate_datoms with
-    | [] ->
-      let cmp = slice_cmp context Avet from_bound from_fields to_bound to_fields in
-      PSet.slice_seq ~from_:from_bound ~to_:to_bound ~cmp db.avet_index |> PSet.to_seq
-    | _ ->
-      primary_attr_datoms db Avet attr
-      |> List.filter (fun datom -> lower_matches datom && upper_matches datom)
-      |> List.to_seq
-  in
+  let indexed = CStore.scan_avet_range db.avet_index attr start stop in
   match db.duplicate_datoms with
   | [] -> indexed
   | _ ->
@@ -964,14 +752,14 @@ let search_datoms context db index ?e ?a ?v ?tx () =
     | Some datoms -> datoms, true
     | None -> index_datoms_seq db index, false
   in
-  let exact_attr_prefix =
-    match index, e, a, v, tx with
-    | Aevt, None, Some _, None, None -> exact
+  let exact_needs_value_filter =
+    match index, e, a, v with
+    | Aevt, None, Some _, Some _ -> exact
     | _ -> false
   in
   let datoms = Query_timeout.scan datoms in
   let datoms =
-    if exact_attr_prefix || (e, a, v, tx) = (None, None, None, None) then
+    if (exact && not exact_needs_value_filter) || (e, a, v, tx) = (None, None, None, None) then
       datoms
     else
       datoms
@@ -985,53 +773,8 @@ let datoms context db index ?e ?a ?v ?tx () =
 
 let fold_datoms f init context db index ?e ?a ?v ?tx () =
   validate_index_access context db index a;
-  let v = resolved_value_option_for_optional_attr context db a v in
-  let prefix_v, prefix_tx =
-    match index, e, a, v with
-    | Aevt, None, Some _, Some _ -> None, None
-    | _ -> v, tx
-  in
-  let exact_attr_prefix =
-    match index, e, a, v, tx with
-    | Aevt, None, Some _, None, None -> true
-    | _ -> false
-  in
-  let fold_filter acc datom =
-    if matches e datom.e && matches a datom.a && matches_value context v datom.v && matches tx datom.tx then
-      f acc datom
-    else
-      acc
-  in
-  let fold_filter_pred acc datom =
-    match db.filter_pred with
-    | None -> f acc datom
-    | Some pred -> if pred datom then f acc datom else acc
-  in
-  let fold_filter_and_pred acc datom =
-    match db.filter_pred with
-    | Some pred when not (pred datom) -> acc
-    | _ -> fold_filter acc datom
-  in
-  match db.duplicate_datoms, exact_prefix_bound index e a prefix_v prefix_tx with
-  | [], Some (bound, bound_fields) ->
-    let cmp = exact_prefix_slice_cmp context index bound bound_fields in
-    let seq = (PSet.slice_seq ~from_:bound ~to_:bound ~cmp (stored_index db index)) in
-    let fold =
-      match exact_attr_prefix || (e, a, v, tx) = (None, None, None, None), db.filter_pred with
-      | true, None -> f
-      | true, Some _ -> fold_filter_pred
-      | false, None -> fold_filter
-      | false, Some _ -> fold_filter_and_pred
-    in
-    PSet.fold_seq (Query_timeout.fold fold) init seq
-  | [], None when (e, a, v, tx) = (None, None, None, None) ->
-    (match db.filter_pred with
-     | None -> PSet.fold (Query_timeout.fold f) init (stored_index db index)
-     | Some pred ->
-       let fold acc datom = if pred datom then f acc datom else acc in
-       PSet.fold (Query_timeout.fold fold) init (stored_index db index))
-  | _ ->
-    search_datoms context db index ?e ?a ?v ?tx () |> Seq.fold_left f init
+  search_datoms context db index ?e ?a ?v ?tx ()
+  |> Seq.fold_left (Query_timeout.fold f) init
 
 let apply_filter_pred_list db datoms =
   match db.filter_pred with
@@ -1051,13 +794,13 @@ let datoms_list_fast context db index ?e ?a ?v ?tx () =
     | Some datoms -> datoms, true
     | None -> raw_index_datoms_list db index, false
   in
-  let exact_attr_prefix =
-    match index, e, a, v, tx with
-    | Aevt, None, Some _, None, None -> exact
+  let exact_needs_value_filter =
+    match index, e, a, v with
+    | Aevt, None, Some _, Some _ -> exact
     | _ -> false
   in
   let datoms =
-    if exact_attr_prefix || (e, a, v, tx) = (None, None, None, None) then
+    if (exact && not exact_needs_value_filter) || (e, a, v, tx) = (None, None, None, None) then
       datoms
     else
       datoms
@@ -1080,35 +823,6 @@ let find_datom context db index ?e ?a ?v ?tx () =
 
 let find_datom_ref context db index ?e ?a ?v ?tx () =
   datoms_ref context db index ?e ?a ?v ?tx () |> Seq.uncons |> Option.map fst
-
-let compare_optional actual = function
-  | Some expected -> compare actual expected
-  | None -> 0
-
-let compare_optional_with compare_item actual = function
-  | Some expected -> compare_item actual expected
-  | None -> 0
-
-let compare_datom_to_bound context index d e a v tx =
-  match index with
-  | Eavt ->
-    first_nonzero4
-      (compare_optional d.e e)
-      (compare_optional_with Util.compare_attr d.a a)
-      (compare_optional_with context.compare_value d.v v)
-      (compare_optional d.tx tx)
-  | Aevt ->
-    first_nonzero4
-      (compare_optional_with Util.compare_attr d.a a)
-      (compare_optional d.e e)
-      (compare_optional_with context.compare_value d.v v)
-      (compare_optional d.tx tx)
-  | Avet ->
-    first_nonzero4
-      (compare_optional_with Util.compare_attr d.a a)
-      (compare_optional_with context.compare_value d.v v)
-      (compare_optional d.e e)
-      (compare_optional d.tx tx)
 
 let seek_datoms context db index ?e ?a ?v ?tx () =
   validate_index_access context db index a;

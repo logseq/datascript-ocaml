@@ -1,6 +1,6 @@
 open Datascript_types
 
-module PSet = Persistent_sorted_set
+module CStore = Columnar_store
 
 type context =
   { next_db_uid : unit -> int
@@ -12,19 +12,10 @@ type context =
 let serializable db =
   { serializable_schema = db.schema
   ; serializable_datoms =
-      PSet.to_list db.eavt_index @ db.duplicate_datoms |> List.sort (Util.compare_datom Eavt)
+      CStore.to_list db.eavt_index @ db.duplicate_datoms |> List.sort (Util.compare_datom Eavt)
   ; serializable_max_eid = db.max_eid
   ; serializable_max_tx = db.max_tx
   }
-
-let empty_index index =
-  PSet.empty_by ~cmp:(Util.compare_datom index) ()
-
-let index_from_datoms index datoms =
-  let cmp = Util.compare_datom index in
-  let items = Array.of_list datoms in
-  Array.sort cmp items;
-  PSet.of_sorted_array_by ~cmp items
 
 let duplicate_datoms datoms =
   let datoms = List.sort (Util.compare_datom Eavt) datoms in
@@ -85,9 +76,12 @@ let from_serializable context snapshot =
   let duplicate_avet_datoms = duplicate_avet_datoms schema duplicate_datoms in
   { db_uid = context.next_db_uid ()
   ; schema
-  ; eavt_index = index_from_datoms Eavt datoms
-  ; aevt_index = empty_index Aevt
-  ; avet_index = empty_index Avet
+  ; eavt_index =
+      CStore.view
+        (CStore.build_store (Schema.schema_attr_is_avet_accessible schema) datoms)
+        Eavt
+  ; aevt_index = CStore.view (CStore.empty_store ()) Aevt
+  ; avet_index = CStore.view (CStore.empty_store ()) Avet
   ; aevt_by_attr = Hashtbl.create 0
   ; avet_by_attr = Hashtbl.create 0
   ; eavt_entity_memo = Hashtbl.create 0

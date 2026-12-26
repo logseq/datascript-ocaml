@@ -1,6 +1,5 @@
 open Datascript
 
-module PSet = Persistent_sorted_set
 module Transit = Transit_native.Transit.Json
 
 type content_format =
@@ -208,10 +207,6 @@ let transit_of_value_type = function
   | InstantType -> Transit.Keyword "db.type/instant"
   | TupleType -> Transit.Keyword "db.type/tuple"
 
-let transit_of_ref_type = function
-  | PSet.Strong -> Transit.Keyword "strong"
-  | PSet.Weak -> Transit.Keyword "weak"
-
 let transit_of_tuple_attrs attrs =
   Transit.Array (List.map (fun attr -> Transit.Keyword attr) attrs)
 
@@ -278,37 +273,62 @@ let datom_to_transit datom =
     ; Transit.Int tx
     ]
 
-let index_metadata_to_transit metadata =
+let int_array_to_transit values =
+  Transit.Array (List.map (fun value -> Transit.Int value) (Array.to_list values))
+
+let value_array_to_transit values =
+  Transit.Array (List.map value_to_transit (Array.to_list values))
+
+let bool_array_to_transit values =
+  Transit.Array (List.map (fun value -> Transit.Bool value) (Array.to_list values))
+
+let address_array_to_transit values =
+  Transit.Array (List.map (fun value -> Transit.String value) (Array.to_list values))
+
+let columnar_ev_block_to_transit block =
   Transit.Map
-    [ Transit.Keyword "count", Transit.Int metadata.storage_index_count
-    ; Transit.Keyword "shift", Transit.Int metadata.storage_index_shift
+    [ Transit.Keyword "kind", Transit.Keyword "columnar-ev"
+    ; Transit.Keyword "entities", int_array_to_transit block.cev_entities
+    ; Transit.Keyword "values", value_array_to_transit block.cev_values
+    ; Transit.Keyword "txs", int_array_to_transit block.cev_txs
+    ; Transit.Keyword "added", bool_array_to_transit block.cev_added
     ]
 
-let optional_metadata_entry key = function
-  | Some metadata -> [ Transit.Keyword key, index_metadata_to_transit metadata ]
-  | None -> []
+let columnar_av_block_to_transit block =
+  Transit.Map
+    [ Transit.Keyword "kind", Transit.Keyword "columnar-av"
+    ; Transit.Keyword "entities", int_array_to_transit block.cav_entities
+    ; Transit.Keyword "values", value_array_to_transit block.cav_values
+    ; Transit.Keyword "txs", int_array_to_transit block.cav_txs
+    ; Transit.Keyword "added", bool_array_to_transit block.cav_added
+    ]
+
+let columnar_table_to_transit table =
+  Transit.Map
+    [ Transit.Keyword "attr", Transit.Keyword table.storage_table_attr
+    ; Transit.Keyword "rows", Transit.Int table.storage_table_rows
+    ; Transit.Keyword "ev-blocks", address_array_to_transit table.storage_table_ev_blocks
+    ; Transit.Keyword "ev-rows", int_array_to_transit table.storage_table_ev_rows
+    ; Transit.Keyword "av-blocks",
+      (match table.storage_table_av_blocks with
+       | Some addresses -> address_array_to_transit addresses
+       | None -> Transit.Null)
+    ; Transit.Keyword "av-rows",
+      (match table.storage_table_av_rows with
+       | Some rows -> int_array_to_transit rows
+       | None -> Transit.Null)
+    ]
 
 let storage_root_to_transit root =
   Transit.Map
-    ([ Transit.Keyword "schema", schema_to_transit ~eids:root.storage_schema_idents root.storage_schema
-     ; Transit.Keyword "max-eid", Transit.Int root.storage_max_eid
-     ; Transit.Keyword "max-tx", Transit.Int root.storage_max_tx
-     ; Transit.Keyword "eavt", Transit.Int (sqlite_addr_of_storage_address root.storage_eavt)
-     ; Transit.Keyword "aevt", Transit.Int (sqlite_addr_of_storage_address root.storage_aevt)
-     ; Transit.Keyword "avet", Transit.Int (sqlite_addr_of_storage_address root.storage_avet)
-     ; Transit.Keyword "max-addr", Transit.Int root.storage_max_addr
-     ; Transit.Keyword "branching-factor", Transit.Int root.storage_branching_factor
-     ; Transit.Keyword "ref-type", transit_of_ref_type root.storage_ref_type
-     ]
-    @ optional_metadata_entry "eavt-metadata" root.storage_eavt_metadata
-    @ optional_metadata_entry "aevt-metadata" root.storage_aevt_metadata
-    @ optional_metadata_entry "avet-metadata" root.storage_avet_metadata)
-
-let storage_node_to_transit = function
-  | PSet.Leaf datoms ->
-    Transit.Map [ Transit.Keyword "keys", Transit.Array (List.map datom_to_transit (Array.to_list datoms)) ]
-  | PSet.Branch (keys, _child_addresses) ->
-    Transit.Map [ Transit.Keyword "keys", Transit.Array (List.map datom_to_transit (Array.to_list keys)) ]
+    [ Transit.Keyword "schema", schema_to_transit ~eids:root.storage_schema_idents root.storage_schema
+    ; Transit.Keyword "max-eid", Transit.Int root.storage_max_eid
+    ; Transit.Keyword "max-tx", Transit.Int root.storage_max_tx
+    ; Transit.Keyword "duplicate-datoms", Transit.Array (List.map datom_to_transit root.storage_duplicate_datoms)
+    ; Transit.Keyword "max-addr", Transit.Int root.storage_max_addr
+    ; Transit.Keyword "block-size", Transit.Int root.storage_block_size
+    ; Transit.Keyword "tables", Transit.Array (List.map columnar_table_to_transit root.storage_columnar_tables)
+    ]
 
 let storage_tail_to_transit groups =
   Transit.Array
@@ -317,19 +337,11 @@ let storage_tail_to_transit groups =
 
 let payload_to_transit = function
   | Storage_root root -> storage_root_to_transit root
-  | Storage_node node -> storage_node_to_transit node
+  | Storage_ev_block block -> columnar_ev_block_to_transit block
+  | Storage_av_block block -> columnar_av_block_to_transit block
   | Storage_tail groups -> storage_tail_to_transit groups
 
-let json_addresses_of_payload = function
-  | Storage_node (PSet.Branch (_, child_addresses)) ->
-    Some
-      (Yojson.Safe.to_string
-         (`List
-           (child_addresses
-            |> Array.to_list
-            |> List.map sqlite_addr_of_storage_address
-            |> List.map (fun address -> `Int address))))
-  | Storage_root _ | Storage_node (PSet.Leaf _) | Storage_tail _ -> None
+let json_addresses_of_payload _payload = None
 
 let payload_to_content payload =
   payload |> payload_to_transit |> Transit.to_string ~mode:Transit.Verbose
@@ -405,10 +417,6 @@ let schema_eids_of_transit = function
       | _ -> None)
   | _ -> []
 
-let ref_type_of_transit = function
-  | Transit.Keyword "weak" -> PSet.Weak
-  | Transit.Keyword "strong" | _ -> PSet.Strong
-
 let int_of_transit label value =
   match int_of_transit_value value with
   | Some value -> value
@@ -469,66 +477,122 @@ let addresses_of_json = function
          | _ -> invalid_arg "SQLite addresses JSON must contain integers")
      | _ -> invalid_arg "SQLite addresses column must be a JSON array")
 
-let storage_root_of_transit entries =
-  let find key =
-    match lookup_transit_key key entries with
-    | Some value -> value
-    | None -> invalid_arg ("storage root is missing :" ^ key)
-  in
-  let optional_metadata key =
-    match lookup_transit_key key entries with
-    | Some (Transit.Map metadata) ->
-      (match lookup_transit_key "count" metadata, lookup_transit_key "shift" metadata with
-       | Some count, Some shift ->
-         Some
-           { storage_index_count = int_of_transit "index metadata :count" count
-           ; storage_index_shift = int_of_transit "index metadata :shift" shift
-           }
-       | _ -> None)
-    | _ -> None
-  in
-  { storage_schema = schema_of_transit (find "schema")
-  ; storage_schema_idents = schema_eids_of_transit (find "schema")
-  ; storage_max_eid = int_of_transit "storage root :max-eid" (find "max-eid")
-  ; storage_max_tx = int_of_transit "storage root :max-tx" (find "max-tx")
-  ; storage_eavt =
-      storage_address_of_sqlite_addr (int_of_transit "storage root :eavt" (find "eavt"))
-  ; storage_aevt =
-      storage_address_of_sqlite_addr (int_of_transit "storage root :aevt" (find "aevt"))
-  ; storage_avet =
-      storage_address_of_sqlite_addr (int_of_transit "storage root :avet" (find "avet"))
-  ; storage_eavt_metadata = optional_metadata "eavt-metadata"
-  ; storage_aevt_metadata = optional_metadata "aevt-metadata"
-  ; storage_avet_metadata = optional_metadata "avet-metadata"
-  ; storage_duplicate_datoms = []
-  ; storage_max_addr = int_of_transit "storage root :max-addr" (find "max-addr")
-  ; storage_branching_factor = int_of_transit "storage root :branching-factor" (find "branching-factor")
-  ; storage_ref_type = ref_type_of_transit (find "ref-type")
-  }
+let int_array_of_transit label = function
+  | Transit.Array values | Transit.List values ->
+      Array.of_list (List.map (int_of_transit label) values)
+  | _ -> invalid_arg (label ^ " must be a Transit array")
 
-let storage_node_of_transit addresses entries =
-  let keys =
-    match lookup_transit_key "keys" entries with
-    | Some value -> datoms_of_transit value
-    | None -> invalid_arg "storage node is missing :keys"
-  in
-  match addresses_of_json addresses with
-  | [] -> PSet.Leaf (Array.of_list keys)
-  | child_addresses -> PSet.Branch (Array.of_list keys, Array.of_list child_addresses)
+let value_array_of_transit label = function
+  | Transit.Array values | Transit.List values ->
+      Array.of_list (List.map value_of_transit values)
+  | _ -> invalid_arg (label ^ " must be a Transit array")
+
+let bool_array_of_transit label = function
+  | Transit.Array values | Transit.List values ->
+      Array.of_list
+        (List.map
+           (function
+             | Transit.Bool value -> value
+             | _ -> invalid_arg (label ^ " entries must be Transit booleans"))
+           values)
+  | _ -> invalid_arg (label ^ " must be a Transit array")
+
+let added_array_of_transit entries rows =
+  match lookup_transit_key "added" entries with
+  | Some value -> bool_array_of_transit "columnar added flags" value
+  | None -> Array.make rows true
+
+let address_array_of_transit label = function
+  | Transit.Array values | Transit.List values ->
+      Array.of_list
+        (List.map
+           (function
+             | Transit.String address -> address
+             | Transit.Int address -> string_of_int address
+             | Transit.Int64 address -> Int64.to_string address
+             | _ -> invalid_arg (label ^ " must contain storage addresses"))
+           values)
+  | _ -> invalid_arg (label ^ " must be a Transit array")
+
+let require_transit_key key entries =
+  match lookup_transit_key key entries with
+  | Some value -> value
+  | None -> invalid_arg ("storage payload is missing :" ^ key)
+
+let columnar_ev_block_of_transit entries =
+  (let entities = int_array_of_transit "columnar EV entities" (require_transit_key "entities" entries) in
+   { cev_entities = entities
+   ; cev_values = value_array_of_transit "columnar EV values" (require_transit_key "values" entries)
+   ; cev_txs = int_array_of_transit "columnar EV txs" (require_transit_key "txs" entries)
+   ; cev_added = added_array_of_transit entries (Array.length entities)
+   ; cev_rows = Array.length entities
+   ; cev_load = None
+   ; cev_storage_address = None
+   })
+
+let columnar_av_block_of_transit entries =
+  (let entities = int_array_of_transit "columnar AV entities" (require_transit_key "entities" entries) in
+   { cav_entities = entities
+   ; cav_values = value_array_of_transit "columnar AV values" (require_transit_key "values" entries)
+   ; cav_txs = int_array_of_transit "columnar AV txs" (require_transit_key "txs" entries)
+   ; cav_added = added_array_of_transit entries (Array.length entities)
+   ; cav_rows = Array.length entities
+   ; cav_load = None
+   ; cav_storage_address = None
+   })
+
+let columnar_table_of_transit = function
+  | Transit.Map entries ->
+      { storage_table_attr =
+          (match keyword_of_transit (require_transit_key "attr" entries) with
+           | Some attr -> attr
+           | None -> invalid_arg "columnar table attr must be a keyword")
+      ; storage_table_rows = int_of_transit "columnar table rows" (require_transit_key "rows" entries)
+      ; storage_table_ev_blocks = address_array_of_transit "columnar EV blocks" (require_transit_key "ev-blocks" entries)
+      ; storage_table_ev_rows = int_array_of_transit "columnar EV rows" (require_transit_key "ev-rows" entries)
+      ; storage_table_av_blocks =
+          (match lookup_transit_key "av-blocks" entries with
+           | Some Transit.Null | None -> None
+           | Some value -> Some (address_array_of_transit "columnar AV blocks" value))
+      ; storage_table_av_rows =
+          (match lookup_transit_key "av-rows" entries with
+           | Some Transit.Null | None -> None
+           | Some value -> Some (int_array_of_transit "columnar AV rows" value))
+      }
+  | _ -> invalid_arg "columnar table metadata must be a Transit map"
+
+let columnar_tables_of_transit = function
+  | Transit.Array values | Transit.List values -> List.map columnar_table_of_transit values
+  | _ -> invalid_arg "storage root :tables must be a Transit array"
+
+let storage_root_of_transit entries =
+  { storage_schema = schema_of_transit (require_transit_key "schema" entries)
+  ; storage_schema_idents = schema_eids_of_transit (require_transit_key "schema" entries)
+  ; storage_max_eid = int_of_transit "storage root :max-eid" (require_transit_key "max-eid" entries)
+  ; storage_max_tx = int_of_transit "storage root :max-tx" (require_transit_key "max-tx" entries)
+  ; storage_duplicate_datoms =
+      (match lookup_transit_key "duplicate-datoms" entries with
+       | Some value -> datoms_of_transit value
+       | None -> [])
+  ; storage_max_addr = int_of_transit "storage root :max-addr" (require_transit_key "max-addr" entries)
+  ; storage_block_size = int_of_transit "storage root :block-size" (require_transit_key "block-size" entries)
+  ; storage_columnar_tables = columnar_tables_of_transit (require_transit_key "tables" entries)
+  }
 
 let storage_tail_of_transit = function
   | Transit.Array groups | Transit.List groups ->
     groups |> List.map datoms_of_transit
   | _ -> invalid_arg "storage tail must be a Transit array"
 
-let payload_of_transit ?addresses = function
+let payload_of_transit ?addresses:_ = function
   | Transit.Map entries ->
     if Option.is_some (lookup_transit_key "schema" entries) then
       Some (Storage_root (storage_root_of_transit entries))
-    else if Option.is_some (lookup_transit_key "keys" entries) then
-      Some (Storage_node (storage_node_of_transit addresses entries))
     else
-      None
+      (match lookup_transit_key "kind" entries with
+       | Some (Transit.Keyword "columnar-ev") -> Some (Storage_ev_block (columnar_ev_block_of_transit entries))
+       | Some (Transit.Keyword "columnar-av") -> Some (Storage_av_block (columnar_av_block_of_transit entries))
+       | _ -> None)
   | (Transit.Array _ | Transit.List _) as tail ->
     Some (Storage_tail (storage_tail_of_transit tail))
   | _ -> None
@@ -547,6 +611,22 @@ let payload_of_content ?addresses content =
 
 let create_kvs_table db_path =
   exec_sql db_path (kvs_schema ^ ";")
+
+let restore_payload_at_address ?(read_only = false) db_path address =
+  let addr = sqlite_addr_of_storage_address address in
+  let sql = Printf.sprintf "select content, addresses from kvs where addr = %d limit 1;" addr in
+  match
+    select_map ~read_only db_path sql (fun stmt ->
+      let content = Sqlite3.column_text stmt 0 in
+      let addresses =
+        match Sqlite3.column stmt 1 with
+        | Sqlite3.Data.NULL -> None
+        | _ -> Some (Sqlite3.column_text stmt 1)
+      in
+      content, addresses)
+  with
+  | [] -> None
+  | (content, addresses) :: _ -> payload_of_content ?addresses content
 
 let select_single_int ?(read_only = false) db_path sql =
   match select_map ~read_only db_path sql (fun stmt -> Sqlite3.column_int stmt 0) with
@@ -1296,18 +1376,44 @@ let parse_logseq_query_with_schema ?(read_only = false) db_path query_string =
   in
   schema, return, return_map, query
 
+let logseq_graph_has_columnar_storage ?(read_only = false) db_path =
+  try
+    match Transit.of_string (logseq_root_content ~read_only db_path) with
+    | Transit.Map entries -> Option.is_some (lookup_transit_key "tables" entries)
+    | _ -> false
+  with
+  | Transit.Decode_error _ | Yojson.Json_error _ | Invalid_argument _ -> false
+
 let query_logseq_graph ?(read_only = false) ?inputs db_path query_string =
   let schema, _, _, query = parse_logseq_query_with_schema ~read_only db_path query_string in
-  let has_rules_input =
-    match inputs with
-    | Some inputs -> List.exists (function Arg_rules _ -> true | _ -> false) inputs
-    | None -> false
-  in
-  let graph_datoms =
-    datoms_of_logseq_graph_for_attrs ~read_only db_path (if has_rules_input then [] else query_attrs query)
-  in
-  let db = init_db ~schema graph_datoms in
-  q_return_map_string ?inputs db query_string
+  if logseq_graph_has_columnar_storage ~read_only db_path then
+    let read_storage =
+      { storage_store = (fun _ -> invalid_arg "cannot write through a read-only graph query")
+      ; storage_restore = restore_payload_at_address ~read_only db_path
+      ; storage_list_addresses =
+          (fun () ->
+            select_map
+              ~read_only
+              db_path
+              "select addr from kvs order by addr;"
+              (fun stmt -> storage_address_of_sqlite_addr (Sqlite3.column_int stmt 0)))
+      ; storage_delete = (fun _ -> invalid_arg "cannot delete through a read-only graph query")
+      }
+    in
+    (match Datascript.restore read_storage with
+     | Some db -> q_return_map_string ?inputs db query_string
+     | None -> invalid_arg "columnar Logseq graph has no restorable root metadata")
+  else
+    let has_rules_input =
+      match inputs with
+      | Some inputs -> List.exists (function Arg_rules _ -> true | _ -> false) inputs
+      | None -> false
+    in
+    let graph_datoms =
+      datoms_of_logseq_graph_for_attrs ~read_only db_path (if has_rules_input then [] else query_attrs query)
+    in
+    let db = init_db ~schema graph_datoms in
+    q_return_map_string ?inputs db query_string
 
 let delete_sql addresses =
   match addresses with
@@ -1344,22 +1450,7 @@ let storage db_path =
        One transaction costs one commit's worth of syncs. *)
     if sql <> "" then exec_sql db_path ("begin immediate;" ^ sql ^ "commit;")
   in
-  let restore address =
-    let addr = sqlite_addr_of_storage_address address in
-    let sql = Printf.sprintf "select content, addresses from kvs where addr = %d limit 1;" addr in
-    match
-      select_map db_path sql (fun stmt ->
-        let content = Sqlite3.column_text stmt 0 in
-        let addresses =
-          match Sqlite3.column stmt 1 with
-          | Sqlite3.Data.NULL -> None
-          | _ -> Some (Sqlite3.column_text stmt 1)
-        in
-        content, addresses)
-    with
-    | [] -> None
-    | (content, addresses) :: _ -> payload_of_content ?addresses content
-  in
+  let restore address = restore_payload_at_address db_path address in
   let list_addresses () =
     select_map
       db_path

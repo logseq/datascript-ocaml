@@ -5,6 +5,9 @@ val scan_memo_cap : int ref
     larger than this are always served lazily. Tune per application:
     higher values cache more at a bounded eager cost per distinct scan. *)
 
+val memoized_entity_scan : db -> entity_id -> datom Seq.t
+val memoized_avet_scan : db -> attr -> value -> datom Seq.t
+
 val tx0 : tx
 val datom : ?tx:tx -> ?added:bool -> e:entity_id -> a:attr -> v:value -> unit -> datom
 val is_datom : datom -> bool
@@ -23,6 +26,7 @@ val normalize_datom_for_schema : schema -> datom -> datom
 val refresh_indexes : db -> db
 val refresh_indexes_with_added_datoms : db -> datom list -> db
 val refresh_indexes_with_tx_data : db -> datom list -> db
+val ensure_index_accessibility : db -> db
 val with_datoms : db -> datom list -> db
 val empty_db : core_context -> ?schema:schema -> ?storage:storage -> unit -> db
 val empty : core_context -> db -> db

@@ -17253,27 +17253,113 @@ let test_schema_unique_retraction_allows_later_duplicates () =
        | (entity_id, _, _) :: _ -> entity_id
        | [] -> -1)
 
-let test_schema_index_retraction_removes_later_avet_access () =
+let test_avet_accessibility_covers_dynamic_and_reverse_scans () =
+  let unindexed = { indexed with indexed = false } in
   let db =
+    init_db
+      ~schema:[ "z/indexed", indexed; "a/unindexed", unindexed ]
+      [ datom ~e:1 ~a:"z/indexed" ~v:(String "indexed") ()
+      ; datom ~e:1 ~a:"a/unindexed" ~v:(String "unindexed") ()
+      ]
+  in
+  let reverse = rseek_datoms db Avet ~a:"z/indexed" () in
+  if List.exists (fun datom -> datom.a = "a/unindexed") reverse then
+    failwith "reverse AVET scan should skip unindexed attributes";
+  let dynamic =
     empty_db ()
+    |> db_with [ Add (Entity_id 1, "email", String "preexisting@example.com") ]
     |> db_with
          [ Entity
-             { db_id = Some (Entity_id 516)
+             { db_id = Some (Entity_id 100)
              ; attrs =
                  [ "db/ident", One_value (Keyword "email")
                  ; "db/index", One_value (Bool true)
                  ]
              }
+         ]
+  in
+  (match datoms dynamic Avet ~a:"email" ~v:(String "preexisting@example.com") () with
+   | [ _ ] -> ()
+   | _ -> failwith "dynamic db/index should expose preexisting facts through AVET");
+  let dynamic = db_with [ Add (Entity_id 2, "email", String "new@example.com") ] dynamic in
+  match datoms dynamic Avet ~a:"email" ~v:(String "new@example.com") () with
+  | [ _ ] -> ()
+  | _ -> failwith "dynamic db/index should expose new facts through AVET"
+
+let test_schema_index_retraction_removes_later_avet_access () =
+  let storage = memory_storage () in
+  let db =
+    empty_db ~storage ()
+    |> db_with
+         [ Entity
+             { db_id = Some (Entity_id 516)
+             ; attrs =
+                 [ "db/ident", One_value (Keyword "email")
+                 ; "db/valueType", One_value (Keyword "db.type/string")
+                 ; "db/cardinality", One_value (Keyword "db.cardinality/one")
+                 ; "db/index", One_value (Bool true)
+                 ]
+             }
+         ; Entity
+             { db_id = Some (Entity_id 530)
+             ; attrs =
+                 [ "db/ident", One_value (Keyword "friend")
+                 ; "db/valueType", One_value (Keyword "db.type/ref")
+                 ; "db/cardinality", One_value (Keyword "db.cardinality/one")
+                 ; "db/index", One_value (Bool true)
+                 ]
+             }
+         ; Entity
+             { db_id = Some (Entity_id 531)
+             ; attrs =
+                 [ "db/ident", One_value (Keyword "username")
+                 ; "db/unique", One_value (Keyword "db.unique/identity")
+                 ; "db/index", One_value (Bool true)
+                 ]
+             }
          ; Add (Entity_id 1, "email", String "first@example.com")
+         ; Add (Entity_id 1, "friend", Ref 2)
+         ; Add (Entity_id 1, "username", String "first-user")
          ]
     |> db_with
          [ Retract (Entity_id 516, "db/index", Some (Bool true))
+         ; Retract (Entity_id 530, "db/index", Some (Bool true))
+         ; Retract (Entity_id 531, "db/index", Some (Bool true))
          ; Add (Entity_id 2, "email", String "second@example.com")
+         ; Add (Entity_id 2, "friend", Ref 3)
+         ; Add (Entity_id 2, "username", String "second-user")
          ]
   in
-  assert_raises_invalid_arg
-    "db/index retraction should remove later AVET access"
-    (fun () -> ignore (datoms db Avet ~a:"email" ()))
+  let assert_avet_visibility label db =
+    assert_raises_invalid_arg
+      (label ^ ": db/index retraction should remove later AVET access")
+      (fun () -> ignore (datoms db Avet ~a:"email" ()));
+    let avet_attrs = List.map (fun datom -> datom.a) (datoms db Avet ()) in
+    if List.exists (fun attr -> attr = "email") avet_attrs then
+      failwith (label ^ ": unbounded AVET should not contain unindexed email facts");
+    List.iter
+      (fun attr ->
+        if not (List.exists (fun existing -> existing = attr) avet_attrs) then
+          failwith (label ^ ": unbounded AVET should preserve automatic index for " ^ attr))
+      [ "friend"; "username" ];
+    assert_equal_triples
+      (label ^ ": ref attrs remain automatically indexed")
+      [ 1, "friend", Ref 2; 2, "friend", Ref 3 ]
+      (datoms db Avet ~a:"friend" ());
+    assert_equal_triples
+      (label ^ ": unique attrs remain automatically indexed")
+      [ 1, "username", String "first-user"; 2, "username", String "second-user" ]
+      (datoms db Avet ~a:"username" ())
+  in
+  assert_equal_triples
+    "db/index retraction must not remove email facts from EAVT"
+    [ 1, "email", String "first@example.com"; 2, "email", String "second@example.com" ]
+    (datoms db Eavt ~a:"email" ());
+  assert_avet_visibility "before re-open" db;
+  ignore (store db);
+  match restore storage with
+  | None -> failwith "schema index retraction db should re-open from storage"
+  | Some reopened -> assert_avet_visibility "after re-open" reopened
 
 let test_schema_component_retraction_stops_later_recursive_retracts () =
   let db =
@@ -18463,6 +18549,7 @@ let () =
   test_schema_entity_retractions_remove_schema_attrs ();
   test_schema_field_retractions_drop_stale_field_values ();
   test_schema_unique_retraction_allows_later_duplicates ();
+  test_avet_accessibility_covers_dynamic_and_reverse_scans ();
   test_schema_index_retraction_removes_later_avet_access ();
   test_schema_component_retraction_stops_later_recursive_retracts ();
   test_schema_transactions_reject_invalid_schema_entities ();

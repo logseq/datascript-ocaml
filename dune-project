@@ -7,7 +7,6 @@
  (name datascript_ocaml)
  (depends
   (ocaml (>= 5.1.1))
-  (persistent_sorted_set_ocaml (= dev))
   melange
   (odoc :with-doc)))
 
@@ -16,8 +15,8 @@
  (depends
   (ocaml (>= 5.1.1))
   (datascript_ocaml (= :version))
-  (persistent_sorted_set_ocaml (= dev))
   sqlite3
+  lmdb
   (melange-transit-native (= 0.1.2))
   yojson))
 
@@ -33,7 +32,6 @@
  (depends
   (ocaml (>= 5.1.1))
   (datascript_ocaml (= :version))
-  (persistent_sorted_set_ocaml (= dev))
   melange
   (melange-transit-melange (= 0.1.2))))
 

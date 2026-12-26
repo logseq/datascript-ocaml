@@ -29,7 +29,6 @@ module Serialize = Serialize
 module Storage = Storage
 module Util = Util
 module Upsert = Upsert
-module PSet = Persistent_sorted_set
 
 let validate_entity_id = Db_impl.validate_entity_id
 
@@ -256,17 +255,7 @@ let cas_expected_value_string = function
   | Some value -> edn_string_of_value value
 
 let find_avet_exact db attr value =
-  let bound = datom ~e:0 ~a:attr ~v:value () in
-  let compare_prefix left right =
-    let cmp = Util.compare_attr left.a right.a in
-    if cmp <> 0 then cmp else compare_value left.v right.v
-  in
-  let cmp left right =
-    if right == bound then compare_prefix left right
-    else if left == bound then -compare_prefix right left
-    else Util.compare_datom Avet left right
-  in
-  PSet.slice ~from_:bound ~to_:bound ~cmp db.avet_index
+  List.of_seq (Db_impl.memoized_avet_scan db attr value)
   @ List.filter
       (fun datom -> datom.a = attr && value_equal datom.v value)
       (Option.value (Hashtbl.find_opt db.duplicate_avet_by_attr attr) ~default:[])
@@ -276,38 +265,17 @@ let find_avet_exact db attr value =
     | Some pred -> pred datom
     | None -> true)
 
-(* All index datoms of one entity via a single eavt e-prefix slice. *)
+(* All index datoms of one entity via the columnar EV tables. *)
 let entity_index_datoms db entity_id =
-  let bound = datom ~e:entity_id ~a:"" ~v:Nil () in
-  let cmp left right = compare left.e right.e in
-  PSet.slice ~from_:bound ~to_:bound ~cmp db.eavt_index
+  Db_impl.memoized_entity_scan db entity_id |> List.of_seq
 
-(* Bounded (e, a) eavt slice — index datoms only. *)
+(* Bounded (e, a) entity scan — index datoms only. *)
 let entity_attr_index_datoms db entity_id attr =
-  let bound = datom ~e:entity_id ~a:attr ~v:Nil () in
-  let cmp left right =
-    match compare left.e right.e with
-    | 0 -> Util.compare_attr left.a right.a
-    | c -> c
-  in
-  PSet.slice ~from_:bound ~to_:bound ~cmp db.eavt_index
+  Columnar_store.scan_prefix ~e:entity_id ~a:attr db.eavt_index |> List.of_seq
 
 let find_eavt_exact db entity_id attr value =
-  let bound = datom ~e:entity_id ~a:attr ~v:value () in
-  let compare_prefix left right =
-    let cmp = compare left.e right.e in
-    if cmp <> 0 then cmp
-    else
-      let cmp = Util.compare_attr left.a right.a in
-      if cmp <> 0 then cmp else compare_value left.v right.v
-  in
-  let cmp left right =
-    if right == bound then compare_prefix left right
-    else if left == bound then -compare_prefix right left
-    else Util.compare_datom Eavt left right
-  in
   match
-    PSet.slice ~from_:bound ~to_:bound ~cmp db.eavt_index
+    (Columnar_store.scan_prefix ~e:entity_id ~a:attr ~v:value db.eavt_index |> List.of_seq)
     @ List.filter
         (fun datom -> datom.e = entity_id && datom.a = attr && value_equal datom.v value)
         (Option.value (Hashtbl.find_opt db.duplicate_eavt_by_entity entity_id) ~default:[])
@@ -815,6 +783,7 @@ let transact_apply_context : Transact_impl.apply_context =
   ; refresh_tuple_attrs_for_source = refresh_tuple_attrs_for_source_db
   ; refresh_db_indexes_with_added_datoms
   ; refresh_db_indexes_with_tx_data
+  ; ensure_db_index_accessibility = Db_impl.ensure_index_accessibility
   ; refresh_db_identity
   ; tx_memo = transact_tx_memo
   }
@@ -1347,32 +1316,22 @@ let pattern_value_needs_attr_resolution db attr value =
      | _ -> false)
 
 let primary_attr_datoms db index attr =
-  let attr_prefix_datoms index index_set =
-    let bound = datom ~e:0 ~a:attr ~v:Nil () in
-    let compare_prefix left right = Util.compare_attr left.a right.a in
-    let cmp left right =
-      if right == bound then compare_prefix left right
-      else if left == bound then -compare_prefix right left
-      else Util.compare_datom index left right
-    in
-    PSet.slice ~from_:bound ~to_:bound ~cmp index_set
-  in
   match index with
   | Aevt ->
     (match Hashtbl.find_opt db.aevt_by_attr attr with
      | Some datoms -> datoms
      | None ->
-       let datoms = attr_prefix_datoms Aevt db.aevt_index in
+       let datoms = Columnar_store.scan_prefix ~a:attr db.aevt_index |> List.of_seq in
        Hashtbl.replace db.aevt_by_attr attr datoms;
        datoms)
   | Avet ->
     (match Hashtbl.find_opt db.avet_by_attr attr with
      | Some datoms -> datoms
      | None ->
-       let datoms = attr_prefix_datoms Avet db.avet_index in
+       let datoms = Columnar_store.scan_prefix ~a:attr db.avet_index |> List.of_seq in
        Hashtbl.replace db.avet_by_attr attr datoms;
        datoms)
-  | Eavt -> PSet.to_list db.eavt_index
+  | Eavt -> Columnar_store.to_list db.eavt_index
 
 let primary_attr_datoms_seq db index ?e ~a ?v ?tx () =
   let datoms = primary_attr_datoms db index a in
