@@ -41,3 +41,13 @@ let () =
       failwith "restored smoke count differs")
     [restored.eavt_index;restored.aevt_index;restored.avet_index];
   if !reads <> 0 then failwith "restored smoke count loaded storage"
+
+let () =
+  let storage = memory_storage () in
+  let schema = schema_of_edn_string "{:parent {:db/valueType :db.type/ref} :label {:db/index true}}" in
+  let row a = datom ~e:1 ~a ~v:(Int64 7L) () in
+  ignore (store ~storage (init_db ~schema [row "parent"; row "label"; row "extra"]));
+  let db = Option.get (restore storage) in
+  let value a = (Option.get (find_datom db Eavt ~e:1 ~a ())).v in
+  if value "extra" <> Int64 7L || value "label" <> Int64 7L || value "parent" <> Ref 7 then
+    fail "Restoring a partial schema must only coerce the declared reference"

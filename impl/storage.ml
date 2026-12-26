@@ -122,7 +122,11 @@ let memoized_value_type_by_name schema =
       tbl
     end
   in
-  fun attr -> try Hashtbl.find tbl attr with Not_found -> None
+  (* Missing attributes are normal in a partial schema. Avoid a JavaScript
+     exception on every miss while keeping native hits allocation-free. *)
+  match Sys.backend_type with
+  | Native | Bytecode -> (fun attr -> try Hashtbl.find tbl attr with Not_found -> None)
+  | Other _ -> (fun attr -> Option.join (Hashtbl.find_opt tbl attr))
 
 let normalize_stored_datoms schema =
   let value_type_by_name = memoized_value_type_by_name schema in
