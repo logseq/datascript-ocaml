@@ -634,16 +634,16 @@ let slice_cmp context index from_bound from_fields to_bound to_fields left right
   else
     Util.compare_datom index left right
 
+let compare_single_field_prefix_bound index left right =
+  match index with
+  | Eavt -> compare left.e right.e
+  | Aevt | Avet -> Util.compare_attr left.a right.a
+
 let single_field_prefix_cmp index bound left right =
-  let compare_bound left right =
-    match index with
-    | Eavt -> compare left.e right.e
-    | Aevt | Avet -> Util.compare_attr left.a right.a
-  in
   if right == bound then
-    compare_bound left right
+    compare_single_field_prefix_bound index left right
   else if left == bound then
-    -compare_bound right left
+    -compare_single_field_prefix_bound index right left
   else
     Util.compare_datom index left right
 
