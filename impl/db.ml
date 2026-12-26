@@ -761,6 +761,30 @@ let memoized_scan memo key scan =
       Hashtbl.replace memo key Scan_observed;
       scan ()
 
+let memoized_scan_fold memo key scan_fold f init =
+  match Hashtbl.find_opt memo key with
+  | Some (Scan_cached datoms) -> List.fold_left f init datoms
+  | Some Scan_large -> scan_fold f init
+  | Some Scan_observed ->
+      let prefix = ref [] in
+      let length = ref 0 in
+      let too_large = ref false in
+      let collect acc datom =
+        if not !too_large then begin
+          if !length < !scan_memo_cap then prefix := datom :: !prefix
+          else too_large := true;
+          incr length
+        end;
+        f acc datom
+      in
+      let result = scan_fold collect init in
+      Hashtbl.replace memo key
+        (if !too_large then Scan_large else Scan_cached (List.rev !prefix));
+      result
+  | None ->
+      Hashtbl.replace memo key Scan_observed;
+      scan_fold f init
+
 let memoized_entity_scan context db eid =
   match exact_prefix_bound Eavt (Some eid) None None None with
   | None -> Seq.empty
@@ -771,6 +795,17 @@ let memoized_entity_scan context db eid =
         |> PSet.to_seq
       in
       memoized_scan db.eavt_entity_memo eid scan
+
+let memoized_entity_scan_fold context db eid f init =
+  match exact_prefix_bound Eavt (Some eid) None None None with
+  | None -> init
+  | Some (entity_bound, entity_fields) ->
+      let entity_cmp = exact_prefix_slice_cmp context Eavt entity_bound entity_fields in
+      let scan_fold f init =
+        PSet.fold_seq f init
+          (PSet.slice_seq ~from_:entity_bound ~to_:entity_bound ~cmp:entity_cmp (stored_index db Eavt))
+      in
+      memoized_scan_fold db.eavt_entity_memo eid scan_fold f init
 
 (* Same per-db memoization for exact (attr, value) Avet seeks: reverse-ref
    and reaction lookups repeat the same bounded scan many times within a
@@ -1035,26 +1070,35 @@ let fold_datoms f init context db index ?e ?a ?v ?tx () =
     | Some pred when not (pred datom) -> acc
     | _ -> fold_filter acc datom
   in
-  match db.duplicate_datoms, exact_prefix_bound index e a prefix_v prefix_tx with
-  | [], Some (bound, bound_fields) ->
-    let cmp = exact_prefix_slice_cmp context index bound bound_fields in
-    let seq = (PSet.slice_seq ~from_:bound ~to_:bound ~cmp (stored_index db index)) in
-    let fold =
-      match exact_attr_prefix || (e, a, v, tx) = (None, None, None, None), db.filter_pred with
-      | true, None -> f
-      | true, Some _ -> fold_filter_pred
-      | false, None -> fold_filter
-      | false, Some _ -> fold_filter_and_pred
+  match db.duplicate_datoms, index, e, a, v, tx with
+  | [], Eavt, Some eid, None, None, None ->
+    let exact_entity_fold =
+      match db.filter_pred with
+      | None -> f
+      | Some pred -> fun acc datom -> if pred datom then f acc datom else acc
     in
-    PSet.fold_seq (Query_timeout.fold fold) init seq
-  | [], None when (e, a, v, tx) = (None, None, None, None) ->
-    (match db.filter_pred with
-     | None -> PSet.fold (Query_timeout.fold f) init (stored_index db index)
-     | Some pred ->
-       let fold acc datom = if pred datom then f acc datom else acc in
-       PSet.fold (Query_timeout.fold fold) init (stored_index db index))
+    memoized_entity_scan_fold context db eid (Query_timeout.fold exact_entity_fold) init
   | _ ->
-    search_datoms context db index ?e ?a ?v ?tx () |> Seq.fold_left f init
+    (match db.duplicate_datoms, exact_prefix_bound index e a prefix_v prefix_tx with
+     | [], Some (bound, bound_fields) ->
+       let fold =
+         match exact_attr_prefix || (e, a, v, tx) = (None, None, None, None), db.filter_pred with
+         | true, None -> f
+         | true, Some _ -> fold_filter_pred
+         | false, None -> fold_filter
+         | false, Some _ -> fold_filter_and_pred
+       in
+       let cmp = exact_prefix_slice_cmp context index bound bound_fields in
+       let seq = (PSet.slice_seq ~from_:bound ~to_:bound ~cmp (stored_index db index)) in
+       PSet.fold_seq (Query_timeout.fold fold) init seq
+     | [], None when (e, a, v, tx) = (None, None, None, None) ->
+       (match db.filter_pred with
+        | None -> PSet.fold (Query_timeout.fold f) init (stored_index db index)
+        | Some pred ->
+          let fold acc datom = if pred datom then f acc datom else acc in
+          PSet.fold (Query_timeout.fold fold) init (stored_index db index))
+     | _ ->
+       search_datoms context db index ?e ?a ?v ?tx () |> Seq.fold_left f init)
 
 let apply_filter_pred_list db datoms =
   match db.filter_pred with
