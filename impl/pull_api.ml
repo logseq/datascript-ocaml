@@ -226,17 +226,26 @@ let sort_dedupe_pulled_attrs context attrs =
        []
   |> List.rev
 
-let visit_pull visitor event =
+let visit_wildcard visitor entity_id =
   match visitor with
   | None -> ()
-  | Some visitor -> visitor event
+  | Some visitor -> visitor (PullVisitWildcard entity_id)
+
+let visit_reverse context visitor entity_id attr =
+  match visitor with
+  | None -> ()
+  | Some visitor ->
+      visitor (PullVisitReverse (forward_attr_of_reverse_ref context attr, entity_id))
 
 let visit_pull_attr context visitor entity_id attr =
-  if attr <> "db/id" then
-    if context.is_reverse_ref attr then
-      visit_pull visitor (PullVisitReverse (context.reverse_ref attr, entity_id))
-    else
-      visit_pull visitor (PullVisitAttr (entity_id, attr))
+  match visitor with
+  | None -> ()
+  | Some visitor ->
+      if attr <> "db/id" then
+        if context.is_reverse_ref attr then
+          visitor (PullVisitReverse (context.reverse_ref attr, entity_id))
+        else
+          visitor (PullVisitAttr (entity_id, attr))
 
 let rec pull_entity_by_id ?visitor context db selector entity_id =
   pull_entity_by_id_visited ?visitor ~root_id:entity_id ~root_reexpanded:false context db [] selector selector entity_id
@@ -275,7 +284,7 @@ and pull_entity_by_id_visited ?visitor ~root_id ~root_reexpanded context db visi
 and pull_selector_attrs ?visitor ~root_id ~root_reexpanded context db visited context_selector entity = function
   | Pull_id -> [ pull_key_of_attr "db/id", Pulled_scalar (Int64 (Int64.of_int entity.id)) ]
   | Pull_wildcard ->
-    visit_pull visitor (PullVisitWildcard entity.id);
+    visit_wildcard visitor entity.id;
     let shadowed_attrs = wildcard_shadowed_attrs context context_selector in
     (pull_key_of_attr "db/id", Pulled_scalar (Int64 (Int64.of_int entity.id)))
     :: (context.entity_attrs entity
@@ -286,34 +295,34 @@ and pull_selector_attrs ?visitor ~root_id ~root_reexpanded context db visited co
           pull_key_of_attr attr, pulled_attr_value ?visitor ~root_id ~root_reexpanded context db visited entity attr (default_limit_tx_value value)))
   | Pull_attr attr ->
     visit_pull_attr context visitor entity.id attr;
-    context.entity_attr_raw entity attr
-    |> Option.map (fun value ->
-      [ pull_key_of_attr attr, pulled_attr_value ?visitor ~root_id ~root_reexpanded context db visited entity attr (default_limit_tx_value value) ])
-    |> Option.value ~default:[]
+    (match context.entity_attr_raw entity attr with
+     | None -> []
+     | Some value ->
+       [ pull_key_of_attr attr, pulled_attr_value ?visitor ~root_id ~root_reexpanded context db visited entity attr (default_limit_tx_value value) ])
   | Pull_attr_default (attr, default) ->
     visit_pull_attr context visitor entity.id attr;
-    context.entity_attr_raw entity attr
-    |> Option.map (fun value ->
-      [ pull_key_of_attr attr, pulled_attr_value ?visitor ~root_id ~root_reexpanded context db visited entity attr (default_limit_tx_value value) ])
-    |> Option.value ~default:[ pull_key_of_attr attr, Pulled_scalar default ]
+    (match context.entity_attr_raw entity attr with
+     | None -> [ pull_key_of_attr attr, Pulled_scalar default ]
+     | Some value ->
+       [ pull_key_of_attr attr, pulled_attr_value ?visitor ~root_id ~root_reexpanded context db visited entity attr (default_limit_tx_value value) ])
   | Pull_attr_limit (attr, limit) ->
     visit_pull_attr context visitor entity.id attr;
-    context.entity_attr_raw entity attr
-    |> Option.map (fun value ->
-      [ pull_key_of_attr attr, pulled_attr_value ?visitor ~root_id ~root_reexpanded context db visited entity attr (limit_tx_value limit value) ])
-    |> Option.value ~default:[]
+    (match context.entity_attr_raw entity attr with
+     | None -> []
+     | Some value ->
+       [ pull_key_of_attr attr, pulled_attr_value ?visitor ~root_id ~root_reexpanded context db visited entity attr (limit_tx_value limit value) ])
   | Pull_attr_unlimited attr ->
     visit_pull_attr context visitor entity.id attr;
-    context.entity_attr_raw entity attr
-    |> Option.map (fun value ->
-      [ pull_key_of_attr attr, pulled_attr_value ?visitor ~root_id ~root_reexpanded context db visited entity attr value ])
-    |> Option.value ~default:[]
+    (match context.entity_attr_raw entity attr with
+     | None -> []
+     | Some value ->
+       [ pull_key_of_attr attr, pulled_attr_value ?visitor ~root_id ~root_reexpanded context db visited entity attr value ])
   | Pull_attr_xform (attr, f) ->
     visit_pull_attr context visitor entity.id attr;
     let pulled =
-      context.entity_attr_raw entity attr
-      |> Option.map (fun value -> pulled_attr_value ?visitor ~root_id ~root_reexpanded context db visited entity attr (default_limit_tx_value value))
-      |> Option.value ~default:(Pulled_scalar Nil)
+      (match context.entity_attr_raw entity attr with
+       | None -> Pulled_scalar Nil
+       | Some value -> pulled_attr_value ?visitor ~root_id ~root_reexpanded context db visited entity attr (default_limit_tx_value value))
       |> f
     in
     (match pulled with
@@ -374,9 +383,9 @@ and pull_selector_attrs ?visitor ~root_id ~root_reexpanded context db visited co
   | Pull_ref_xform (attr, selector, f) ->
     visit_pull_attr context visitor entity.id attr;
     let pulled =
-      context.entity_attr_raw entity attr
-      |> Option.map (pull_ref_value ?visitor ~root_id ~root_reexpanded context db visited attr selector default_pull_limit)
-      |> Option.value ~default:(Pulled_scalar Nil)
+      (match context.entity_attr_raw entity attr with
+       | None -> Pulled_scalar Nil
+       | Some value -> pull_ref_value ?visitor ~root_id ~root_reexpanded context db visited attr selector default_pull_limit value)
       |> f
     in
     (match pulled with
@@ -406,7 +415,7 @@ and pull_selector_attrs ?visitor ~root_id ~root_reexpanded context db visited co
         | Pulled_many [] -> []
         | value -> [ pull_key_of_attr attr, value ]))
   | Pull_reverse_ref (attr, selector) ->
-    visit_pull visitor (PullVisitReverse (forward_attr_of_reverse_ref context attr, entity.id));
+    visit_reverse context visitor entity.id attr;
     let pulled =
       context.datoms_by_avet_ref db (forward_attr_of_reverse_ref context attr) entity.id
       |> Seq.filter_map
@@ -424,7 +433,7 @@ and pull_selector_attrs ?visitor ~root_id ~root_reexpanded context db visited co
        | [] -> []
        | values -> [ pull_key_of_attr attr, Pulled_many (take default_pull_limit values) ])
   | Pull_reverse_ref_default (attr, selector, default) ->
-    visit_pull visitor (PullVisitReverse (forward_attr_of_reverse_ref context attr, entity.id));
+    visit_reverse context visitor entity.id attr;
     let pulled =
       context.datoms_by_avet_ref db (forward_attr_of_reverse_ref context attr) entity.id
       |> Seq.filter_map
@@ -442,7 +451,7 @@ and pull_selector_attrs ?visitor ~root_id ~root_reexpanded context db visited co
        | [] -> [ pull_key_of_attr attr, Pulled_scalar default ]
        | values -> [ pull_key_of_attr attr, Pulled_many (take default_pull_limit values) ])
   | Pull_reverse_ref_limit (attr, selector, limit) ->
-    visit_pull visitor (PullVisitReverse (forward_attr_of_reverse_ref context attr, entity.id));
+    visit_reverse context visitor entity.id attr;
     let pulled =
       context.datoms_by_avet_ref db (forward_attr_of_reverse_ref context attr) entity.id
       |> Seq.filter_map
@@ -460,7 +469,7 @@ and pull_selector_attrs ?visitor ~root_id ~root_reexpanded context db visited co
        | [] -> []
        | values -> [ pull_key_of_attr attr, Pulled_many (take limit values) ])
   | Pull_reverse_ref_unlimited (attr, selector) ->
-    visit_pull visitor (PullVisitReverse (forward_attr_of_reverse_ref context attr, entity.id));
+    visit_reverse context visitor entity.id attr;
     let pulled =
       context.datoms_by_avet_ref db (forward_attr_of_reverse_ref context attr) entity.id
       |> Seq.filter_map
@@ -478,7 +487,7 @@ and pull_selector_attrs ?visitor ~root_id ~root_reexpanded context db visited co
        | [] -> []
        | values -> [ pull_key_of_attr attr, Pulled_many values ])
   | Pull_reverse_ref_xform (attr, selector, f) ->
-    visit_pull visitor (PullVisitReverse (forward_attr_of_reverse_ref context attr, entity.id));
+    visit_reverse context visitor entity.id attr;
     let pulled =
       context.datoms_by_avet_ref db (forward_attr_of_reverse_ref context attr) entity.id
       |> Seq.filter_map
@@ -710,7 +719,7 @@ let pull_wildcard_entity ?visitor context db entity_id attrs =
     ; materialize_attrs = (fun () -> attrs)
     }
   in
-  visit_pull visitor (PullVisitWildcard entity_id);
+  visit_wildcard visitor entity_id;
   (pull_key_of_attr "db/id", Pulled_scalar (Int64 (Int64.of_int entity_id)))
   :: (attrs
       |> List.filter (fun (attr, _) -> not (context.is_reverse_ref attr))
