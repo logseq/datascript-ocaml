@@ -334,6 +334,13 @@ let test_entity__test_entity_attr_lookup_is_lazy () =
     ; entity_id_of_ref = entid_ref
     }
   in
+  let hidden = { context with datoms_by_entity = (fun _ _ -> Seq.empty) } in
+  assert_bool "custom visibility should hide an existing entity"
+    (Option.is_none (Entity.entity hidden db (Entity_id 1)));
+  assert_bool "custom visibility must not affect standard entity lookup"
+    (Option.is_some (entity db (Entity_id 1)));
+  assert_bool "standard lookup must not override custom visibility"
+    (Option.is_none (Entity.entity hidden db (Entity_id 1)));
   assert_bool "a lookup ref resolves the existing entity"
     (Option.is_some (Entity.entity context db (Lookup_ref ("name", String "Ivan"))));
   assert_equal_int "a resolved lookup ref needs no second entity scan" 0 !datoms_by_entity_calls;
