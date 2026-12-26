@@ -806,7 +806,7 @@ let exact_prefix_datoms context db index e a v tx =
         | _ ->
           let stored_slice () =
             match index, e, a, v, tx with
-            | Eavt, Some eid, _, _, _ ->
+            | Eavt, Some eid, None, _, _ ->
               memoized_entity_scan context db eid
               |> Seq.filter (fun datom -> cmp datom bound = 0)
             | Avet, None, Some attr, Some value, None ->
@@ -829,7 +829,7 @@ let exact_prefix_datoms_list context db index e a v tx =
     (match db.duplicate_datoms with
      | [] ->
        (match index, e, a, v, tx with
-        | Eavt, Some eid, _, _, _ ->
+        | Eavt, Some eid, None, _, _ ->
           Some
             (memoized_entity_scan context db eid
              |> Seq.filter (fun datom -> cmp datom bound = 0)
