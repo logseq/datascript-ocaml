@@ -544,7 +544,10 @@ let apply_filter_pred db seq =
   | None -> seq
   | Some pred -> Seq.filter pred seq
 
-let matches maybe expected = Option.fold ~none:true ~some:(fun actual -> actual = expected) maybe
+let matches maybe expected =
+  match maybe with
+  | None -> true
+  | Some actual -> actual = expected
 
 let values_compare_equal context actual expected =
   match actual, expected with
@@ -569,7 +572,9 @@ let values_compare_equal context actual expected =
   | _ -> context.compare_value actual expected = 0
 
 let matches_value context maybe expected =
-  Option.fold ~none:true ~some:(fun actual -> values_compare_equal context actual expected) maybe
+  match maybe with
+  | None -> true
+  | Some actual -> values_compare_equal context actual expected
 
 type bound_fields =
   { bound_e : bool
@@ -782,6 +787,15 @@ let memoized_avet_scan context db attr value =
       in
       memoized_scan db.avet_scan_memo key scan
 
+(* Cross-type equality (including inside vectors) can interrupt value
+   ordering. Seek the contiguous entity/attribute range, then test the
+   full bound, including the transaction when supplied. *)
+let exact_eavt_values context db bound cmp =
+  let by_attr = exact_prefix_slice_cmp context Eavt bound (fields ~e:true ~a:true ()) in
+  PSet.slice_seq ~from_:bound ~to_:bound ~cmp:by_attr (stored_index db Eavt)
+  |> PSet.to_seq
+  |> Seq.filter (fun datom -> cmp datom bound = 0)
+
 let exact_prefix_datoms context db index e a v tx =
   match exact_prefix_bound index e a v tx with
   | None -> None
@@ -801,7 +815,9 @@ let exact_prefix_datoms context db index e a v tx =
         | _ ->
           let stored_slice () =
             match index, e, a, v, tx with
-            | Eavt, Some eid, _, _, _ ->
+            | Eavt, Some _, Some _, Some _, _ ->
+              exact_eavt_values context db bound cmp
+            | Eavt, Some eid, None, _, _ ->
               memoized_entity_scan context db eid
               |> Seq.filter (fun datom -> cmp datom bound = 0)
             | Avet, None, Some attr, Some value, None ->
@@ -813,7 +829,12 @@ let exact_prefix_datoms context db index e a v tx =
            | [] -> Some (stored_slice ())
            | _ ->
              let indexed = stored_slice () in
-             let duplicates = duplicate_prefix_datoms db index e a |> exact_sorted_slice cmp bound in
+             let duplicates = duplicate_prefix_datoms db index e a in
+             let duplicates =
+               match index, v with
+               | Eavt, Some _ -> List.filter (fun datom -> cmp datom bound = 0) duplicates
+               | _ -> exact_sorted_slice cmp bound duplicates
+             in
              Some (merge_sorted_datom_seqs (Util.compare_datom index) indexed (List.to_seq duplicates)))))
 
 let exact_prefix_datoms_list context db index e a v tx =
@@ -824,7 +845,9 @@ let exact_prefix_datoms_list context db index e a v tx =
     (match db.duplicate_datoms with
      | [] ->
        (match index, e, a, v, tx with
-        | Eavt, Some eid, _, _, _ ->
+        | Eavt, Some _, Some _, Some _, _ ->
+          Some (exact_eavt_values context db bound cmp |> List.of_seq)
+        | Eavt, Some eid, None, _, _ ->
           Some
             (memoized_entity_scan context db eid
              |> Seq.filter (fun datom -> cmp datom bound = 0)
