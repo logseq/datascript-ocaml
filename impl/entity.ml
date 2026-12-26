@@ -21,8 +21,26 @@ let tx_value_of_attr_values context db attr values =
   | One, [] -> Many_values []
   | One, values -> One_value (List.hd (List.rev values))
 
+let entity_exists_memo_cap = 4096
+
+(* Existence is pure within one immutable db value and is often checked twice
+   for the same ref target: once while filtering visible ref values and again
+   when constructing the target entity. Keep only a small per-db boolean memo;
+   filtered dbs bypass it because their visibility predicate changes the answer. *)
 let entity_has_forward_attrs context db entity_id =
-  Option.is_some (Seq.uncons (context.datoms_by_entity db entity_id))
+  let scan () =
+    Option.is_some (Seq.uncons (context.datoms_by_entity db entity_id))
+  in
+  match db.filter_pred with
+  | Some _ -> scan ()
+  | None ->
+    (match Hashtbl.find_opt db.entity_exists_memo entity_id with
+     | Some exists -> exists
+     | None ->
+         let exists = scan () in
+         if Hashtbl.length db.entity_exists_memo < entity_exists_memo_cap then
+           Hashtbl.replace db.entity_exists_memo entity_id exists;
+         exists)
 
 let entity_visible_attr_values context db attr values =
   if context.is_ref_attr db attr then
@@ -30,16 +48,25 @@ let entity_visible_attr_values context db attr values =
        schema marks attr a ref, so a plain number stored before the schema
        gained :db.type/ref (e.g. a :db/add applied while the attr was not
        yet ref-typed) is read back as an entity id. *)
-    values
-    |> List.map (function
-      | Int64 entity_id ->
-        (match Util.int64_to_int entity_id with
-         | Some entity_id -> Ref entity_id
-         | None -> invalid_arg ("entity id out of range: " ^ Int64.to_string entity_id))
-      | v -> v)
-    |> List.filter (function
-      | Ref entity_id -> entity_has_forward_attrs context db entity_id
-      | _ -> true)
+    let rec loop acc = function
+      | [] -> List.rev acc
+      | raw :: rest ->
+          let value =
+            match raw with
+            | Int64 entity_id ->
+              (match Util.int64_to_int entity_id with
+               | Some entity_id -> Ref entity_id
+               | None -> invalid_arg ("entity id out of range: " ^ Int64.to_string entity_id))
+            | value -> value
+          in
+          let keep =
+            match value with
+            | Ref entity_id -> entity_has_forward_attrs context db entity_id
+            | _ -> true
+          in
+          loop (if keep then value :: acc else acc) rest
+    in
+    loop [] values
   else
     values
 

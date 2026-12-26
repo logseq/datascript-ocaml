@@ -130,6 +130,7 @@ let invalidate_attr_tables db =
     ; avet_by_attr = Hashtbl.create 0
   ; eavt_entity_memo = Hashtbl.create 0
   ; avet_scan_memo = Hashtbl.create 0
+  ; entity_exists_memo = Hashtbl.create 0
     }
 
 let set_indexes_from_datoms db datoms =
@@ -155,6 +156,7 @@ let set_indexes_from_datoms db datoms =
   ; avet_by_attr = datoms_by_attr (PSet.to_list avet_index)
   ; eavt_entity_memo = Hashtbl.create 0
   ; avet_scan_memo = Hashtbl.create 0
+  ; entity_exists_memo = Hashtbl.create 0
   ; duplicate_datoms
   ; duplicate_aevt_datoms
   ; duplicate_avet_datoms
@@ -236,6 +238,7 @@ let with_fresh_scan_memos db =
   ; avet_by_attr = Hashtbl.create 0
   ; eavt_entity_memo = Hashtbl.create 0
   ; avet_scan_memo = Hashtbl.create 0
+  ; entity_exists_memo = Hashtbl.create 0
   }
 
 let add_datom_to_indexes db datom =
@@ -329,6 +332,7 @@ let empty_db context ?(schema = []) ?storage () =
   ; avet_by_attr = Hashtbl.create 0
   ; eavt_entity_memo = Hashtbl.create 0
   ; avet_scan_memo = Hashtbl.create 0
+  ; entity_exists_memo = Hashtbl.create 0
   ; duplicate_datoms = []
   ; duplicate_aevt_datoms = []
   ; duplicate_avet_datoms = []
@@ -361,6 +365,7 @@ let init_db context ?(schema = []) ?storage datoms =
   ; avet_by_attr = Hashtbl.create 0
   ; eavt_entity_memo = Hashtbl.create 0
   ; avet_scan_memo = Hashtbl.create 0
+  ; entity_exists_memo = Hashtbl.create 0
   ; duplicate_datoms = []
   ; duplicate_aevt_datoms = []
   ; duplicate_avet_datoms = []
