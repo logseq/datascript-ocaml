@@ -5,7 +5,7 @@ open Datascript_types
 let last_schema : schema ref = ref []
 let last_tbl = ref (Hashtbl.create 0)
 
-let schema_attr db attr =
+let schema_tbl db =
   if not (db.schema == !last_schema) then (
     let tbl = Hashtbl.create (List.length db.schema) in
     List.iter
@@ -14,35 +14,39 @@ let schema_attr db attr =
       db.schema;
     last_tbl := tbl;
     last_schema := db.schema);
-  Hashtbl.find_opt !last_tbl attr
+  !last_tbl
+
+let schema_attr db attr = Hashtbl.find_opt (schema_tbl db) attr
   
   let ident_attr = "db/ident"
   
   let cardinality db attr =
     if attr = "db/tupleAttrs" || attr = "db/tupleTypes" then Many
     else
-      match schema_attr db attr with
-      | Some schema_attr -> schema_attr.cardinality
-      | None -> One
+      try (Hashtbl.find (schema_tbl db) attr).cardinality
+      with Not_found -> One
   
   let is_unique_identity db attr =
     attr = ident_attr
     ||
-    match schema_attr db attr with
-    | Some { unique = Some Identity; _ } -> true
-    | _ -> false
+    try
+      match (Hashtbl.find (schema_tbl db) attr).unique with
+      | Some Identity -> true
+      | _ -> false
+    with Not_found -> false
   
   let is_unique db attr =
     attr = ident_attr
     ||
-    match schema_attr db attr with
-    | Some { unique = Some _; _ } -> true
-    | _ -> false
+    try
+      match (Hashtbl.find (schema_tbl db) attr).unique with
+      | Some _ -> true
+      | _ -> false
+    with Not_found -> false
   
   let tuple_attrs db attr =
-    match schema_attr db attr with
-    | Some { tuple_attrs = Some attrs; _ } -> Some attrs
-    | _ -> None
+    try (Hashtbl.find (schema_tbl db) attr).tuple_attrs
+    with Not_found -> None
   
   let is_tuple_attr db attr = Option.is_some (tuple_attrs db attr)
   
@@ -51,19 +55,19 @@ let schema_attr db attr =
     ||
     is_tuple_attr db attr
     ||
-    match schema_attr db attr with
-    | Some { indexed = true; _ } -> true
-    | _ -> false
+    try (Hashtbl.find (schema_tbl db) attr).indexed
+    with Not_found -> false
   
   let is_component db attr =
-    match schema_attr db attr with
-    | Some { is_component = true; _ } -> true
-    | _ -> false
+    try (Hashtbl.find (schema_tbl db) attr).is_component
+    with Not_found -> false
   
   let is_ref_attr db attr =
-    match schema_attr db attr with
-    | Some { value_type = Some RefType; _ } -> true
-    | _ -> false
+    try
+      match (Hashtbl.find (schema_tbl db) attr).value_type with
+      | Some RefType -> true
+      | _ -> false
+    with Not_found -> false
   
   let tuple_attrs_for_source db source_attr =
     db.schema
