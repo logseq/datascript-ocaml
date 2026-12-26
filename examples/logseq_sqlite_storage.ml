@@ -537,13 +537,7 @@ let payload_of_transit ?addresses = function
 
 let payload_of_content ?addresses content =
   if starts_with ocaml_payload_prefix content then
-    let encoded =
-      String.sub
-        content
-        (String.length ocaml_payload_prefix)
-        (String.length content - String.length ocaml_payload_prefix)
-    in
-    Some (Marshal.from_string (hex_decode encoded) 0 : storage_payload)
+    invalid_arg "unsupported unversioned SQLite Marshal payload"
   else
     payload_of_transit ?addresses (Transit.of_string content)
 

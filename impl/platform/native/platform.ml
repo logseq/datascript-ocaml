@@ -40,13 +40,40 @@ let decode_storage_address encoded =
 let storage_payload_path dir address =
   Filename.concat dir (encode_storage_address address ^ ".bin")
 
+let storage_format_version = "datascript-ocaml-storage-v1\n"
+let storage_format_version_length = String.length storage_format_version
+
+let unsupported_storage_payload_format () =
+  invalid_arg "unsupported storage payload format version: expected datascript-ocaml-storage-v1"
+
+let write_storage_payload_to_channel channel payload =
+  output_string channel storage_format_version;
+  Marshal.to_channel channel payload []
+
+let read_storage_payload_from_channel channel =
+  let version =
+    try really_input_string channel storage_format_version_length
+    with End_of_file -> ""
+  in
+  if not (String.equal version storage_format_version) then unsupported_storage_payload_format ();
+  (Marshal.from_channel channel : storage_payload)
+
+let storage_payload_to_bytes payload =
+  storage_format_version ^ Marshal.to_string payload []
+
+let storage_payload_of_bytes bytes =
+  if String.length bytes < storage_format_version_length
+     || not (String.equal (String.sub bytes 0 storage_format_version_length) storage_format_version)
+  then unsupported_storage_payload_format ();
+  (Marshal.from_string bytes storage_format_version_length : storage_payload)
+
 let file_storage dir =
   ensure_storage_dir dir;
   let write_payload address payload =
     let channel = open_out_bin (storage_payload_path dir address) in
     Fun.protect
       ~finally:(fun () -> close_out_noerr channel)
-      (fun () -> Marshal.to_channel channel payload [])
+      (fun () -> write_storage_payload_to_channel channel payload)
   in
   let read_payload address =
     let path = storage_payload_path dir address in
@@ -55,7 +82,7 @@ let file_storage dir =
       let channel = open_in_bin path in
       Fun.protect
         ~finally:(fun () -> close_in_noerr channel)
-        (fun () -> Some (Marshal.from_channel channel : storage_payload))
+        (fun () -> Some (read_storage_payload_from_channel channel))
   in
   let list_addresses () =
     Sys.readdir dir
@@ -86,11 +113,11 @@ let file_storage dir =
 let make_storage ~write ~read ~list ~delete =
   { storage_store =
       (fun entries ->
-        write (List.map (fun (address, payload) -> (address, Marshal.to_string payload [])) entries))
+        write (List.map (fun (address, payload) -> (address, storage_payload_to_bytes payload)) entries))
   ; storage_restore =
       (fun address ->
         match read [ address ] with
-        | [ (_, bytes) ] -> Some (Marshal.from_string bytes 0 : storage_payload)
+        | [ (_, bytes) ] -> Some (storage_payload_of_bytes bytes)
         | _ -> None)
   ; storage_list_addresses = (fun () -> list ())
   ; storage_delete = (fun addresses -> delete addresses)

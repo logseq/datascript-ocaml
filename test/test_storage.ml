@@ -56,6 +56,57 @@ let large_db ?storage () =
           let entity_id = index + 1 in
           Add (Entity_id (Int64.of_int entity_id), "str", String (Int64.to_string (Int64.of_int entity_id)))))
 
+let unsupported_storage_format_message =
+  "unsupported storage payload format version: expected datascript-ocaml-storage-v1"
+
+let write_binary_file path contents =
+  let channel = open_out_bin path in
+  Fun.protect
+    ~finally:(fun () -> close_out_noerr channel)
+    (fun () -> output_string channel contents)
+
+let read_binary_file path =
+  let channel = open_in_bin path in
+  Fun.protect
+    ~finally:(fun () -> close_in_noerr channel)
+    (fun () -> really_input_string channel (in_channel_length channel))
+
+let unversioned_root_payload_bytes () =
+  let source = Internal.memory_storage () in
+  ignore (Internal.store ~storage:source (small_db ()));
+  match source.storage_restore Internal.Storage.root_address with
+  | Some payload -> Marshal.to_string payload []
+  | None -> failwith "memory storage should contain a root payload"
+
+let assert_unsupported_storage_format label f =
+  match f () with
+  | exception Invalid_argument message when message = unsupported_storage_format_message -> ()
+  | exception Invalid_argument message ->
+    failf "%s: expected Invalid_argument(%S), got Invalid_argument(%S)" label unsupported_storage_format_message message
+  | exception exn -> failf "%s: unexpected exception %s" label (Printexc.to_string exn)
+  | _ -> failf "%s: expected Invalid_argument" label
+
+module Bytes_backend = struct
+  type t = (string, string) Hashtbl.t
+
+  let write backend entries =
+    List.iter (fun (address, bytes) -> Hashtbl.replace backend address bytes) entries
+
+  let read backend addresses =
+    List.filter_map
+      (fun address ->
+        match Hashtbl.find_opt backend address with
+        | Some bytes -> Some (address, bytes)
+        | None -> None)
+      addresses
+
+  let list backend =
+    Hashtbl.fold (fun address _ acc -> address :: acc) backend []
+
+  let delete backend addresses =
+    List.iter (Hashtbl.remove backend) addresses
+end
+
 let counting_storage () =
   let storage = Internal.memory_storage () in
   let writes = ref [] in
@@ -143,6 +194,64 @@ let test_storage__test_file_storage () =
           "file_storage restores root and replays persisted tail"
           [ 1L, "name", String "Alex"; 2L, "name", String "Oleg"; 3L, "name", String "Petr" ]
           (datoms restored Eavt))
+
+let test_storage__test_native_storage_rejects_unversioned_payloads () =
+  let legacy_bytes = unversioned_root_payload_bytes () in
+  let dir =
+    Filename.concat
+      (Filename.get_temp_dir_name ())
+      ("datascript_ocaml_legacy_storage_" ^ string_of_int (Random.bits ()))
+  in
+  remove_dir_if_exists dir;
+  Fun.protect
+    ~finally:(fun () -> remove_dir_if_exists dir)
+    (fun () ->
+      Sys.mkdir dir 0o755;
+      let root_address = Internal.Storage.root_address in
+      let root_filename = Printf.sprintf "%02x.bin" (Char.code root_address.[0]) in
+      let path = Filename.concat dir root_filename in
+      write_binary_file path legacy_bytes;
+      let storage = Internal.file_storage dir in
+      assert_unsupported_storage_format
+        "file storage rejects an unversioned Marshal payload"
+        (fun () -> Internal.restore storage);
+      if read_binary_file path <> legacy_bytes then
+        failwith "rejected legacy file payload must not be overwritten");
+  let backend = Hashtbl.create 8 in
+  Hashtbl.replace backend Storage.root_address legacy_bytes;
+  let storage = Storage.make (module Bytes_backend) backend in
+  assert_unsupported_storage_format
+    "bytes storage rejects an unversioned Marshal payload"
+    (fun () -> Storage.restore storage);
+  match Hashtbl.find_opt backend Storage.root_address with
+  | Some bytes when bytes = legacy_bytes -> ()
+  | _ -> failwith "rejected legacy backend payload must not be overwritten"
+
+let test_storage__test_native_storage_current_version_roundtrip () =
+  let file_tail =
+    [ [ Internal.datom ~tx:4_000_000_001L ~e:3_000_000_001L ~a:"name" ~v:(String "Ivan") () ] ]
+  in
+  let dir =
+    Filename.concat
+      (Filename.get_temp_dir_name ())
+      ("datascript_ocaml_versioned_storage_" ^ string_of_int (Random.bits ()))
+  in
+  remove_dir_if_exists dir;
+  Fun.protect
+    ~finally:(fun () -> remove_dir_if_exists dir)
+    (fun () ->
+      let storage = Internal.file_storage dir in
+      storage.storage_store [ Internal.Storage.tail_address, Storage_tail file_tail ];
+      match storage.storage_restore Internal.Storage.tail_address with
+      | Some (Storage_tail restored) when restored = file_tail -> ()
+      | _ -> failwith "file storage should roundtrip the current payload format");
+  let backend = Hashtbl.create 8 in
+  let storage = Storage.make (module Bytes_backend) backend in
+  let probe = datom ~tx:(txid 4_000_000_001L) (eid 3_000_000_001L) "name" (String "Ivan") in
+  Storage.store_tail storage [ [ probe ] ];
+  match Storage.restore_tail_groups storage with
+  | [ [ restored ] ] when restored = probe -> ()
+  | _ -> failwith "bytes storage should roundtrip the current payload format"
 
 let test_storage__test_gc () =
   let storage = Internal.memory_storage () in
@@ -513,6 +622,8 @@ let () =
   test_storage__test_basics ();
   test_storage__test_upstream_wire_addresses ();
   test_storage__test_file_storage ();
+  test_storage__test_native_storage_rejects_unversioned_payloads ();
+  test_storage__test_native_storage_current_version_roundtrip ();
   test_storage__test_gc ();
   test_storage__test_restored_db_addresses ();
   test_storage__test_restored_incremental_store_reuses_index_nodes ();

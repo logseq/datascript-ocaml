@@ -10,7 +10,7 @@ val file_storage : string -> storage
 
 (** Adapt a bytes-level backend into a [storage]. The platform owns the
     [storage_payload] serialization codec: native platforms marshal
-    payloads to binary buffers, JS platforms raise
+    payloads to versioned binary buffers, JS platforms raise
     [Invalid_argument]. *)
 val make_storage :
   write:((storage_address * string) list -> unit) ->

@@ -3035,6 +3035,10 @@ let () =
   Random.self_init ();
   test_sqlite_storage_validates_db_attribute_transactions ();
   test_sqlite_storage_random_property_txs ();
+  let legacy = ocaml_payload_prefix ^ Sqlite_storage.hex_encode (Marshal.to_string (Internal.Datascript_types.Storage_tail []) []) in
+  (match Sqlite_storage.payload_of_content legacy with
+   | exception Invalid_argument _ -> ()
+   | _ -> failwith "expected unversioned SQLite Marshal row to be rejected");
   test_sqlite_storage_round_trips_ocaml_payloads ();
   test_sqlite_codec_instant_uuid_transit_reps ();
   test_sqlite_storage_raw_layout_after_transact ();
