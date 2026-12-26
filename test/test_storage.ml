@@ -90,6 +90,36 @@ let test_storage__test_conn () =
        [ 1, "name", String "Ivan"; 2, "name", String "Oleg" ]
        (datoms restored_db Eavt ()))
 
+let test_storage__test_init_db_default_tx_incremental_store () =
+  let run initialized =
+    let storage = memory_storage () in
+    if initialized then store ~storage (empty_db ());
+    let db = init_db [ datom ~e:1 ~a:"name" ~v:(String "Ivan") () ] in
+    store ~storage db;
+    let restored =
+      match restore storage with
+      | Some db -> db
+      | None -> failwith "restore should read initial datoms"
+    in
+    assert_equal_triples
+      "restore includes init_db datoms at default tx"
+      [ 1, "name", String "Ivan" ]
+      (datoms restored Eavt ());
+    let updated = db_with [ Add (Entity_id 2, "name", String "Oleg") ] db in
+    store ~storage updated;
+    let restored =
+      match restore storage with
+      | Some db -> db
+      | None -> failwith "restore should read incrementally updated db"
+    in
+    assert_equal_triples
+      "incremental store preserves initial and new datoms"
+      [ 1, "name", String "Ivan"; 2, "name", String "Oleg" ]
+      (datoms restored Eavt ())
+  in
+  run true;
+  run false
+
 let test_storage__test_multi_tx_incremental_store () =
   let storage = memory_storage () in
   let db =
@@ -134,6 +164,7 @@ let () =
           test_case "basics" `Quick test_storage__test_basics
         ; test_case "restored db has storage" `Quick test_storage__test_restored_db_has_storage
         ; test_case "conn" `Quick test_storage__test_conn
+        ; test_case "init_db default tx incremental store" `Quick test_storage__test_init_db_default_tx_incremental_store
         ; test_case "multi tx incremental store" `Quick test_storage__test_multi_tx_incremental_store
         ] )
     ]

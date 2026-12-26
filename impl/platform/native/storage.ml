@@ -14,7 +14,13 @@ let store ?storage db =
   | Some target_storage, _ | None, Some target_storage ->
       if not (Index.same_storage_db target_storage (Index.db_of db.eavt_index)) then (
         let _, _, stored_max_tx, _, _ = Datascript_storage_protocol.restore_meta target_storage in
-        Index.sync_indexes_to_storage ~since_tx:stored_max_tx db.eavt_index db.aevt_index db.avet_index
+        let target = Index.index_db_for_storage target_storage in
+        let since_tx =
+          match Index.find_first_slice (Index.empty Eavt target) with
+          | None -> min_int
+          | Some _ -> stored_max_tx
+        in
+        Index.sync_indexes_to_storage ~since_tx db.eavt_index db.aevt_index db.avet_index
           target_storage);
       Datascript_storage_protocol.store_db target_storage db
   | None, None -> invalid_arg "db has no attached storage"
