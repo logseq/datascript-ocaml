@@ -440,12 +440,15 @@ let ensure_av_indexes avet_accessible store =
   let tables =
     List.map
       (fun (attr, table) ->
-        if avet_accessible attr && Option.is_none table.ct_av_blocks then begin
+        match avet_accessible attr, table.ct_av_blocks with
+        | true, None ->
           changed := true;
           let av_blocks = av_blocks_from_ev_table table store.cs_block_size in
           attr, refresh_table { table with ct_av_blocks = Some av_blocks }
-        end else
-          attr, table)
+        | false, Some _ ->
+          changed := true;
+          attr, { table with ct_av_blocks = None; ct_av_starts = None }
+        | _ -> attr, table)
       store.cs_tables
   in
   if !changed then { store with cs_tables = tables } else store
@@ -714,10 +717,14 @@ let heap_merge compare left right =
 
 let heap_insert compare item heap = heap_merge compare (heap_singleton item) heap
 
-let rec heap_merge_pairs compare = function
-  | [] -> Heap_empty
-  | [ heap ] -> heap
-  | first :: second :: rest -> heap_merge compare (heap_merge compare first second) (heap_merge_pairs compare rest)
+let heap_merge_pairs compare children =
+  let rec pair acc = function
+    | first :: second :: rest -> pair (heap_merge compare first second :: acc) rest
+    | remaining ->
+      let last = match remaining with [heap] -> heap | _ -> Heap_empty in
+      List.fold_left (fun right left -> heap_merge compare left right) last acc
+  in
+  pair [] children
 
 let heap_pop compare = function
   | Heap_empty -> None
