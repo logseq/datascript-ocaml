@@ -265,12 +265,34 @@ let murmur3_hash_unencoded_chars text =
     hash := i32_xor !hash (murmur3_mix_k1 (i32 (Char.code text.[length - 1])));
   murmur3_fmix !hash (2 * length) |> i32_to_int
 
-let java_string_hash text =
+let int32_bits_mask = (1 lsl 32) - 1
+let int32_sign_bit = 1 lsl 31
+let int32_modulus = 1 lsl 32
+
+let rec java_string_hash_loop text length index hash =
+  if index = length then hash
+  else
+    java_string_hash_loop text length (index + 1)
+      (((hash * 31) + Char.code text.[index]) land int32_bits_mask)
+
+let int32_signed_of_bits bits =
+  if bits land int32_sign_bit = 0 then bits else bits - int32_modulus
+
+let java_string_hash_i32 text =
   let hash = ref Int32.zero in
   String.iter
     (fun ch -> hash := i32_add (i32_mul !hash (i32 31)) (i32 (Char.code ch)))
     text;
   i32_to_int !hash
+
+let java_string_hash text =
+  (* Native 64-bit ints can carry the low 32 bits without allocating an Int32
+     for every character. Keep the boxed implementation on narrow/JavaScript
+     integer backends where native-int arithmetic does not have those bits. *)
+  if Sys.backend_type = Native && Sys.word_size >= 64 then
+    int32_signed_of_bits
+      (java_string_hash_loop text (String.length text) 0 0)
+  else java_string_hash_i32 text
 
 let hex_value = function
   | '0' .. '9' as ch -> Char.code ch - Char.code '0'
