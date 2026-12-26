@@ -64,18 +64,17 @@ let buffered_node_storage pending_entries =
   ; accessed = (fun _address -> ())
   }
 
-let normalize_stored_datom_with attr_by_name datom =
-  let schema_attr = attr_by_name datom.a in
-  match schema_attr, datom.v with
-  | Some { value_type = Some RefType; _ }, Int64 entity_id ->
+let normalize_stored_datom_with value_type datom =
+  match value_type, datom.v with
+  | Some RefType, Int64 entity_id ->
     (match Util.int64_to_int entity_id with
      | Some entity_id -> { datom with v = Ref entity_id }
      | None -> datom)
-  | Some { value_type = Some InstantType; _ }, Int64 millis ->
+  | Some InstantType, Int64 millis ->
     (* older databases stored plain ints under instant attrs as Instant *)
     { datom with v = Instant millis }
-  | Some { value_type = Some InstantType; _ }, Instant _ -> datom
-  | Some { value_type = Some NumberType; _ }, Int64 value ->
+  | Some InstantType, Instant _ -> datom
+  | Some NumberType, Int64 value ->
     (* transit-json writes integral floats as bare JSON numbers and its
        reader normalizes them back to integers, so the Float tag of an
        integral float is lost on the wire. Upstream cljs has a single
@@ -89,14 +88,19 @@ let normalize_stored_datom_with attr_by_name datom =
       { datom with v = Float float }
     else
       datom
-  | Some { value_type = Some TupleType; _ }, Vector values ->
+  | Some TupleType, Vector values ->
     { datom with v = Tuple (List.map (fun value -> Some value) values) }
-  | Some { value_type = Some TupleType; _ }, List values ->
+  | Some TupleType, List values ->
     { datom with v = Tuple (List.map (fun value -> Some value) values) }
   | _ -> datom
 
-let normalize_stored_datom schema =
-  normalize_stored_datom_with (Schema.schema_attr_by_name schema)
+let normalize_stored_datom schema datom =
+  let value_type =
+    match Schema.schema_attr_by_name schema datom.a with
+    | Some schema_attr -> schema_attr.value_type
+    | None -> None
+  in
+  normalize_stored_datom_with value_type datom
 
 (* Schema assoc lists are immutable. Keep one consistent schema/table pair
    so readers either use the complete old table or the complete new table;
@@ -104,7 +108,7 @@ let normalize_stored_datom schema =
    in every decoded node. *)
 let attr_by_name_cache = ref ([], Hashtbl.create 0)
 
-let memoized_attr_by_name schema =
+let memoized_value_type_by_name schema =
   let cached_schema, cached_tbl = !attr_by_name_cache in
   let tbl =
     if schema == cached_schema then cached_tbl
@@ -112,19 +116,25 @@ let memoized_attr_by_name schema =
       let tbl = Hashtbl.create (List.length schema) in
       List.iter
         (fun (attr, schema_attr) ->
-          if not (Hashtbl.mem tbl attr) then Hashtbl.add tbl attr schema_attr)
+          if not (Hashtbl.mem tbl attr) then Hashtbl.add tbl attr schema_attr.value_type)
         schema;
       attr_by_name_cache := (schema, tbl);
       tbl
     end
   in
-  fun attr -> Hashtbl.find_opt tbl attr
+  (* Missing attributes are normal in a partial schema. Avoid a JavaScript
+     exception on every miss while keeping native hits allocation-free. *)
+  match Sys.backend_type with
+  | Native | Bytecode -> (fun attr -> try Hashtbl.find tbl attr with Not_found -> None)
+  | Other _ -> (fun attr -> Option.join (Hashtbl.find_opt tbl attr))
 
 let normalize_stored_datoms schema =
-  List.map (normalize_stored_datom_with (memoized_attr_by_name schema))
+  let value_type_by_name = memoized_value_type_by_name schema in
+  List.map (fun datom -> normalize_stored_datom_with (value_type_by_name datom.a) datom)
 
 let normalize_stored_node schema =
-  let normalize = normalize_stored_datom_with (memoized_attr_by_name schema) in
+  let value_type_by_name = memoized_value_type_by_name schema in
+  let normalize datom = normalize_stored_datom_with (value_type_by_name datom.a) datom in
   function
   | PSet.Leaf datoms -> PSet.Leaf (Array.map normalize datoms)
   | PSet.Branch (keys, child_addresses) ->
