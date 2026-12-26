@@ -500,6 +500,41 @@ let test_storage__test_auto_gc () =
   if default_auto_gc.min_garbage <> 1024 || default_auto_gc.garbage_fraction <> 0.5 then
     failwith "default_auto_gc should keep the documented policy"
 
+let test_storage__test_auto_gc_failure_does_not_suppress_commit () =
+  let storage = memory_storage ~auto_gc:{ min_garbage = 1; garbage_fraction = 0.0 } () in
+  let delete_attempts = ref 0 in
+  let storage =
+    { storage with
+      storage_delete =
+        (fun _ ->
+          incr delete_attempts;
+          failwith "delete failed")
+    }
+  in
+  let conn = create_conn ~schema:[ "name", indexed ] ~storage () in
+  let reports = ref [] in
+  ignore (listen_auto conn (fun report -> reports := report :: !reports));
+  let tx_datom_count = Storage.tail_compaction_threshold (conn_db conn) + 1 in
+  let report =
+    transact_conn conn
+      (List.init tx_datom_count (fun i ->
+         Add (Entity_id (i + 1), "name", String (string_of_int (i + 1)))))
+  in
+  assert_equal_int "failing auto-GC should not fail the durable commit" tx_datom_count (List.length report.tx_data);
+  assert_equal_int "compaction should attempt the failing auto-GC delete" 1 !delete_attempts;
+  (match !reports with
+   | [ listener_report ] ->
+     assert_equal_int
+       "failing auto-GC should not suppress listener notification"
+       tx_datom_count
+       (List.length listener_report.tx_data)
+   | reports ->
+     failf "expected one listener report, got %d" (List.length reports));
+  assert_equal_triples
+    "committed datoms remain queryable after failing auto-GC"
+    [ tx_datom_count, "name", String (string_of_int tx_datom_count) ]
+    (datoms (conn_db conn) Eavt ~e:tx_datom_count ())
+
 let test_storage__test_db_with_tail () =
   let db =
     empty_db ~schema:[ "block/updated-at", indexed; "block/uuid", unique_identity ] ()
@@ -649,4 +684,5 @@ let () =
   test_storage__test_conn_tail_write_order ();
   test_storage__test_tail_datom_count ();
   test_storage__test_auto_gc ();
+  test_storage__test_auto_gc_failure_does_not_suppress_commit ();
   test_storage__test_db_with_tail ();

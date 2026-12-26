@@ -126,6 +126,19 @@ let notify_listeners conn report =
   |> List.rev
   |> List.iter (fun (_, callback) -> callback report)
 
+let report_maintenance_error exn =
+  try
+    Printf.eprintf
+      "datascript: storage maintenance failed after commit: %s\n%!"
+      (Printexc.to_string exn)
+  with _ ->
+    ()
+
+let maybe_collect_garbage_after_commit (context : transact_context) storage =
+  match context.maybe_collect_garbage storage with
+  | () -> ()
+  | exception exn -> report_maintenance_error exn
+
 let reset_schema (context : schema_context) conn schema =
   let db = context.with_schema conn.db schema in
   conn.db <- db;
@@ -154,7 +167,7 @@ let transact (context : transact_context) ?(tx_meta = []) conn tx_data =
          if context.storage_tail_datom_count tail > context.storage_tail_compaction_threshold report.db_after then begin
            conn.db <- context.store ~storage report.db_after;
            conn.storage_tail <- [];
-           context.maybe_collect_garbage storage
+           maybe_collect_garbage_after_commit context storage
          end else begin
            conn.storage_tail <- tail;
            context.store_tail storage (List.rev conn.storage_tail)
@@ -183,7 +196,7 @@ let apply_report (context : transact_context) conn (report : tx_report) =
        if context.storage_tail_datom_count tail > context.storage_tail_compaction_threshold db_after then begin
          conn.db <- context.store ~storage db_after;
          conn.storage_tail <- [];
-         context.maybe_collect_garbage storage
+         maybe_collect_garbage_after_commit context storage
        end else begin
          conn.storage_tail <- tail;
          context.store_tail storage (List.rev conn.storage_tail)
