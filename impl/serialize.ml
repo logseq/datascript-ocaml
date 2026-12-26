@@ -10,9 +10,15 @@ type context =
   }
 
 let serializable db =
+  if Option.is_some db.filter_pred then
+    invalid_arg "serializable does not support filtered dbs";
+  let index_datoms = PSet.to_list db.eavt_index in
   { serializable_schema = db.schema
   ; serializable_datoms =
-      PSet.to_list db.eavt_index @ db.duplicate_datoms |> List.sort (Util.compare_datom Eavt)
+      (match db.duplicate_datoms with
+       | [] -> index_datoms
+       | duplicate_datoms ->
+           index_datoms @ duplicate_datoms |> List.sort (Util.compare_datom Eavt))
   ; serializable_max_eid = db.max_eid
   ; serializable_max_tx = db.max_tx
   }

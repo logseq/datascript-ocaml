@@ -421,6 +421,38 @@ let test_find_datom_returns_first_index_match () =
   if find_datom db Eavt ~e:42 () <> None then
     failwith "find_datom should return None when no datom matches"
 
+let test_find_datom_exact_value_with_mixed_numeric_ordering () =
+  let check db expected v =
+    let first = find_datom db Eavt ~e:1 ~a:"at" ~v () in
+    assert_bool "exact lookup should find the stored value" (first = Some expected);
+    assert_bool "exact range should contain only the matching datom"
+      (datoms db Eavt ~e:1 ~a:"at" ~v () = [ expected ]);
+    assert_bool "exact lookup should respect the transaction"
+      (find_datom db Eavt ~e:1 ~a:"at" ~v ~tx:expected.tx () = first
+       && find_datom db Eavt ~e:1 ~a:"at" ~v ~tx:(expected.tx + 1) () = None)
+  in
+  List.iter
+    (fun wrap ->
+      let at tx v = datom ~tx:(tx0 + tx) ~e:1 ~a:"at" ~v:(wrap v) () in
+      let instant = at 1 (Instant 5L) and text = at 2 (String "at") in
+      List.iter
+        (fun rows -> check (init_db rows) instant (wrap (Int64 5L)))
+        [ [ instant; text ]; [ text; instant ] ];
+      let repeated = init_db [ text; text; instant; instant ] in
+      assert_bool "exact range should include duplicate timestamps"
+        (datoms repeated Eavt ~e:1 ~a:"at" ~v:(wrap (Int64 5L)) ()
+         = [ instant; instant ]))
+    [ Fun.id; (fun v -> Vector [ v ]) ];
+  (* Numeric inserts can move the binary search midpoint past an earlier string. *)
+  let db =
+    List.fold_left
+      (fun db v -> (transact db [ Add (Entity_id 1, "at", v) ]).db_after)
+      (empty_db ~schema:[ "at", many ] ())
+      [ String "x"; Instant 1L; Instant 2L; Int64 3L; Int64 4L; Int64 5L; Int64 6L ]
+  in
+  let text = List.find (fun d -> d.v = String "x") (datoms db Eavt ~e:1 ~a:"at" ()) in
+  check db text (String "x")
+
 let test_avet_index_returns_ref_datoms_by_attr_and_value () =
   let db =
     empty_db ~schema:[ "friend", ref_many; "spouse", ref_attr; "name", indexed ] ()
@@ -16629,6 +16661,9 @@ let test_filter_limits_read_apis () =
     "filtered datoms only include matching datoms"
     [ 1, "active", Bool true; 1, "name", String "Ivan" ]
     (datoms filtered Eavt ());
+  assert_raises_invalid_arg
+    "serializable rejects filtered dbs like upstream"
+    (fun () -> ignore (serializable filtered));
   (match entity filtered (Entity_id 2) with
    | None -> ()
    | Some _ -> failwith "filtered entity should hide filtered-out datoms");
@@ -18073,6 +18108,7 @@ let () =
   test_raw_datom_counts_tx_in_max_tx ();
   test_transact__test_with_datoms ();
   test_find_datom_returns_first_index_match ();
+  test_find_datom_exact_value_with_mixed_numeric_ordering ();
   test_avet_index_returns_ref_datoms_by_attr_and_value ();
   test_incremental_writes_keep_public_datoms_indexes_correct ();
   test_index_range_returns_avet_values_between_bounds ();
