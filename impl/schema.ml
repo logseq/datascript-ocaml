@@ -394,14 +394,14 @@ let join_namespaced_attr namespace name =
   | None -> name
   | Some namespace -> namespace ^ "/" ^ name
 
+let rec reverse_ref_name_start attr len i =
+  if i >= len then 0
+  else if attr.[i] = '/' then i + 1
+  else reverse_ref_name_start attr len (i + 1)
+
 let is_reverse_ref attr =
   let len = String.length attr in
-  let rec name_start i =
-    if i >= len then 0
-    else if attr.[i] = '/' then i + 1
-    else name_start (i + 1)
-  in
-  let start = name_start 0 in
+  let start = reverse_ref_name_start attr len 0 in
   len > start && attr.[start] = '_'
 
 let reverse_ref attr =
