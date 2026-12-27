@@ -10,11 +10,15 @@ let schema_attr db attr =
     let tbl = Hashtbl.create (List.length db.schema) in
     List.iter
       (fun (attr, schema_attr) ->
-        if not (Hashtbl.mem tbl attr) then Hashtbl.add tbl attr schema_attr)
+        if not (Hashtbl.mem tbl attr) then Hashtbl.add tbl attr (Some schema_attr))
       db.schema;
     last_tbl := tbl;
     last_schema := db.schema);
-  Hashtbl.find_opt !last_tbl attr
+  (* Cache the option once per attribute. JavaScript exceptions are expensive
+     for the frequent misses in a partial schema. *)
+  match Sys.backend_type with
+  | Native | Bytecode -> (try Hashtbl.find !last_tbl attr with Not_found -> None)
+  | Other _ -> Option.join (Hashtbl.find_opt !last_tbl attr)
   
   let ident_attr = "db/ident"
   
@@ -41,19 +45,17 @@ let schema_attr db attr =
   
   let tuple_attrs db attr =
     match schema_attr db attr with
-    | Some { tuple_attrs = Some attrs; _ } -> Some attrs
-    | _ -> None
+    | Some spec -> spec.tuple_attrs
+    | None -> None
   
   let is_tuple_attr db attr = Option.is_some (tuple_attrs db attr)
   
   let is_indexed db attr =
     attr = ident_attr
     ||
-    is_tuple_attr db attr
-    ||
     match schema_attr db attr with
-    | Some { indexed = true; _ } -> true
-    | _ -> false
+    | Some spec -> spec.indexed || Option.is_some spec.tuple_attrs
+    | None -> false
   
   let is_component db attr =
     match schema_attr db attr with
