@@ -1,23 +1,38 @@
 #include <caml/alloc.h>
+#include <caml/custom.h>
 #include <caml/fail.h>
 #include <caml/memory.h>
 #include <caml/mlvalues.h>
 
 #include <sqlite3.h>
-#include <pthread.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct cached_db {
-  char *path;
-  sqlite3 *db;
-  struct cached_db *next;
-} cached_db;
+/* A session owns one connection. The finalizer also covers sessions
+   abandoned without an explicit close. OCaml serializes access and close. */
+#define Db_val(v) (*((sqlite3 **)Data_custom_val(v)))
 
-static cached_db *db_cache = NULL;
-static pthread_mutex_t db_cache_mutex = PTHREAD_MUTEX_INITIALIZER;
+static void release_handle(value handle)
+{
+  if (Db_val(handle) != NULL) {
+    sqlite3_close_v2(Db_val(handle));
+    Db_val(handle) = NULL;
+  }
+}
+
+static struct custom_operations handle_ops = {
+  .identifier = "datascript.sqlite.session",
+  .finalize = release_handle
+};
+
+static sqlite3 *connection(value handle)
+{
+  sqlite3 *db = Db_val(handle);
+  if (!db) caml_invalid_argument("SQLite session is closed");
+  return db;
+}
 
 static void fail_sqlite(sqlite3 *db, const char *context)
 {
@@ -32,68 +47,6 @@ static void check_sqlite(sqlite3 *db, int rc, const char *context)
   if (rc != SQLITE_OK && rc != SQLITE_DONE && rc != SQLITE_ROW) {
     fail_sqlite(db, context);
   }
-}
-
-static sqlite3 *open_db(value raw_path)
-{
-  const char *path = String_val(raw_path);
-  sqlite3 *db = NULL;
-
-  pthread_mutex_lock(&db_cache_mutex);
-  for (cached_db *entry = db_cache; entry != NULL; entry = entry->next) {
-    if (strcmp(entry->path, path) == 0) {
-      db = entry->db;
-      pthread_mutex_unlock(&db_cache_mutex);
-      return db;
-    }
-  }
-
-  int rc = sqlite3_open(path, &db);
-  if (rc != SQLITE_OK) {
-    pthread_mutex_unlock(&db_cache_mutex);
-    fail_sqlite(db, "open database");
-  }
-
-  cached_db *entry = malloc(sizeof(cached_db));
-  if (entry == NULL) {
-    pthread_mutex_unlock(&db_cache_mutex);
-    caml_failwith("SQLite cache allocation failed");
-  }
-  entry->path = strdup(path);
-  if (entry->path == NULL) {
-    free(entry);
-    pthread_mutex_unlock(&db_cache_mutex);
-    caml_failwith("SQLite cache path allocation failed");
-  }
-  entry->db = db;
-  entry->next = db_cache;
-  db_cache = entry;
-  pthread_mutex_unlock(&db_cache_mutex);
-  return db;
-}
-
-static void close_db(sqlite3 *db)
-{
-  (void)db;
-}
-
-static void close_db_path(const char *path)
-{
-  pthread_mutex_lock(&db_cache_mutex);
-  cached_db **cursor = &db_cache;
-  while (*cursor != NULL) {
-    cached_db *entry = *cursor;
-    if (strcmp(entry->path, path) == 0) {
-      *cursor = entry->next;
-      pthread_mutex_unlock(&db_cache_mutex);
-      sqlite3_close(entry->db);
-      free(entry->path);
-      free(entry);
-      return;
-    }
-    cursor = &entry->next;
-  }
-  pthread_mutex_unlock(&db_cache_mutex);
 }
 
 static void exec_sql(sqlite3 *db, const char *sql)
@@ -121,15 +74,27 @@ static value make_some(value payload)
 CAMLprim value datascript_sqlite_open(value raw_path)
 {
   CAMLparam1(raw_path);
-  sqlite3 *db = open_db(raw_path);
-  ensure_schema(db);
+  CAMLlocal1(handle);
+  if (!caml_string_is_c_safe(raw_path)) caml_invalid_argument("invalid SQLite path");
+  handle = caml_alloc_custom_mem(&handle_ops, sizeof(sqlite3 *), 65536);
+  sqlite3 *db = NULL;
+  int rc = sqlite3_open(String_val(raw_path), &db);
+  Db_val(handle) = db;
+  if (rc != SQLITE_OK) fail_sqlite(db, "open database");
+  CAMLreturn(handle);
+}
+
+CAMLprim value datascript_sqlite_initialize(value handle)
+{
+  CAMLparam1(handle);
+  ensure_schema(connection(handle));
   CAMLreturn(Val_unit);
 }
 
-CAMLprim value datascript_sqlite_close(value raw_path)
+CAMLprim value datascript_sqlite_close(value handle)
 {
-  CAMLparam1(raw_path);
-  close_db_path(String_val(raw_path));
+  CAMLparam1(handle);
+  release_handle(handle);
   CAMLreturn(Val_unit);
 }
 
@@ -140,7 +105,6 @@ static _Noreturn void fail_batch(sqlite3 *db, sqlite3_stmt *stmt, const char *op
   snprintf(message, sizeof(message), "SQLite error %s kvs batch: %s", operation, sqlite3_errmsg(db));
   sqlite3_finalize(stmt);
   if (!sqlite3_get_autocommit(db)) exec_sql(db, "rollback;");
-  close_db(db);
   caml_failwith(message);
 }
 
@@ -154,11 +118,11 @@ static int read_head(sqlite3 *db, sqlite3_stmt **stmt)
          sqlite3_step(*stmt) == SQLITE_ROW;
 }
 
-CAMLprim value datascript_sqlite_head(value raw_path)
+CAMLprim value datascript_sqlite_head(value handle)
 {
-  CAMLparam1(raw_path);
+  CAMLparam1(handle);
   CAMLlocal2(head, payload);
-  sqlite3 *db = open_db(raw_path);
+  sqlite3 *db = connection(handle);
   sqlite3_stmt *stmt = NULL;
   if (!read_head(db, &stmt)) {
     sqlite3_finalize(stmt);
@@ -188,10 +152,10 @@ static bool column_matches(sqlite3_stmt *stmt, int column, value expected)
   return text && size == caml_string_length(payload) && !memcmp(text, String_val(payload), size);
 }
 
-CAMLprim value datascript_sqlite_store(value raw_path, value raw_entries, value expected)
+CAMLprim value datascript_sqlite_store(value handle, value raw_entries, value expected)
 {
-  CAMLparam3(raw_path, raw_entries, expected);
-  sqlite3 *db = open_db(raw_path);
+  CAMLparam3(handle, raw_entries, expected);
+  sqlite3 *db = connection(handle);
   sqlite3_stmt *stmt = NULL;
   const char *sql = "replace into kvs (address, payload) values (?, ?);";
 
@@ -224,18 +188,17 @@ CAMLprim value datascript_sqlite_store(value raw_path, value raw_entries, value 
   sqlite3_finalize(stmt);
   stmt = NULL;
   if (sqlite3_exec(db, "commit;", NULL, NULL, NULL) != SQLITE_OK) goto failed;
-  close_db(db);
   CAMLreturn(Val_unit);
 
 failed:
   fail_batch(db, stmt, "storing");
 }
 
-CAMLprim value datascript_sqlite_restore(value raw_path, value raw_address)
+CAMLprim value datascript_sqlite_restore(value handle, value raw_address)
 {
-  CAMLparam2(raw_path, raw_address);
+  CAMLparam2(handle, raw_address);
   CAMLlocal2(payload, result);
-  sqlite3 *db = open_db(raw_path);
+  sqlite3 *db = connection(handle);
   sqlite3_stmt *stmt = NULL;
   const char *sql = "select payload from kvs where address = ?;";
 
@@ -258,15 +221,14 @@ CAMLprim value datascript_sqlite_restore(value raw_path, value raw_address)
   }
 
   sqlite3_finalize(stmt);
-  close_db(db);
   CAMLreturn(result);
 }
 
-CAMLprim value datascript_sqlite_list_addresses(value raw_path)
+CAMLprim value datascript_sqlite_list_addresses(value handle)
 {
-  CAMLparam1(raw_path);
+  CAMLparam1(handle);
   CAMLlocal3(result, cell, address);
-  sqlite3 *db = open_db(raw_path);
+  sqlite3 *db = connection(handle);
   sqlite3_stmt *stmt = NULL;
   const char *sql = "select address from kvs order by address desc;";
 
@@ -290,16 +252,15 @@ CAMLprim value datascript_sqlite_list_addresses(value raw_path)
   }
 
   sqlite3_finalize(stmt);
-  close_db(db);
   CAMLreturn(result);
 }
 
-CAMLprim value datascript_sqlite_delete(value raw_path, value raw_addresses)
+CAMLprim value datascript_sqlite_delete(value handle, value raw_addresses)
 {
-  CAMLparam2(raw_path, raw_addresses);
+  CAMLparam2(handle, raw_addresses);
   if (raw_addresses == Val_emptylist) CAMLreturn(Val_unit);
 
-  sqlite3 *db = open_db(raw_path);
+  sqlite3 *db = connection(handle);
   sqlite3_stmt *stmt = NULL;
   const char *sql = "delete from kvs where address = ?;";
 
@@ -316,7 +277,6 @@ CAMLprim value datascript_sqlite_delete(value raw_path, value raw_addresses)
   sqlite3_finalize(stmt);
   stmt = NULL;
   if (sqlite3_exec(db, "commit;", NULL, NULL, NULL) != SQLITE_OK) goto failed;
-  close_db(db);
   CAMLreturn(Val_unit);
 
 failed:

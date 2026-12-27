@@ -23,4 +23,19 @@ let () =
       if storage_addresses storage <> [] then failwith "failed store leaked the first row";
       execute path "DROP TRIGGER stop_store";
       storage.storage_store entries;
-      if storage_addresses storage <> ["a"; "b"] then failwith "store retry failed")
+      if storage_addresses storage <> ["a"; "b"] then failwith "store retry failed";
+      (* A read transaction still allows BEGIN IMMEDIATE, but prevents
+         COMMIT in rollback-journal mode. The writer must roll back. *)
+      let reader = Sqlite3.db_open path in
+      let more = ["c", Storage_tail []] in
+      Fun.protect
+        ~finally:(fun () -> ignore (Sqlite3.db_close reader))
+        (fun () ->
+          Sqlite3.Rc.check (Sqlite3.exec reader "BEGIN; SELECT * FROM kvs");
+          (match storage.storage_store more with
+           | exception Failure msg when String.ends_with ~suffix:"database is locked" msg -> ()
+           | _ -> failwith "expected busy commit");
+          Sqlite3.Rc.check (Sqlite3.exec reader "ROLLBACK"));
+      if storage_addresses storage <> ["a"; "b"] then failwith "busy commit leaked a row";
+      storage.storage_store more;
+      if storage_addresses storage <> ["a"; "b"; "c"] then failwith "busy retry failed")

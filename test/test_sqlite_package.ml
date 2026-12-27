@@ -115,7 +115,74 @@ let test_session_close_blocks_use () =
         (String.equal message "SQLite session is closed")
         "expected closed session error message"
 
+let with_session path use =
+  let session = Datascript_sqlite.open_session path in
+  Fun.protect ~finally:(fun () -> Datascript_sqlite.close session) (fun () -> use session)
+
+let with_db_path use =
+  let path = temp_db_path "datascript-session" in
+  Fun.protect ~finally:(fun () -> if Sys.file_exists path then Sys.remove path) (fun () -> use path)
+
+let test_replaced_database () =
+  with_db_path (fun path ->
+    with_db_path (fun renamed ->
+      with_session path (fun first ->
+        let original = Datascript_sqlite.storage first in
+        original.storage_store [ "old", Storage_tail [] ];
+        Sys.rename path renamed;
+        with_session path (fun second ->
+          let replacement = Datascript_sqlite.storage second in
+          require (storage_addresses replacement = []) "new session followed the renamed file";
+          replacement.storage_store [ "new", Storage_tail [] ]);
+        require (storage_addresses original = [ "old" ]) "reader switched to a replacement file")))
+
+let test_private_memory_sessions () =
+  with_session ":memory:" (fun first ->
+    let storage = Datascript_sqlite.storage first in
+    storage.storage_store [ "old", Storage_tail [] ];
+    with_session ":memory:" (fun second ->
+      require (storage_addresses (Datascript_sqlite.storage second) = [])
+        "anonymous SQLite sessions unexpectedly shared data");
+    require (storage_addresses storage = [ "old" ]) "peer close discarded a live database")
+
+let test_legacy_path_api () =
+  let path = ":memory:" in
+  Datascript_sqlite.sqlite_open path;
+  Fun.protect ~finally:(fun () -> Datascript_sqlite.sqlite_close path) (fun () ->
+    Datascript_sqlite.sqlite_store path [ "key", "value" ];
+    require (Datascript_sqlite.sqlite_restore path "key" = Some "value") "raw restore";
+    Datascript_sqlite.sqlite_delete path [ "key" ];
+    require (Datascript_sqlite.sqlite_list_addresses path = []) "raw delete")
+
+let test_empty_raw_delete () =
+  let path = temp_db_path "datascript-empty-delete" in
+  Fun.protect
+    ~finally:(fun () ->
+      Datascript_sqlite.sqlite_close path;
+      if Sys.file_exists path then Sys.remove path)
+    (fun () ->
+      Datascript_sqlite.sqlite_delete path [];
+      require (not (Sys.file_exists path)) "an empty delete created a database")
+
+let test_uninitialized_raw_head () =
+  let path = temp_db_path "datascript-raw-head" in
+  Fun.protect
+    ~finally:(fun () ->
+      Datascript_sqlite.sqlite_close path;
+      if Sys.file_exists path then Sys.remove path)
+    (fun () ->
+      (match Datascript_sqlite.sqlite_head path with
+       | exception Failure message when String.ends_with ~suffix:"no such table: kvs" message -> ()
+       | _ -> failwith "reading the raw head initialized the schema");
+      Datascript_sqlite.sqlite_open path;
+      require (Datascript_sqlite.sqlite_head path = (None, None)) "missing initialized head")
+
 let () =
+  test_uninitialized_raw_head ();
+  test_empty_raw_delete ();
+  test_private_memory_sessions ();
+  test_replaced_database ();
+  test_legacy_path_api ();
   test_storage_roundtrip ();
   test_delete_batch_is_atomic ();
   test_gc_preserves_deferred_sqlite_reads ();
