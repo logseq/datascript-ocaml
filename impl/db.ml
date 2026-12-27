@@ -1006,8 +1006,7 @@ let datoms context db index ?e ?a ?v ?tx () =
   validate_index_access context db index a;
   search_datoms context db index ?e ?a ?v ?tx ()
 
-let fold_datoms f init context db index ?e ?a ?v ?tx () =
-  validate_index_access context db index a;
+let fold_index_datoms f init context db index e a v tx =
   let v = resolved_value_option_for_optional_attr context db a v in
   let prefix_v, prefix_tx =
     match index, e, a, v with
@@ -1055,6 +1054,23 @@ let fold_datoms f init context db index ?e ?a ?v ?tx () =
        PSet.fold (Query_timeout.fold fold) init (stored_index db index))
   | _ ->
     search_datoms context db index ?e ?a ?v ?tx () |> Seq.fold_left f init
+
+(* A streaming fold can reuse a complete scan populated by datoms, but
+   walking a graph must not add a memo entry for each entity visited. *)
+let fold_datoms f init context db index ?e ?a ?v ?tx () =
+  validate_index_access context db index a;
+  match db.duplicate_datoms, index, e, a, v, tx with
+  | [], Eavt, Some eid, None, None, None ->
+    (match Hashtbl.find_opt db.eavt_entity_memo eid with
+     | Some (Scan_cached rows) ->
+       let visible =
+         match db.filter_pred with
+         | None -> f
+         | Some pred -> fun acc row -> if pred row then f acc row else acc
+       in
+       List.fold_left (Query_timeout.fold visible) init rows
+     | _ -> fold_index_datoms f init context db index e a v tx)
+  | _ -> fold_index_datoms f init context db index e a v tx
 
 let apply_filter_pred_list db datoms =
   match db.filter_pred with

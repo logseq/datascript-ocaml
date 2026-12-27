@@ -5,7 +5,7 @@ type context =
   ; entity : db -> entity_ref -> entity option
   ; entity_attr_raw : entity -> attr -> tx_value option
   ; entity_attrs : entity -> (attr * tx_value) list
-  ; datoms_by_entity : db -> entity_id -> datom Seq.t
+  ; iter_datoms_by_entity : (datom -> unit) -> db -> entity_id -> unit
   ; all_datoms : db -> datom Seq.t
   ; datoms_by_avet_ref : db -> attr -> entity_id -> datom Seq.t
   ; cardinality : db -> attr -> cardinality

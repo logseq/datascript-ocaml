@@ -5,7 +5,7 @@ type context =
   ; entity : db -> entity_ref -> entity option
   ; entity_attr_raw : entity -> attr -> tx_value option
   ; entity_attrs : entity -> (attr * tx_value) list
-  ; datoms_by_entity : db -> entity_id -> datom Seq.t
+  ; iter_datoms_by_entity : (datom -> unit) -> db -> entity_id -> unit
   ; all_datoms : db -> datom Seq.t
   ; datoms_by_avet_ref : db -> attr -> entity_id -> datom Seq.t
   ; cardinality : db -> attr -> cardinality
@@ -174,36 +174,37 @@ let tx_value_of_attr_values context db attr values =
          rest)
 
 let forward_entity context db entity_id attrs =
-  let datoms = Query_timeout.scan (context.datoms_by_entity db entity_id) in
-  match Seq.uncons datoms with
-  | None -> None
-  | Some (first, rest) ->
-    let wanted attr = attrs = [] || List.mem attr attrs in
-    let add_attr attr values acc =
-      match tx_value_of_attr_values context db attr values with
-      | Many_values [] -> acc
-      | value -> (attr, value) :: acc
-    in
-    let attrs =
-      let rec collect current_attr current_values acc seq =
-        match seq () with
-        | Seq.Nil ->
-          (match current_attr with
-           | None -> List.rev acc
-           | Some attr -> List.rev (add_attr attr current_values acc))
-        | Seq.Cons (datom, rest) ->
-          if not (wanted datom.a) then
-            collect current_attr current_values acc rest
-          else
-            match current_attr with
-            | Some attr when attr = datom.a ->
-              collect current_attr (datom.v :: current_values) acc rest
-            | Some attr ->
-              collect (Some datom.a) [ datom.v ] (add_attr attr current_values acc) rest
-            | None -> collect (Some datom.a) [ datom.v ] acc rest
-      in
-      collect None [] [] (Seq.cons first rest)
-    in
+  let wanted attr = attrs = [] || List.mem attr attrs in
+  let seen = ref false in
+  let current_attr = ref None in
+  let current_values = ref [] in
+  let out_attrs = ref [] in
+  let flush attr values =
+    match tx_value_of_attr_values context db attr values with
+    | Many_values [] -> ()
+    | value -> out_attrs := (attr, value) :: !out_attrs
+  in
+  let collect datom =
+    seen := true;
+    if wanted datom.a then
+      match !current_attr with
+      | Some attr when attr = datom.a ->
+          current_values := datom.v :: !current_values
+      | Some attr ->
+          flush attr !current_values;
+          current_attr := Some datom.a;
+          current_values := [ datom.v ]
+      | None ->
+          current_attr := Some datom.a;
+          current_values := [ datom.v ]
+  in
+  context.iter_datoms_by_entity collect db entity_id;
+  if not !seen then None
+  else begin
+    (match !current_attr with
+     | Some attr -> flush attr !current_values
+     | None -> ());
+    let attrs = List.rev !out_attrs in
     Some
       { id = entity_id
       ; db
@@ -211,6 +212,7 @@ let forward_entity context db entity_id attrs =
       ; lookup_attr = (fun attr -> List.assoc_opt attr attrs)
       ; materialize_attrs = (fun () -> attrs)
       }
+  end
 
 (* Keep the last occurrence of each pull key, ordered by pull key — one
    stable sort plus an adjacent sweep; pull keys are Keyword, so

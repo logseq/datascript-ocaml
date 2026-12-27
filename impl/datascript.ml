@@ -1075,6 +1075,9 @@ let entity_eavt_seq db entity_id =
   | [], None -> entity_index_datoms_seq db entity_id
   | _ -> datoms db Eavt ~e:entity_id ()
 
+let iter_entity_eavt f db entity_id =
+  fold_datoms (fun () datom -> f datom) () db Eavt ~e:entity_id ()
+
 let entity_attr_eavt_seq db entity_id attr =
   match db.duplicate_datoms, db.filter_pred with
   | [], None -> entity_attr_index_datoms_seq db entity_id attr
@@ -1122,7 +1125,7 @@ let pull_api_context : Pull_api_impl.context =
   ; entity
   ; entity_attr_raw
   ; entity_attrs
-  ; datoms_by_entity = entity_eavt_seq
+  ; iter_datoms_by_entity = iter_entity_eavt
   ; all_datoms = (fun db -> datoms db Eavt ())
   ; datoms_by_avet_ref = (fun db attr entity_id -> search_attr_value db attr (Ref entity_id))
   ; cardinality

@@ -409,7 +409,39 @@ let test_pull_api__test_pull_other_dbs () =
     (Entity_id 1)
     [ kw "aka", many_values [ scalar (String "Devil"); scalar (String "Tupen") ]; kw "name", scalar (String "Petr") ]
 
+let test_streamed_pulls_do_not_retain_scans () =
+  let count = 1024 in
+  let db =
+    empty_db ()
+    |> db_with (List.init count (fun i -> Add (Entity_id (i + 1), "name", String "item")))
+  in
+  let before = Hashtbl.length db.eavt_entity_memo in
+  for _pass = 1 to 2 do
+    for id = 1 to count do
+      match Pull_api.pull db [ Pull_wildcard ] (Entity_id id) with
+      | Some row when List.assoc_opt (kw "name") row.pulled_attrs = Some (scalar (String "item")) -> ()
+      | _ -> failf "missing streamed entity %d" id
+    done
+  done;
+  let retained = Hashtbl.length db.eavt_entity_memo - before in
+  if retained <> 0 then failf "streamed pulls retained %d entity scans" retained
+
+let test_cached_fold_respects_visibility () =
+  let db = test_db () in
+  let read () = datoms db Eavt ~e:1 () |> List.of_seq in
+  let rows = read () in
+  ignore (read ());
+  let visible = filter db (fun _ row -> row.a = "name") in
+  let fold db =
+    Db.fold_datoms (fun acc row -> row :: acc) [] db Eavt ~e:1 () |> List.rev
+  in
+  if fold visible <> List.filter (fun row -> row.a = "name") rows then
+    failf "cached fold exposed hidden attributes";
+  if fold db <> rows then failf "filtered fold changed the shared scan"
+
 let () =
+  test_streamed_pulls_do_not_retain_scans ();
+  test_cached_fold_respects_visibility ();
   test_pull_api__test_pull_attr_spec ();
   test_pull_api__test_pull_reverse_attr_spec ();
   test_pull_api__test_pull_component_attr ();
