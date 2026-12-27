@@ -24,9 +24,11 @@ let civil_from_days days =
   let era = Int64.div (if Int64.compare days 0L >= 0 then days else Int64.sub days 146096L) 146097L in
   let day_of_era = Int64.sub days (Int64.mul era 146097L) in
   let year_of_era =
-    Int64.div
-      (Int64.sub day_of_era (Int64.add (Int64.div day_of_era 1460L) (Int64.sub (Int64.div day_of_era 36524L) (Int64.div day_of_era 146096L))))
-      365L
+    let four_years = Int64.div day_of_era 1460L in
+    let centuries = Int64.div day_of_era 36524L in
+    let last_day = Int64.div day_of_era 146096L in
+    let adjusted = Int64.add (Int64.sub day_of_era four_years) centuries in
+    Int64.div (Int64.sub adjusted last_day) 365L
   in
   let year = Int64.add year_of_era (Int64.mul era 400L) in
   let day_of_year =
