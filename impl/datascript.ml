@@ -838,7 +838,18 @@ let tail_apply_context =
   }
 
 let apply_tail_group db group =
-  let ops = List.map (fun d -> Raw_datom d) group in
+  (* An ident replacement emits a retraction followed by its assertion.
+     Let the cardinality-one add perform that retraction. Replaying it as
+     a standalone schema removal would also drop the old attribute. *)
+  let rec operations acc = function
+    | old :: (next :: _ as rest)
+      when not old.added && old.a = "db/ident" && next.added
+           && next.e = old.e && next.a = old.a ->
+      operations acc rest
+    | d :: rest -> operations (Raw_datom d :: acc) rest
+    | [] -> List.rev acc
+  in
+  let ops = operations [] group in
   let after, _, _ = Transact_impl.apply_tx tail_apply_context ops db in
   after
 

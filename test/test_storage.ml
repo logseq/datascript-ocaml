@@ -604,6 +604,29 @@ let test_storage__test_tail_schema_order () =
      || schema replayed <> schema report.db_after then
     failwith "a later schema assertion must not reject earlier tail changes"
 
+let test_storage__test_tail_ident_replacement () =
+  let initial =
+    empty_db ~schema:[ "tag", { indexed with cardinality = Many } ] ()
+    |> db_with [ Add (Entity_id 10, "db/ident", Keyword "tag") ]
+  in
+  let report =
+    with_tx initial
+      [ Add (Entity_id 10, "db/ident", Keyword "renamed")
+      ; Add (Entity_id 1, "tag", String "a")
+      ; Add (Entity_id 1, "tag", String "b")
+      ]
+  in
+  let replayed = db_with_tail initial [ report.tx_data ] in
+  assert_equal_triples "ident replacement keeps both tags"
+    [ 1, "tag", String "a"; 1, "tag", String "b" ] (datoms report.db_after Avet ~a:"tag" ());
+  if datoms replayed Eavt () <> datoms report.db_after Eavt ()
+     || schema replayed <> schema report.db_after then
+    failwith "implicit ident replacement must preserve unrelated schema";
+  let removed = with_tx initial [ Retract (Entity_id 10, "db/ident", Some (Keyword "tag")) ] in
+  let replayed = db_with_tail initial [ removed.tx_data ] in
+  if List.mem_assoc "tag" (schema replayed) then
+    failwith "explicit ident retraction must still remove the attribute"
+
 module PSet = Persistent_sorted_set
 
 let count_fixture () =
@@ -757,3 +780,4 @@ let () =
   test_storage__test_tail_unique_ownership ();
   test_storage__test_nested_tail_replay ();
   test_storage__test_tail_schema_order ();
+  test_storage__test_tail_ident_replacement ();
