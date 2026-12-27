@@ -4110,7 +4110,7 @@ module Query = struct
                                   else [ out; Result_entity d.e ])
                           else None)
                    in
-                   Query_relation rows
+                   Query_relation (Query_api_impl.dedup_entity_rows rows)
                  | _ ->
                    (* var -> values table via one aevt pass per out attr *)
                    let values_table var =
@@ -4149,23 +4149,8 @@ module Query = struct
                      in
                      product [] find_var_names
                    in
-                   (* a relation is a set: when the entity var is not in
-                      the find, different entities can project identical
-                      rows — dedup by marshaled row *)
-                   let rows =
-                     List.concat_map row_for entity_ids
-                   in
-                   let rows =
-                     if List.mem find_var find_var_names then rows
-                     else
-                       let seen = Query_api_impl.List_row_table.create (List.length rows) in
-                       List.filter
-                         (fun row ->
-                           if Query_api_impl.List_row_table.mem seen row then false
-                           else (Query_api_impl.List_row_table.replace seen row (); true))
-                         rows
-                   in
-                   Query_relation rows))
+                   let rows = List.concat_map row_for entity_ids in
+                   Query_relation (Query_api_impl.dedup_entity_rows rows)))
        | None -> None)
     | _ -> None
 
