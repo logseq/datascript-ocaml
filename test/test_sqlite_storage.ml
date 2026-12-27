@@ -833,6 +833,12 @@ let test_sqlite_storage_raw_layout_after_transact () =
                       [?friend :name ?friend-name]]"))
 
 let test_sqlite_storage_exact_transaction_ids () =
+  let legacy =
+    Transit.Array [Transit.Int 1; Transit.Keyword "name"; Transit.String "Ada"; Transit.Int min_int]
+  in
+  let retraction = Datascript_sqlite_codec.datom_of_transit legacy in
+  assert_equal_int "Legacy min_int tx" min_int retraction.tx;
+  if retraction.added then failwith "Legacy negative tx must remain a retraction";
   let test tx =
     with_temp_db (fun path ->
       let with_storage f =

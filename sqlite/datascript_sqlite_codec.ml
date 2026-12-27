@@ -271,7 +271,8 @@ let datom_of_transit form =
     match form with
     | Transit.Array [ entity; attr; value; tx ] ->
         let tx = int_of_transit "datom tx" tx in
-        if tx = min_int then invalid_arg "signed datom tx out of range";
+        (* Preserve legacy retractions at min_int, where both negation
+           and abs return min_int. New writes use the explicit flag. *)
         entity, attr, value, abs tx, tx >= 0
     | Transit.Array [ entity; attr; value; tx; Transit.Bool added ] ->
         entity, attr, value, int_of_transit "datom tx" tx, added
