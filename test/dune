@@ -292,3 +292,8 @@
 
 
 
+
+(test
+ (name test_sqlite_store_failure)
+ (modules test_sqlite_store_failure)
+ (libraries datascript-ocaml-native datascript-ocaml-native.sqlite sqlite3))

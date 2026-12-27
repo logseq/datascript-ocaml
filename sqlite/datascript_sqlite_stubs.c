@@ -133,6 +133,17 @@ CAMLprim value datascript_sqlite_close(value raw_path)
   CAMLreturn(Val_unit);
 }
 
+static _Noreturn void fail_batch(sqlite3 *db, sqlite3_stmt *stmt, const char *operation)
+{
+  /* Preserve the original error before cleanup changes the connection state. */
+  char message[1024];
+  snprintf(message, sizeof(message), "SQLite error %s kvs batch: %s", operation, sqlite3_errmsg(db));
+  sqlite3_finalize(stmt);
+  if (!sqlite3_get_autocommit(db)) exec_sql(db, "rollback;");
+  close_db(db);
+  caml_failwith(message);
+}
+
 CAMLprim value datascript_sqlite_store(value raw_path, value raw_entries)
 {
   CAMLparam2(raw_path, raw_entries);
@@ -142,29 +153,26 @@ CAMLprim value datascript_sqlite_store(value raw_path, value raw_entries)
 
   ensure_schema(db);
   exec_sql(db, "begin immediate transaction;");
-  if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) {
-    exec_sql(db, "rollback transaction;");
-    fail_sqlite(db, sql);
-  }
-
+  if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) goto failed;
   for (value cursor = raw_entries; cursor != Val_emptylist; cursor = Field(cursor, 1)) {
     value pair = Field(cursor, 0);
     value address = Field(pair, 0);
     value payload = Field(pair, 1);
-    sqlite3_reset(stmt);
-    sqlite3_clear_bindings(stmt);
-    check_sqlite(db, sqlite3_bind_text(stmt, 1, String_val(address), -1, SQLITE_TRANSIENT), sql);
-    check_sqlite(
-      db,
-      sqlite3_bind_text(stmt, 2, String_val(payload), caml_string_length(payload), SQLITE_TRANSIENT),
-      sql);
-    check_sqlite(db, sqlite3_step(stmt), sql);
+    if (sqlite3_bind_text(stmt, 1, String_val(address), -1, SQLITE_TRANSIENT) != SQLITE_OK ||
+        sqlite3_bind_text(stmt, 2, String_val(payload), caml_string_length(payload), SQLITE_TRANSIENT)
+          != SQLITE_OK ||
+        sqlite3_step(stmt) != SQLITE_DONE ||
+        sqlite3_reset(stmt) != SQLITE_OK) goto failed;
   }
 
   sqlite3_finalize(stmt);
-  exec_sql(db, "commit transaction;");
+  stmt = NULL;
+  if (sqlite3_exec(db, "commit;", NULL, NULL, NULL) != SQLITE_OK) goto failed;
   close_db(db);
   CAMLreturn(Val_unit);
+
+failed:
+  fail_batch(db, stmt, "storing");
 }
 
 CAMLprim value datascript_sqlite_restore(value raw_path, value raw_address)
@@ -255,13 +263,6 @@ CAMLprim value datascript_sqlite_delete(value raw_path, value raw_addresses)
   close_db(db);
   CAMLreturn(Val_unit);
 
-failed: {
-    /* Preserve the original error before cleanup changes the connection state. */
-    char message[1024];
-    snprintf(message, sizeof(message), "SQLite error deleting kvs batch: %s", sqlite3_errmsg(db));
-    sqlite3_finalize(stmt);
-    if (!sqlite3_get_autocommit(db)) exec_sql(db, "rollback;");
-    close_db(db);
-    caml_failwith(message);
-  }
+failed:
+  fail_batch(db, stmt, "deleting");
 }
