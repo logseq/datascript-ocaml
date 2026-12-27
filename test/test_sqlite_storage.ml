@@ -832,6 +832,38 @@ let test_sqlite_storage_raw_layout_after_transact () =
                       [?e :friend ?friend]
                       [?friend :name ?friend-name]]"))
 
+let test_sqlite_storage_tail_unique_transfer () =
+  with_temp_db (fun path ->
+    let with_storage f =
+      let session = Datascript_sqlite.open_session path in
+      Fun.protect
+        ~finally:(fun () -> Datascript_sqlite.close session)
+        (fun () -> f (Datascript_sqlite.storage session))
+    in
+    let email = String "a@example.org" in
+    let check_owner label db =
+      assert_equal_triples label [ 2, "email", email ] (datoms db Avet ~a:"email" ())
+    in
+    with_storage (fun storage ->
+      let schema = [ "email", { indexed with unique = Some Value } ] in
+      let initial = db_with [ Add (Entity_id 1, "email", email) ] (empty_db ~schema ()) in
+      ignore (store ~storage initial);
+      let conn = Option.get (restore_conn storage) in
+      let report =
+        transact_conn conn
+          [ Retract (Entity_id 1, "email", Some email)
+          ; Add (Entity_id 2, "email", email)
+          ; Add (Entity_id 2, "name", String "Ada")
+          ]
+      in
+      check_owner "Unique owner after transfer" report.db_after;
+      assert_equal_int "Transfer stays in the tail" 1 (List.length (Conn.storage_tail conn)));
+    with_storage (fun storage ->
+      let restored = Option.get (restore storage) in
+      check_owner "Unique owner after reopening SQLite" restored;
+      assert_equal_triples "Other changes in the transfer survive reopening"
+        [ 2, "name", String "Ada" ] (datoms restored Eavt ~e:2 ~a:"name" ())))
+
 let test_sqlite_storage_does_not_require_sqlite3_binary () =
   with_temp_db (fun db_path ->
     without_path (fun () ->
@@ -3085,6 +3117,7 @@ let () =
   test_sqlite_storage_round_trips_ocaml_payloads ();
   test_sqlite_codec_instant_uuid_transit_reps ();
   test_sqlite_storage_raw_layout_after_transact ();
+  test_sqlite_storage_tail_unique_transfer ();
   test_sqlite_storage_does_not_require_sqlite3_binary ();
   test_sqlite_storage_store_and_delete_are_separate ();
   test_sqlite_storage_backed_connections_query_and_transact_after_restore ();

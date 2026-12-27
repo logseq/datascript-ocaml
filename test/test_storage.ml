@@ -547,6 +547,32 @@ let test_storage__test_db_with_tail () =
     (datoms restored Eavt ~e:3 ());
   assert_equal_int "db_with_tail advances max tx" (tx0 + 6) restored.max_tx
 
+let test_storage__test_tail_unique_ownership () =
+  let schema = [ "email", unique_identity ] in
+  let db = empty_db ~schema () |> db_with [ Add (Entity_id 1, "email", String "a") ] in
+  let tx = db.max_tx + 1 in
+  let email ?(added = true) e v = datom ~tx ~added ~e ~a:"email" ~v:(String v) () in
+  let remove = email ~added:false in
+  let replay group = db_with_tail db [ group ] in
+  let moved = replay [ remove 1 "a"; email 2 "a"; remove 2 "a"; email 3 "a" ] in
+  assert_equal_triples "tail follows repeated ownership transfers"
+    [ 3, "email", String "a" ] (datoms moved Avet ());
+  assert_equal_int "tail advances max entity on transfer" 3 moved.max_eid;
+  let replaced = replay [ email 1 "b"; email 2 "a" ] in
+  assert_equal_triples "cardinality-one replacement releases the old unique value"
+    [ 2, "email", String "a"; 1, "email", String "b" ] (datoms replaced Avet ());
+  List.iter
+    (fun group ->
+      let rejected = replay group in
+      assert_equal_triples "a unique conflict rolls back the entire tail group"
+        [ 1, "email", String "a" ] (datoms rejected Eavt ());
+      assert_equal_int "rejected group keeps max entity" db.max_eid rejected.max_eid;
+      assert_equal_int "rejected group consumes its tx" tx rejected.max_tx)
+    [ [ email 2 "a"; remove 1 "a" ]
+    ; [ remove 1 "a"; email 2 "a"; email 3 "a" ]
+    ; [ email 2 "b"; email 3 "b" ]
+    ]
+
 module PSet = Persistent_sorted_set
 
 let count_fixture () =
@@ -697,3 +723,4 @@ let () =
   test_storage__test_conn_tail_write_order ();
   test_storage__test_tail_datom_count ();
   test_storage__test_db_with_tail ();
+  test_storage__test_tail_unique_ownership ();

@@ -841,46 +841,24 @@ let apply_tail_group db group =
             db.schema schema_datoms
       }
   in
-  let group = List.map (Storage.normalize_stored_datom db.schema) group in
-  List.iter
-    (fun datom ->
-      if datom.added && is_unique db datom.a then
-        match Db_access_impl.find_datom db Avet ~a:datom.a ~v:datom.v () with
-        | Some existing when existing.e <> datom.e ->
-          invalid_arg "tail group conflicts with an existing unique value"
-        | Some _ | None -> ())
-    group;
-  let group =
-    List.fold_left
-      (fun tx_data datom ->
-        if datom.added && cardinality db datom.a = One then
-          let existing =
-            Db_access_impl.datoms db Eavt ~e:datom.e ~a:datom.a ()
-            |> Seq.filter (fun existing -> not (value_equal existing.v datom.v))
-            |> Seq.map (fun existing ->
-              { existing with tx = datom.tx; added = false })
-            |> List.of_seq
-          in
-          List.rev_append existing (datom :: tx_data)
+  (* A retraction or cardinality-one replacement can free a unique value
+     for a later addition in the same group. Use the evolving indexes so
+     a second claimant also sees the first. Storage.db_with_tail discards
+     the whole group if any step conflicts. *)
+  List.fold_left
+    (fun db stored ->
+      let d = Storage.normalize_stored_datom db.schema stored in
+      let db =
+        if d.added then
+          fst (add_active_datom_with_report_db ~allow_tuple:true ~validate_value:false db d.tx db d)
         else
-          datom :: tx_data)
-      []
-      group
-    |> List.rev
-  in
-  let max_eid =
-    List.fold_left
-      (fun max_eid datom ->
-        let max_eid =
-          if datom.e <= max_allocatable_entity_id then max max_eid datom.e
-          else max_eid
-        in
-        max_eid_in_value max_eid datom.v)
-      db.max_eid
-      group
-  in
-  let db = refresh_db_indexes_with_tx_data db group in
-  { db with max_eid }
+          refresh_db_indexes_with_tx_data db [ d ]
+      in
+      let max_eid =
+        if d.e <= max_allocatable_entity_id then max db.max_eid d.e else db.max_eid
+      in
+      { db with max_eid = max_eid_in_value max_eid d.v })
+    db group
 
 let storage_tail_context : Storage.tail_context =
   { apply_group = apply_tail_group }
