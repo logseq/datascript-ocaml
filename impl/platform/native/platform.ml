@@ -61,7 +61,8 @@ let file_storage dir =
     Sys.readdir dir
     |> Array.to_list
     |> List.filter_map (fun filename ->
-      if Filename.extension filename = ".bin" then
+      if filename = ".bin" then Some ""
+      else if Filename.extension filename = ".bin" then
         let base = Filename.remove_extension filename in
         Some (decode_storage_address base)
       else
