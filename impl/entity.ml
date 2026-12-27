@@ -37,22 +37,37 @@ let entity_has_forward_attrs context db entity_id =
   Option.is_some (Seq.uncons (context.datoms_by_entity db entity_id))
 
 let entity_visible_attr_values context db attr values =
-  if context.is_ref_attr db attr then
+  if context.is_ref_attr db attr then begin
     (* upstream entity-attr wraps (:v datom) into an entity whenever the
        schema marks attr a ref, so a plain number stored before the schema
        gained :db.type/ref (e.g. a :db/add applied while the attr was not
        yet ref-typed) is read back as an entity id. *)
-    values
-    |> List.map (function
-      | Int64 entity_id ->
-        (match Util.int64_to_int entity_id with
-         | Some entity_id -> Ref entity_id
-         | None -> invalid_arg ("entity id out of range: " ^ Int64.to_string entity_id))
-      | v -> v)
-    |> List.filter (function
-      | Ref entity_id -> entity_has_forward_attrs context db entity_id
-      | _ -> true)
-  else
+    List.iter
+      (function
+        | Int64 entity_id when Util.int64_to_int entity_id = None ->
+            invalid_arg ("entity id out of range: " ^ Int64.to_string entity_id)
+        | _ -> ())
+      values;
+    let rec loop acc = function
+      | [] -> List.rev acc
+      | raw :: rest ->
+          let value =
+            match raw with
+            | Int64 entity_id ->
+              (match Util.int64_to_int entity_id with
+               | Some entity_id -> Ref entity_id
+               | None -> invalid_arg ("entity id out of range: " ^ Int64.to_string entity_id))
+            | value -> value
+          in
+          let keep =
+            match value with
+            | Ref entity_id -> entity_has_forward_attrs context db entity_id
+            | _ -> true
+          in
+          loop (if keep then value :: acc else acc) rest
+    in
+    loop [] values
+  end else
     values
 
 (* Raw forward groups without ref wrapping / visibility filtering — a
@@ -77,12 +92,26 @@ let tx_value_of_raw_attr context db attr values =
   | [] -> None
   | values -> Some (tx_value_of_attr_values context db attr values)
 
-let sorted_forward_entity_attrs context db entity_id =
-  raw_forward_entity_attrs context db entity_id
+let forward_attrs context db groups =
+  groups
   |> List.filter_map (fun (attr, values) ->
     Option.map (fun v -> attr, v) (tx_value_of_raw_attr context db attr values))
   (* the eavt slice emits datoms in (e, a, v) index order, so the attr
      groups above are already sorted — no final sort needed *)
+
+let sorted_forward_entity_attrs context db entity_id =
+  forward_attrs context db (raw_forward_entity_attrs context db entity_id)
+
+(* Materialization already needs every forward datom. Check existence from
+   those rows before dropping dangling references, so custom contexts never
+   share a result and entities with only hidden references still exist. *)
+let resolved_forward_attrs context db entity_id =
+  match context.entity_id_of_ref db (Entity_id entity_id) with
+  | None -> None
+  | Some id ->
+    match raw_forward_entity_attrs context db id with
+    | [] -> None
+    | groups -> Some (id, forward_attrs context db groups)
 
 let reverse_entity_attr context db entity_id attr =
   let forward_attr = context.reverse_ref attr in
@@ -175,11 +204,9 @@ let rec materialized_tx_entity context db visited entity_id =
   if List.mem entity_id visited then
     Some { db_id = Some (Entity_id entity_id); attrs = [] }
   else
-    match entity context db (Entity_id entity_id) with
+    match resolved_forward_attrs context db entity_id with
     | None -> None
-    | Some entity ->
-      let attrs = sorted_forward_entity_attrs context db entity.id in
-      Some { db_id = Some (Entity_id entity_id); attrs }
+    | Some (_, attrs) -> Some { db_id = Some (Entity_id entity_id); attrs }
 
 and materialize_ref_values context db visited = function
   | One_value (Ref entity_id) ->
@@ -245,13 +272,13 @@ let touch context ent =
     if List.mem entity_id visited then
       Some { db_id = Some (Entity_id entity_id); attrs = [] }
     else
-      match entity context db (Entity_id entity_id) with
+      match resolved_forward_attrs context db entity_id with
       | None -> None
-      | Some entity ->
+      | Some (id, attrs) ->
         let attrs =
-          sorted_forward_entity_attrs context db entity.id
-          |> List.map (fun (attr, tx_value) -> attr, touch_attr_value entity.db (entity_id :: visited) attr tx_value)
+          List.map (fun (attr, tx_value) ->
+            attr, touch_attr_value db (entity_id :: visited) attr tx_value) attrs
         in
-        Some { db_id = Some (Entity_id entity.id); attrs }
+        Some { db_id = Some (Entity_id id); attrs }
   in
   touch_entity [ ent.id ] ent
