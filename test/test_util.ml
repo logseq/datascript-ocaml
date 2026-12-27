@@ -152,7 +152,34 @@ let test_util__uuid_canonicalize () =
   if allocated > 256. then
     failf "uuid canonicalize should scan bytes without sequence/list intermediates: %.0f bytes/call" allocated
 
+let test_util__civil_calendar () =
+  List.iter
+    (fun (ms, expected) ->
+       let actual = Util.string_of_instant_millis ms in
+       if actual <> expected then failf "%Ld ms: expected %s, got %s" ms expected actual)
+    [ 5097600000L, "1970-03-01T00:00:00.000Z"
+    ; 5270400000L, "1970-03-03T00:00:00.000Z"
+    ; -2203891200000L, "1900-03-01T00:00:00.000Z"
+    ; -1L, "1969-12-31T23:59:59.999Z"
+    ; 951782400000L, "2000-02-29T00:00:00.000Z"
+    ; 4107542400000L, "2100-03-01T00:00:00.000Z"
+    ];
+  (* Enumerate one Gregorian cycle independently of the era calculation. *)
+  let days = ref (-62091L) in
+  for year = 1800 to 2199 do
+    let leap = year mod 4 = 0 && (year mod 100 <> 0 || year mod 400 = 0) in
+    let months = [|31; (if leap then 29 else 28); 31; 30; 31; 30; 31; 31; 30; 31; 30; 31|] in
+    for month = 1 to 12 do
+      for day = 1 to months.(month - 1) do
+        if Util.civil_from_days !days <> (year, month, day) then
+          failf "day %Ld should be %04d-%02d-%02d" !days year month day;
+        days := Int64.succ !days
+      done
+    done
+  done
+
 let () =
+  test_util__civil_calendar ();
   test_util__value_semantics ();
   test_util__keyword_order_matches_upstream ();
   test_util__vector_values_in_db ();
