@@ -20,6 +20,68 @@ let indexed =
   ; tuple_types = None
   }
 
+let check_schema_codec storage =
+  let module Codec = Datascript_sqlite_codec in
+  let module T = Codec.Transit in
+  let root = match storage.storage_restore Storage.root_address with
+    | Some (Storage_root root) -> root
+    | _ -> failwith "expected a stored root"
+  in
+  let repeated = { root with storage_schema_idents = [3, "x"; 3, "y"; 3, "x"] } in
+  let data = Codec.encode (Storage_root repeated) in
+  require (Codec.decode data = Storage_root repeated) "lost repeated schema idents";
+  let fields = match T.of_string data with
+    | T.Map fields -> fields
+    | _ -> failwith "expected a map"
+  in
+  let legacy = List.remove_assoc (T.Keyword "schema-order") fields in
+  let old = Codec.storage_root_of_transit legacy in
+  require (old.storage_schema = List.filteri (fun i _ -> i < 2) root.storage_schema)
+    "legacy schema does not expose the first declaration";
+  require (old.storage_schema_idents = [3, "x"]) "legacy ident did not use the first declaration";
+  let ordinary = Codec.encode (Storage_root old) in
+  (match T.of_string ordinary with
+   | T.Map fields ->
+     require (not (List.mem_assoc (T.Keyword "schema-order") fields))
+       "ordinary root gained ordered metadata"
+   | _ -> failwith "expected a map");
+  require (Codec.decode ordinary = Storage_root old) "ordinary root failed to round-trip";
+  let inconsistent = (T.Keyword "schema-order", T.Array []) :: legacy in
+  match Codec.storage_root_of_transit inconsistent with
+  | exception Invalid_argument _ -> ()
+  | _ -> failwith "accepted inconsistent ordered declarations"
+
+let test_repeated_schema () =
+  let path = temp_db_path "datascript-schema-order" in
+  let with_storage use =
+    let session = Datascript_sqlite.open_session path in
+    Fun.protect ~finally:(fun () -> Datascript_sqlite.close session)
+      (fun () -> use (Datascript_sqlite.storage session))
+  in
+  let base = schema_of_edn_string "{:x {:db/index true} :y {}}" in
+  let schema = base @ ["x", List.assoc "y" base; "y", List.assoc "x" base] in
+  let check snapshot =
+    require (q_string snapshot "[:find ?e :where [?e :y 7]]" = [[Result_entity 1]])
+      "reopening hid the unindexed y fact";
+    require (Seq.length (index_range snapshot "x" ()) = 1) "x lost its index";
+    require (snapshot.schema = schema) "schema declaration order changed"
+  in
+  Fun.protect ~finally:(fun () -> Sys.remove path) (fun () ->
+    with_storage (fun storage ->
+      let conn = create_conn ~schema ~storage () in
+      ignore (transact_conn conn [Add (Entity_id 1, "x", Int64 7L); Add (Entity_id 1, "y", Int64 7L)]);
+      check (db conn);
+      ignore (reset_conn conn (db conn));
+      check (db conn);
+      check_schema_codec storage);
+    with_storage (fun storage ->
+      let conn = Option.get (restore_conn storage) in
+      check (db conn);
+      ignore (transact_conn conn [Add (Entity_id 2, "z", Int64 9L)]));
+    with_storage (fun storage -> check (Option.get (restore storage))))
+
+let () = test_repeated_schema ()
+
 let test_storage_roundtrip () =
   let path = temp_db_path "datascript-sqlite-package" in
   let session = Datascript_sqlite.open_session path in
