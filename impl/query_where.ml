@@ -290,6 +290,14 @@ end) = struct
         |> List.of_seq
       | _ -> invalid_arg "database source patterns expect 3, 4, or 5 terms"
 
+  (* init_db may contain the same fact at more than one transaction.
+     Only a pattern that includes tx can account for the whole index key. *)
+  let pattern_rows_unique source_db terms =
+    List.length terms >= 4
+    && source_db.duplicate_datoms = []
+    && List.for_all (fun term -> term <> QWildcard) terms
+    && pattern_vars_unique terms
+
   let relation_of_pattern db source terms =
     match source with
     | Relation_source _ -> None
@@ -306,10 +314,7 @@ end) = struct
         | _ -> invalid_arg "database source patterns expect 3, 4, or 5 terms"
       in
       let rows = relation_rows_of_pattern_datoms source_context source_db attrs terms datoms in
-      (* Rows are provably unique when every pattern position is either
-         projected (a var) or constant: each datom then yields at most one
-         row, and distinct datoms cannot collapse onto the same row. *)
-      let unique_rows = List.for_all (fun term -> term <> QWildcard) terms && pattern_vars_unique terms in
+      let unique_rows = pattern_rows_unique source_db terms in
       Some { attrs; rows; lookup_vars; unique_rows }
 
   let reverse_comparison_predicate = function
@@ -1122,7 +1127,7 @@ end) = struct
       let attrs = unique_vars terms in
       let lookup_vars = relation_lookup_vars source_db terms in
       let rows = relation_rows_of_pattern_datoms source_context source_db attrs terms datoms in
-      let unique_rows = List.for_all (fun term -> term <> QWildcard) terms && pattern_vars_unique terms in
+      let unique_rows = pattern_rows_unique source_db terms in
       Some { attrs; rows; lookup_vars; unique_rows }
     | _ -> None
 
@@ -1668,12 +1673,7 @@ end) = struct
                   in
                   bindings |> List.filter_map (binding_row attrs))
           in
-          let unique_rows =
-            source_db.duplicate_datoms = []
-            && List.mem e_var attrs
-            && List.for_all (fun (_, attr) -> cardinality_one source_db attr) value_var_patterns
-          in
-          let relation = { attrs; rows; lookup_vars; unique_rows } in
+          let relation = { attrs; rows; lookup_vars; unique_rows = false } in
           Some
             (List.fold_left
                (fun relation -> function
