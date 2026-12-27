@@ -239,7 +239,17 @@ let weak_snapshot snapshot =
 let collect_snapshots = Gc.full_major
 
 let storage_lock = Mutex.create ()
-let with_storage_lock f = Mutex.protect storage_lock f
+let owns_storage_lock, set_storage_lock = thread_local ()
+
+(* An adapter may delegate a tail batch through Storage.store_tail. Keep
+   the outer check and write serialized without locking twice on one thread. *)
+let with_storage_lock f =
+  match owns_storage_lock () with
+  | Some () -> f ()
+  | None ->
+    Mutex.protect storage_lock (fun () ->
+      set_storage_lock (Some ());
+      Fun.protect ~finally:(fun () -> set_storage_lock None) f)
 
 (* Keep the public storage record usable by custom backends. A factory
    belongs to the exact adapter that registered it, never to a wrapper

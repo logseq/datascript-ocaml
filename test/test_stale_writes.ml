@@ -80,7 +80,26 @@ let check_post_write_failure () =
   ignore (transact_conn writer [add 2]);
   if List.length (Storage.restore_tail_groups disk) <> 2 then failwith "writer lost its durable base"
 
+let check_delegated_tail () =
+  let disk = memory_storage () in
+  let writes = ref 0 in
+  let storage_store = function
+    | [address, Storage_tail tail] when address = Storage.tail_address ->
+      incr writes;
+      Storage.store_tail disk tail
+    | entries -> disk.storage_store entries
+  in
+  let backend = { disk with storage_store } in
+  let writer = create_conn ~storage:backend () in
+  let other = Option.get (restore_conn backend) in
+  ignore (transact_conn writer [add 1]);
+  require_stale (fun () -> transact_conn other [add 2]);
+  ignore (transact_conn writer [add 3]);
+  if !writes <> 2 || List.length (Storage.restore_tail_groups disk) <> 2 then
+    failwith "delegated writes must publish only the current writer's tail"
+
 let () =
+  check_delegated_tail ();
   check_post_write_failure ();
   check_explicit_write (memory_storage ());
   let memory = memory_storage () in
