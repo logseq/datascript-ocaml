@@ -844,7 +844,7 @@ let apply_tail_group db group =
   let rec operations acc = function
     | old :: (next :: _ as rest)
       when not old.added && old.a = "db/ident" && next.added
-           && next.e = old.e && next.a = old.a ->
+           && next.e = old.e && next.a = old.a && not (value_equal old.v next.v) ->
       operations acc rest
     | d :: rest -> operations (Raw_datom d :: acc) rest
     | [] -> List.rev acc

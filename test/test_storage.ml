@@ -622,6 +622,16 @@ let test_storage__test_tail_ident_replacement () =
   if datoms replayed Eavt () <> datoms report.db_after Eavt ()
      || schema replayed <> schema report.db_after then
     failwith "implicit ident replacement must preserve unrelated schema";
+  let reasserted =
+    with_tx initial
+      [ Retract (Entity_id 10, "db/ident", Some (Keyword "tag"))
+      ; Add (Entity_id 10, "db/ident", Keyword "tag")
+      ]
+  in
+  let replayed = db_with_tail initial [ reasserted.tx_data ] in
+  if datoms replayed Eavt () <> datoms reasserted.db_after Eavt ()
+     || schema replayed <> schema reasserted.db_after then
+    failwith "explicit reassertion must preserve the new transaction ID";
   let removed = with_tx initial [ Retract (Entity_id 10, "db/ident", Some (Keyword "tag")) ] in
   let replayed = db_with_tail initial [ removed.tx_data ] in
   if List.mem_assoc "tag" (schema replayed) then
