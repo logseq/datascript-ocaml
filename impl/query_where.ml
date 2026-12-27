@@ -1888,48 +1888,60 @@ end) = struct
       | Some next -> Some (hash_join relation next)
       | None -> apply relation clauses
 
+  (* A repeated variable has one column, taken from its final position.
+     Mask earlier occurrences before either a singleton input or a common
+     binding can turn them into index constraints. *)
+  let pattern_position term later =
+    match term with
+    | QVar _ when List.mem term later -> QWildcard
+    | _ -> term
+
+  let rec visible_positions = function
+    | [] -> []
+    | term :: rest -> pattern_position term rest :: visible_positions rest
+
   let rec bound_relation_clause binding = function
     | Pattern (e_term, a_term, v_term) ->
       Pattern
-        ( bound_pattern_term binding e_term
-        , bound_attr_pattern_term binding a_term
+        ( bound_pattern_term binding (pattern_position e_term [ a_term; v_term ])
+        , bound_attr_pattern_term binding (pattern_position a_term [ v_term ])
         , bound_pattern_term binding v_term )
     | PatternTx (e_term, a_term, v_term, tx_term) ->
       PatternTx
-        ( bound_pattern_term binding e_term
-        , bound_attr_pattern_term binding a_term
-        , bound_pattern_term binding v_term
+        ( bound_pattern_term binding (pattern_position e_term [ a_term; v_term; tx_term ])
+        , bound_attr_pattern_term binding (pattern_position a_term [ v_term; tx_term ])
+        , bound_pattern_term binding (pattern_position v_term [ tx_term ])
         , bound_pattern_term binding tx_term )
     | PatternTxOp (e_term, a_term, v_term, tx_term, op_term) ->
       PatternTxOp
-        ( bound_pattern_term binding e_term
-        , bound_attr_pattern_term binding a_term
-        , bound_pattern_term binding v_term
-        , bound_pattern_term binding tx_term
+        ( bound_pattern_term binding (pattern_position e_term [ a_term; v_term; tx_term; op_term ])
+        , bound_attr_pattern_term binding (pattern_position a_term [ v_term; tx_term; op_term ])
+        , bound_pattern_term binding (pattern_position v_term [ tx_term; op_term ])
+        , bound_pattern_term binding (pattern_position tx_term [ op_term ])
         , bound_pattern_term binding op_term )
     | SourcePattern (source_name, e_term, a_term, v_term) ->
       SourcePattern
         ( source_name
-        , bound_pattern_term binding e_term
-        , bound_attr_pattern_term binding a_term
+        , bound_pattern_term binding (pattern_position e_term [ a_term; v_term ])
+        , bound_attr_pattern_term binding (pattern_position a_term [ v_term ])
         , bound_pattern_term binding v_term )
     | SourcePatternTx (source_name, e_term, a_term, v_term, tx_term) ->
       SourcePatternTx
         ( source_name
-        , bound_pattern_term binding e_term
-        , bound_attr_pattern_term binding a_term
-        , bound_pattern_term binding v_term
+        , bound_pattern_term binding (pattern_position e_term [ a_term; v_term; tx_term ])
+        , bound_attr_pattern_term binding (pattern_position a_term [ v_term; tx_term ])
+        , bound_pattern_term binding (pattern_position v_term [ tx_term ])
         , bound_pattern_term binding tx_term )
     | SourcePatternTxOp (source_name, e_term, a_term, v_term, tx_term, op_term) ->
       SourcePatternTxOp
         ( source_name
-        , bound_pattern_term binding e_term
-        , bound_attr_pattern_term binding a_term
-        , bound_pattern_term binding v_term
-        , bound_pattern_term binding tx_term
+        , bound_pattern_term binding (pattern_position e_term [ a_term; v_term; tx_term; op_term ])
+        , bound_attr_pattern_term binding (pattern_position a_term [ v_term; tx_term; op_term ])
+        , bound_pattern_term binding (pattern_position v_term [ tx_term; op_term ])
+        , bound_pattern_term binding (pattern_position tx_term [ op_term ])
         , bound_pattern_term binding op_term )
     | SourceRelationPattern (source_name, terms) ->
-      SourceRelationPattern (source_name, List.map (bound_pattern_term binding) terms)
+      SourceRelationPattern (source_name, List.map (bound_pattern_term binding) (visible_positions terms))
     | ComparisonPredicate (predicate, left_term, right_term) ->
       ComparisonPredicate
         (predicate, bound_pattern_term binding left_term, bound_pattern_term binding right_term)
@@ -2427,32 +2439,6 @@ end) = struct
     | _ -> None
 
   let eval_relation_clauses ?(allow_initial_bindings = false) db sources default_source bindings clauses =
-    let bound_relation_pattern_terms = function
-      | Some binding, [ e_term; a_term; v_term ] ->
-        [ bound_pattern_term binding e_term
-        ; bound_attr_pattern_term binding a_term
-        ; bound_pattern_term binding v_term
-        ]
-      | Some binding, [ e_term; a_term; v_term; tx_term ] ->
-        [ bound_pattern_term binding e_term
-        ; bound_attr_pattern_term binding a_term
-        ; bound_pattern_term binding v_term
-        ; bound_pattern_term binding tx_term
-        ]
-      | Some binding, [ e_term; a_term; v_term; tx_term; op_term ] ->
-        [ bound_pattern_term binding e_term
-        ; bound_attr_pattern_term binding a_term
-        ; bound_pattern_term binding v_term
-        ; bound_pattern_term binding tx_term
-        ; bound_pattern_term binding op_term
-        ]
-      | _ -> []
-    in
-    let relation_terms single_binding terms =
-      match bound_relation_pattern_terms (single_binding, terms) with
-      | [] -> terms
-      | terms -> terms
-    in
     match bindings with
     | [ [] ] ->
       eval_relation_from_empty db sources default_source clauses
@@ -2464,7 +2450,14 @@ end) = struct
         | _ -> None
       in
       let pattern_relation relation source terms =
-        let terms = relation_terms single_binding terms in
+        let terms = visible_positions terms in
+        let terms =
+          match single_binding with
+          | None -> terms
+          | Some row ->
+            List.mapi (fun i term ->
+              if i = 1 then bound_attr_pattern_term row term else bound_pattern_term row term) terms
+        in
         match relation_of_pattern_with_bindings db source (relation_bindings relation) terms with
         | Some relation -> Some relation
         | None -> relation_of_pattern db source terms

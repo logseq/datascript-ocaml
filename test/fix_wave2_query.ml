@@ -124,7 +124,39 @@ let test_repeated_var_in_pattern_binds_last_position_only () =
   assert_rows
     "repeated-variable last-position semantics also apply to ref values"
     [ [ Result_entity 2 ] ]
-    (q_string ref_db "[:find ?e :where [?e :friend ?e]]")
+    (q_string ref_db "[:find ?e :where [?e :friend ?e]]");
+  assert_rows
+    "ground must not constrain an earlier occurrence of the same variable"
+    [ [ int_result 2 ] ]
+    (q_string db "[:find ?e :where [(ground 2) ?e] [?e :friend ?e]]");
+  assert_rows
+    "a repeated reference variable matches its final position after ground"
+    [ [ int_result 2 ] ]
+    (q_string ref_db "[:find ?e :where [(ground 2) ?e] [?e :friend ?e]]");
+  assert_rows
+    "the last position still has to match"
+    []
+    (q_string db "[:find ?e :where [(ground 1) ?e] [?e :friend ?e]]");
+  let inputs = [ Arg_scalar (int_result 2) ] in
+  List.iter
+    (fun pattern ->
+       assert_rows ("prebound repeated variable in " ^ pattern)
+         [ [ int_result 2 ] ]
+         (q_string ~inputs db ("[:find ?e :in $ ?e :where " ^ pattern ^ "]")))
+    [ "[?e :friend ?e]"; "[?e :friend ?e _]"; "[$ ?e :friend ?e _ _]" ];
+  assert_rows "prebound repeated variable inside not" []
+    (q_string ~inputs db "[:find ?e :in $ ?e :where (not [?e :friend ?e])]");
+  let tag name = Result_value (Keyword name) in
+  let joined first =
+    let inputs = [ Arg_relation [ [ int_result first; tag "a" ]; [ int_result 2; tag "b" ] ] ] in
+    q_string ~inputs ref_db "[:find ?tag :in $ [[?e ?tag]] :where [?e :friend ?e]]"
+  in
+  assert_rows "common value in a relation" [ [ tag "a" ]; [ tag "b" ] ] (joined 2);
+  assert_rows "varying values in a relation" [ [ tag "b" ] ] (joined 1);
+  assert_rows "attribute is the last occurrence" [ [ tag "friend" ] ]
+    (q_string db "[:find ?a :where [(ground :friend) ?a] [?a ?a 2]]");
+  assert_rows "transaction is the last occurrence" [ [ int_result tx0 ] ]
+    (q_string db "[:find ?t :where [(ground 536870912) ?t] [?t :friend _ ?t]]")
 
 let test_reverse_pull_uses_reverse_key () =
   let db =
