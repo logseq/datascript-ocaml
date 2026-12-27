@@ -27,6 +27,8 @@
   (datascript_ocaml (= :version))
   (persistent_sorted_set_ocaml (= dev))
   sqlite3
+  conf-zstd
+  (dune-configurator :build)
   (melange-transit-native (= 0.1.2))
   yojson))
 
