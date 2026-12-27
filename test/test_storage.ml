@@ -573,6 +573,19 @@ let test_storage__test_tail_unique_ownership () =
     ; [ email 2 "b"; email 3 "b" ]
     ]
 
+let test_storage__test_nested_tail_replay () =
+  let schema = [ "email", unique_identity ] in
+  let db = empty_db ~schema () |> db_with [ Add (Entity_id 1, "email", String "a") ] in
+  let nested _ =
+    let email e v = datom ~tx:(db.max_tx + 1) ~e ~a:"email" ~v:(String v) () in
+    let rejected = db_with_tail db [ [ email 2 "b"; email 3 "a" ] ] in
+    assert_equal_triples "nested replay rolled back" [] (datoms rejected Eavt ~e:2 ());
+    [ Add (Entity_id 2, "email", String "b") ]
+  in
+  let outer = db_with [ Call nested ] db in
+  assert_equal_triples "replay leaves the outer transaction memo untouched"
+    [ 2, "email", String "b" ] (datoms outer Eavt ~e:2 ())
+
 module PSet = Persistent_sorted_set
 
 let count_fixture () =
@@ -724,3 +737,4 @@ let () =
   test_storage__test_tail_datom_count ();
   test_storage__test_db_with_tail ();
   test_storage__test_tail_unique_ownership ();
+  test_storage__test_nested_tail_replay ();
