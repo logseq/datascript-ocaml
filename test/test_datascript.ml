@@ -422,8 +422,23 @@ let test_find_datom_returns_first_index_match () =
     failwith "find_datom should return None when no datom matches"
 
 let test_find_datom_exact_value_with_mixed_numeric_ordering () =
+  let folded db v ?tx () =
+    Db.fold_datoms (fun acc d -> d :: acc) [] db Eavt ~e:1 ~a:"at" ~v ?tx ()
+    |> List.rev
+  in
   let check db expected v =
     let first = find_datom db Eavt ~e:1 ~a:"at" ~v () in
+    assert_bool "exact fold agrees with the range, including transaction constraints"
+      (folded db v () = [expected]
+       && folded db v ~tx:expected.tx () = [expected]
+       && folded db v ~tx:(expected.tx + 1) () = []);
+    let visited = ref [] in
+    let hidden = filter db (fun _ d -> visited := d :: !visited; false) in
+    assert_bool "exact fold applies visibility only to matching values"
+      (folded hidden v () = [] && !visited = [expected]);
+    visited := [];
+    assert_bool "exact fold skips visibility for a different transaction"
+      (folded hidden v ~tx:(expected.tx + 1) () = [] && !visited = []);
     assert_bool "exact lookup should find the stored value" (first = Some expected);
     assert_bool "exact range should contain only the matching datom"
       (datoms db Eavt ~e:1 ~a:"at" ~v () = [ expected ]);
@@ -439,6 +454,8 @@ let test_find_datom_exact_value_with_mixed_numeric_ordering () =
         (fun rows -> check (init_db rows) instant (wrap (Int64 5L)))
         [ [ instant; text ]; [ text; instant ] ];
       let repeated = init_db [ text; text; instant; instant ] in
+      assert_bool "exact fold includes duplicate timestamps"
+        (folded repeated (wrap (Int64 5L)) () = [instant; instant]);
       assert_bool "exact range should include duplicate timestamps"
         (datoms repeated Eavt ~e:1 ~a:"at" ~v:(wrap (Int64 5L)) ()
          = [ instant; instant ]))
