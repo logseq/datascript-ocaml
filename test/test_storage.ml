@@ -462,6 +462,33 @@ let tail_groups storage =
 let flatten_tail_groups groups =
   List.map (fun group -> List.map (fun d -> d.e, d.a, d.v) group) groups
 
+let test_skipped_writes_are_buffered () =
+  let storage = memory_storage () in
+  let schema = [ "email", { indexed with unique = Some Value } ] in
+  let conn = create_conn ~storage ~schema () in
+  let email id = Add (Entity_id id, "email", String "a") in
+  let skip ops = ignore (transact_conn ~tx_meta:[ "skip-store?", Bool true ] conn ops) in
+  ignore (transact_conn conn [email 1]);
+  skip [Retract (Entity_id 1, "email", None)];
+  skip [Add (Entity_id 1, "tag", String "old")];
+  let reopen () = Option.get (restore storage) in
+  assert_equal_triples "skips leave persisted data untouched"
+    [1, "email", String "a"] (datoms (reopen ()) Eavt ());
+  ignore (transact_conn conn [email 2; Add (Entity_id 3, "name", String "Ada")]);
+  let expect_current label =
+    let restored = reopen () in
+    if datoms restored Eavt () <> datoms (db conn) Eavt () then failwith label;
+    assert_equal_int label (db conn).max_tx restored.max_tx
+  in
+  expect_current "reopen lost a transaction that depends on a skipped retraction";
+  assert_equal_int "flush all pending groups once" 4 (List.length (tail_groups storage));
+  skip (List.init 34 (fun i -> Add (Entity_id (10 + i), "x", Int64 1L)));
+  assert_equal_int "skip does not compact" 4 (List.length (tail_groups storage));
+  let report = with_tx (db conn) [Add (Entity_id 4, "name", String "Lin")] in
+  ignore (apply_report conn report);
+  assert_equal_int "applied report compacts pending groups" 0 (List.length (tail_groups storage));
+  expect_current "compaction lost pending changes"
+
 let test_storage__test_conn_tail_write_order () =
   let storage = memory_storage () in
   let conn = create_conn ~storage () in
@@ -784,6 +811,7 @@ let () =
   test_storage__test_conn_repeated_transacts_store_incrementally ();
   test_storage__test_with_tx_does_not_persist ();
   test_storage__test_conn ();
+  test_skipped_writes_are_buffered ();
   test_storage__test_conn_tail_write_order ();
   test_storage__test_tail_datom_count ();
   test_storage__test_db_with_tail ();

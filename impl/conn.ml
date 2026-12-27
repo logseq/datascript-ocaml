@@ -149,9 +149,14 @@ let restore (context : restore_context) storage =
    be flushed by the next successful transaction. *)
 let publish (context : transact_context) conn ~skip_store report =
   (match conn.storage with
-   | Some storage when not skip_store && report.tx_data <> [] ->
+   | Some storage when report.tx_data <> [] ->
      let tail = report.tx_data :: conn.storage_tail in
-     if context.storage_tail_datom_count tail > context.storage_tail_compaction_threshold report.db_after
+     (* Keep skipped groups in transaction order for the next write. A
+        later group may depend on a skipped unique-value retraction. *)
+     if skip_store then begin
+       conn.storage_tail <- tail;
+       conn.db <- report.db_after
+     end else if context.storage_tail_datom_count tail > context.storage_tail_compaction_threshold report.db_after
      then install_snapshot context.store conn report.db_after
      else begin
        context.store_tail storage (List.rev tail);
