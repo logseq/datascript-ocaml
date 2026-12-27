@@ -4,6 +4,7 @@ type handle
 
 external open_handle : string -> handle = "datascript_sqlite_open"
 external initialize : handle -> unit = "datascript_sqlite_initialize"
+external file_id : handle -> string -> string option = "datascript_sqlite_file_id"
 external close_handle : handle -> unit = "datascript_sqlite_close"
 external read_head : handle -> string option * string option = "datascript_sqlite_head"
 external store_rows : handle -> (string * string) list -> (string option * string option) option -> unit
@@ -58,6 +59,8 @@ let ensure_open session =
 let close session =
   Mutex.protect session.lock (fun () ->
     if not session.closed then (
+      if Lazy.is_val session.backend then
+        Ds.Storage.set_gc_identity (Lazy.force session.backend) None;
       close_handle session.db;
       session.closed <- true))
 
@@ -103,9 +106,22 @@ let make_storage session : Ds.storage =
 
 let open_session path =
   let db = open_handle path in
-  (try initialize db with exn -> close_handle db; raise exn);
+  let identity =
+    try
+      let id = file_id db path in
+      initialize db;
+      id
+    with exn -> close_handle db; raise exn
+  in
   let lock = Mutex.create () in
-  let rec session = { path; db; lock; closed = false; backend = lazy (make_storage session) } in
+  let rec session =
+    { path; db; lock; closed = false
+    ; backend = lazy (
+        let storage = make_storage session in
+        if not session.closed then Ds.Storage.set_gc_identity storage identity;
+        storage)
+    }
+  in
   session
 
 let storage session = Mutex.protect session.lock (fun () -> Lazy.force session.backend)

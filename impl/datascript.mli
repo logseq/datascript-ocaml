@@ -285,6 +285,10 @@ module Storage : sig
   val storage : db -> storage option
   val addresses : db list -> storage_address list
   val settings : db -> (attr * value) list
+
+  (** Register a native backend's shared file identity while its session
+      is open. Clear it on close. Other stores use callback identity. *)
+  val set_gc_identity : storage -> string option -> unit
   val collect_garbage : storage -> unit
 end
 

@@ -123,6 +123,47 @@ let with_db_path use =
   let path = temp_db_path "datascript-session" in
   Fun.protect ~finally:(fun () -> if Sys.file_exists path then Sys.remove path) (fun () -> use path)
 
+let check_gc_alias path alias =
+  with_session path (fun first ->
+    let storage = Datascript_sqlite.storage first in
+    let datom = datom ~e:1 ~a:"name" ~v:(String "Ada") () in
+    ignore (store ~storage (init_db [datom]));
+    let before = Option.get (restore storage) in
+    let retained = addresses [before] in
+    with_session (alias path) (fun second ->
+      let other = Datascript_sqlite.storage second in
+      let conn = Option.get (restore_conn other) in
+      ignore (reset_conn conn (empty_db ()));
+      collect_garbage other;
+      let remaining = storage_addresses other in
+      require (List.for_all (fun key -> List.mem key remaining) retained)
+        "SQLite GC discarded another session's live pages";
+      require (List.of_seq (datoms before Eavt ()) = [datom]) "old deferred data disappeared";
+      Datascript_sqlite.close first;
+      collect_garbage other;
+      require (storage_addresses other = addresses [db conn]) "closed readers retained old pages";
+      ignore (Sys.opaque_identity before)))
+
+let test_gc_across_sessions () =
+  with_db_path (fun path -> check_gc_alias path Fun.id);
+  with_db_path (fun path ->
+    with_db_path (fun link -> check_gc_alias path (fun path -> Unix.link path link; link)));
+  with_db_path (fun path ->
+    with_db_path (fun link -> check_gc_alias path (fun path -> Unix.symlink (Unix.realpath path) link; link)))
+
+let test_gc_independent_files () =
+  with_db_path (fun first ->
+    with_db_path (fun second ->
+      with_session first (fun reader ->
+        let storage = Datascript_sqlite.storage reader in
+        let old = store ~storage (empty_db ()) in
+        with_session second (fun writer ->
+          let target = Datascript_sqlite.storage writer in
+          let fresh = store ~storage:target (empty_db ()) in
+          collect_garbage target;
+          require (storage_addresses target = addresses [fresh]) "GC confused distinct files";
+          require (addresses [old] = storage_addresses storage) "unrelated snapshot changed"))))
+
 let test_replaced_database () =
   with_db_path (fun path ->
     with_db_path (fun renamed ->
@@ -186,4 +227,6 @@ let () =
   test_storage_roundtrip ();
   test_delete_batch_is_atomic ();
   test_gc_preserves_deferred_sqlite_reads ();
+  test_gc_across_sessions ();
+  test_gc_independent_files ();
   test_session_close_blocks_use ()

@@ -90,6 +90,9 @@ let weak_snapshot snapshot =
   let slot = make_weak_ref snapshot in
   fun () -> Js.undefinedToOption (deref slot)
 
+let set_gc_identity _ _ = ()
+let gc_identity _ = None
+
 let collect_snapshots () = ()
 
 let with_storage_lock f = f ()

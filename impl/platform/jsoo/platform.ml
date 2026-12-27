@@ -59,6 +59,9 @@ let weak_snapshot snapshot =
   Weak.set slot 0 (Some snapshot);
   fun () -> Weak.get slot 0
 
+let set_gc_identity _ _ = ()
+let gc_identity _ = None
+
 let collect_snapshots () = ()
 
 let with_storage_lock f = f ()

@@ -50,6 +50,10 @@ val strong_index_node_cache : bool
 (** The returned reader does not keep the snapshot alive. *)
 val weak_snapshot : storage_snapshot -> unit -> storage_snapshot option
 
+(** Native adapters may identify several live handles to one physical store. *)
+val set_gc_identity : storage -> string option -> unit
+val gc_identity : storage -> string option
+
 (** Request a collection before sweeping weak snapshots where supported. *)
 val collect_snapshots : unit -> unit
 

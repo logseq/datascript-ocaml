@@ -236,6 +236,28 @@ let weak_snapshot snapshot =
   Weak.set slot 0 (Some snapshot);
   fun () -> Weak.get slot 0
 
+(* Wrappers keep the adapter's list callback. Neither the registry nor its
+   keys should keep an otherwise abandoned SQLite session alive. *)
+module Identities = Ephemeron.K1.Make (struct
+  type t = unit -> storage_address list
+  let equal a b = a == b
+  let hash _ = 0
+end)
+
+let identities = Identities.create 8
+let identity_lock = Mutex.create ()
+
+let set_gc_identity storage identity =
+  Mutex.protect identity_lock (fun () ->
+    Identities.clean identities;
+    match identity with
+    | Some key -> Identities.replace identities storage.storage_list_addresses key
+    | None -> Identities.remove identities storage.storage_list_addresses)
+
+let gc_identity storage =
+  Mutex.protect identity_lock (fun () ->
+    Identities.find_opt identities storage.storage_list_addresses)
+
 let collect_snapshots = Gc.full_major
 
 let storage_lock = Mutex.create ()
