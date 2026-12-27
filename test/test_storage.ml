@@ -547,6 +547,96 @@ let test_storage__test_db_with_tail () =
     (datoms restored Eavt ~e:3 ());
   assert_equal_int "db_with_tail advances max tx" (tx0 + 6) restored.max_tx
 
+let test_storage__test_tail_unique_ownership () =
+  let schema = [ "email", unique_identity ] in
+  let db = empty_db ~schema () |> db_with [ Add (Entity_id 1, "email", String "a") ] in
+  let tx = db.max_tx + 1 in
+  let email ?(added = true) e v = datom ~tx ~added ~e ~a:"email" ~v:(String v) () in
+  let remove = email ~added:false in
+  let replay group = db_with_tail db [ group ] in
+  let moved = replay [ remove 1 "a"; email 2 "a"; remove 2 "a"; email 3 "a" ] in
+  assert_equal_triples "tail follows repeated ownership transfers"
+    [ 3, "email", String "a" ] (datoms moved Avet ());
+  assert_equal_int "tail advances max entity on transfer" 3 moved.max_eid;
+  let replaced = replay [ email 1 "b"; email 2 "a" ] in
+  assert_equal_triples "cardinality-one replacement releases the old unique value"
+    [ 2, "email", String "a"; 1, "email", String "b" ] (datoms replaced Avet ());
+  List.iter
+    (fun group ->
+      let rejected = replay group in
+      assert_equal_triples "a unique conflict rolls back the entire tail group"
+        [ 1, "email", String "a" ] (datoms rejected Eavt ());
+      assert_equal_int "rejected group keeps max entity" db.max_eid rejected.max_eid;
+      assert_equal_int "rejected group consumes its tx" tx rejected.max_tx)
+    [ [ email 2 "a"; remove 1 "a" ]
+    ; [ remove 1 "a"; email 2 "a"; email 3 "a" ]
+    ; [ email 2 "b"; email 3 "b" ]
+    ]
+
+let test_storage__test_nested_tail_replay () =
+  let schema = [ "email", unique_identity ] in
+  let db = empty_db ~schema () |> db_with [ Add (Entity_id 1, "email", String "a") ] in
+  let nested _ =
+    let email e v = datom ~tx:(db.max_tx + 1) ~e ~a:"email" ~v:(String v) () in
+    let rejected = db_with_tail db [ [ email 2 "b"; email 3 "a" ] ] in
+    assert_equal_triples "nested replay rolled back" [] (datoms rejected Eavt ~e:2 ());
+    [ Add (Entity_id 2, "email", String "b") ]
+  in
+  let outer = db_with [ Call nested ] db in
+  assert_equal_triples "replay leaves the outer transaction memo untouched"
+    [ 2, "email", String "b" ] (datoms outer Eavt ~e:2 ())
+
+let test_storage__test_tail_schema_order () =
+  let initial = empty_db ~schema:[ "email", indexed ] () in
+  let tx =
+    [ Add (Entity_id 1, "email", String "a")
+    ; Add (Entity_id 2, "email", String "a")
+    ; Retract (Entity_id 1, "email", Some (String "a"))
+    ; Add (Entity_id 10, "db/ident", Keyword "email")
+    ; Add (Entity_id 10, "db/unique", Keyword "db.unique/value")
+    ]
+  in
+  let report = with_tx initial tx in
+  let replayed = db_with_tail initial [ report.tx_data ] in
+  assert_equal_triples "live transaction transfers ownership before installing uniqueness"
+    [ 2, "email", String "a" ] (datoms report.db_after Avet ~a:"email" ());
+  if datoms replayed Eavt () <> datoms report.db_after Eavt ()
+     || schema replayed <> schema report.db_after then
+    failwith "a later schema assertion must not reject earlier tail changes"
+
+let test_storage__test_tail_ident_replacement () =
+  let initial =
+    empty_db ~schema:[ "tag", { indexed with cardinality = Many } ] ()
+    |> db_with [ Add (Entity_id 10, "db/ident", Keyword "tag") ]
+  in
+  let report =
+    with_tx initial
+      [ Add (Entity_id 10, "db/ident", Keyword "renamed")
+      ; Add (Entity_id 1, "tag", String "a")
+      ; Add (Entity_id 1, "tag", String "b")
+      ]
+  in
+  let replayed = db_with_tail initial [ report.tx_data ] in
+  assert_equal_triples "ident replacement keeps both tags"
+    [ 1, "tag", String "a"; 1, "tag", String "b" ] (datoms report.db_after Avet ~a:"tag" ());
+  if datoms replayed Eavt () <> datoms report.db_after Eavt ()
+     || schema replayed <> schema report.db_after then
+    failwith "implicit ident replacement must preserve unrelated schema";
+  let reasserted =
+    with_tx initial
+      [ Retract (Entity_id 10, "db/ident", Some (Keyword "tag"))
+      ; Add (Entity_id 10, "db/ident", Keyword "tag")
+      ]
+  in
+  let replayed = db_with_tail initial [ reasserted.tx_data ] in
+  if datoms replayed Eavt () <> datoms reasserted.db_after Eavt ()
+     || schema replayed <> schema reasserted.db_after then
+    failwith "explicit reassertion must preserve the new transaction ID";
+  let removed = with_tx initial [ Retract (Entity_id 10, "db/ident", Some (Keyword "tag")) ] in
+  let replayed = db_with_tail initial [ removed.tx_data ] in
+  if List.mem_assoc "tag" (schema replayed) then
+    failwith "explicit ident retraction must still remove the attribute"
+
 module PSet = Persistent_sorted_set
 
 let count_fixture () =
@@ -697,3 +787,7 @@ let () =
   test_storage__test_conn_tail_write_order ();
   test_storage__test_tail_datom_count ();
   test_storage__test_db_with_tail ();
+  test_storage__test_tail_unique_ownership ();
+  test_storage__test_nested_tail_replay ();
+  test_storage__test_tail_schema_order ();
+  test_storage__test_tail_ident_replacement ();

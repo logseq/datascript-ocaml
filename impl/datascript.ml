@@ -826,61 +826,32 @@ let db_with tx_ops db =
   let db_after, _, _ = apply_tx tx_ops db in
   db_after
 
+(* Replay committed datoms through the transaction path. Each change sees
+   earlier releases, claims and schema updates, and a conflict rolls back
+   the whole group. Decode stored values using the schema at that step. *)
+let tail_apply_context =
+  { transact_apply_context with
+    normalize_datom_for_schema = Storage.normalize_stored_datom
+    (* The tail already contains derived tuple changes and component
+       retractions. Apply them directly without generating them again. *)
+  ; retract_user_attr_with_report = (fun _ -> retract_active_datom_with_report_db)
+  }
+
 let apply_tail_group db group =
-  (* upstream replays each committed tx through the transact path, so schema
-     datoms carried by the tail update db.schema for later groups; refresh it
-     before inserting so unique/cardinality checks and ref value tags see
-     the attrs this and earlier groups installed *)
-  let db =
-    match schema_datoms_for_tx db group with
-    | [] -> db
-    | schema_datoms ->
-      { db with
-        schema =
-          schema_from_transaction_datoms ~strict:false ~validate:false
-            db.schema schema_datoms
-      }
+  (* An ident replacement emits a retraction followed by its assertion.
+     Let the cardinality-one add perform that retraction. Replaying it as
+     a standalone schema removal would also drop the old attribute. *)
+  let rec operations acc = function
+    | old :: (next :: _ as rest)
+      when not old.added && old.a = "db/ident" && next.added
+           && next.e = old.e && next.a = old.a && not (value_equal old.v next.v) ->
+      operations acc rest
+    | d :: rest -> operations (Raw_datom d :: acc) rest
+    | [] -> List.rev acc
   in
-  let group = List.map (Storage.normalize_stored_datom db.schema) group in
-  List.iter
-    (fun datom ->
-      if datom.added && is_unique db datom.a then
-        match Db_access_impl.find_datom db Avet ~a:datom.a ~v:datom.v () with
-        | Some existing when existing.e <> datom.e ->
-          invalid_arg "tail group conflicts with an existing unique value"
-        | Some _ | None -> ())
-    group;
-  let group =
-    List.fold_left
-      (fun tx_data datom ->
-        if datom.added && cardinality db datom.a = One then
-          let existing =
-            Db_access_impl.datoms db Eavt ~e:datom.e ~a:datom.a ()
-            |> Seq.filter (fun existing -> not (value_equal existing.v datom.v))
-            |> Seq.map (fun existing ->
-              { existing with tx = datom.tx; added = false })
-            |> List.of_seq
-          in
-          List.rev_append existing (datom :: tx_data)
-        else
-          datom :: tx_data)
-      []
-      group
-    |> List.rev
-  in
-  let max_eid =
-    List.fold_left
-      (fun max_eid datom ->
-        let max_eid =
-          if datom.e <= max_allocatable_entity_id then max max_eid datom.e
-          else max_eid
-        in
-        max_eid_in_value max_eid datom.v)
-      db.max_eid
-      group
-  in
-  let db = refresh_db_indexes_with_tx_data db group in
-  { db with max_eid }
+  let ops = operations [] group in
+  let after, _, _ = Transact_impl.apply_tx tail_apply_context ops db in
+  after
 
 let storage_tail_context : Storage.tail_context =
   { apply_group = apply_tail_group }
