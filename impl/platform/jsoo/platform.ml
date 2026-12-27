@@ -53,3 +53,12 @@ let strong_index_node_cache = false
 let thread_local () =
   let value = ref None in
   (fun () -> !value), (fun v -> value := v)
+
+let weak_snapshot snapshot =
+  let slot = Weak.create 1 in
+  Weak.set slot 0 (Some snapshot);
+  fun () -> Weak.get slot 0
+
+let collect_snapshots () = ()
+
+let with_storage_lock f = f ()

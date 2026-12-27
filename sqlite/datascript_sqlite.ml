@@ -3,6 +3,7 @@ module Ds = Datascript
 type session =
   { path : string
   ; mutable closed : bool
+  ; backend : Ds.storage Lazy.t
   }
 
 external sqlite_open : string -> unit = "datascript_sqlite_open"
@@ -15,16 +16,12 @@ external sqlite_delete : string -> string list -> unit = "datascript_sqlite_dele
 let ensure_open session =
   if session.closed then invalid_arg "SQLite session is closed"
 
-let open_session path =
-  sqlite_open path;
-  { path; closed = false }
-
 let close session =
   if not session.closed then (
     sqlite_close session.path;
     session.closed <- true)
 
-let storage session : Ds.storage =
+let make_storage session : Ds.storage =
   { storage_store =
       (fun entries ->
         ensure_open session;
@@ -47,3 +44,11 @@ let storage session : Ds.storage =
         ensure_open session;
         sqlite_delete session.path addresses)
   }
+
+let open_session path =
+  sqlite_open path;
+  (* Repeated access to one session must share a single GC identity. *)
+  let rec session = { path; closed = false; backend = lazy (make_storage session) } in
+  session
+
+let storage session = Lazy.force session.backend

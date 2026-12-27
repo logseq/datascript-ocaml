@@ -48,3 +48,15 @@ let () =
       failwith "restored smoke count differs")
     [restored.eavt_index;restored.aevt_index;restored.avet_index];
   if !reads <> 0 then failwith "restored smoke count loaded storage"
+
+let () =
+  let storage = memory_storage () in
+  let save name =
+    ignore (store ~storage (init_db [ datom ~e:1 ~a:"name" ~v:(String name) () ]))
+  in
+  save "before";
+  let before = Option.get (restore storage) in
+  save "after";
+  collect_garbage storage;
+  if (Option.get (find_datom before Eavt ~e:1 ())).v <> String "before" then
+    failwith "GC lost a live snapshot"

@@ -143,23 +143,42 @@ let normalize_stored_node schema =
 let normalize_stored_tail schema =
   List.map (normalize_stored_datoms schema)
 
-let restoring_node_storage ?schema storage =
+let index_roots root = [ root.storage_eavt; root.storage_aevt; root.storage_avet ]
+
+(* Keep only weak readers here. Prune even if an application never calls
+   collect_garbage, without scanning the registry on every flush. *)
+let snapshots = ref []
+let until_prune = ref 256
+
+let visit_snapshots visit =
+  snapshots :=
+    List.filter (fun read ->
+      match read () with
+      | None -> false
+      | Some snapshot -> visit snapshot; true)
+      !snapshots;
+  until_prune := max 256 (List.length !snapshots)
+
+let remember_snapshot storage root =
+  if !until_prune = 0 then visit_snapshots ignore;
+  decr until_prune;
+  let snapshot = { snapshot_storage = storage; snapshot_roots = index_roots root } in
+  snapshots := Platform.weak_snapshot snapshot :: !snapshots;
+  snapshot
+
+let restoring_node_storage ~schema snapshot =
   { PSet.store_node =
       (fun ?address:_ node ->
         (* See buffered_node_storage: writes must be append-only so older
            snapshots' deferred refs to the previous address keep resolving to
            the content they were created with. *)
         let address = next_storage_address () in
-        storage.storage_store [ address, Storage_node node ];
+        snapshot.snapshot_storage.storage_store [ address, Storage_node node ];
         address)
   ; restore_node =
       (fun address ->
-        match storage.storage_restore address with
-        | Some (Storage_node node) ->
-          Some
-            (match schema with
-             | None -> node
-             | Some schema -> normalize_stored_node schema node)
+        match snapshot.snapshot_storage.storage_restore address with
+        | Some (Storage_node node) -> Some (normalize_stored_node schema node)
         | Some _ -> invalid_arg ("storage node address does not contain a node: " ^ address)
         | None -> None)
   ; accessed = (fun _address -> ())
@@ -334,7 +353,8 @@ let store_to_storage db storage =
      carried, which for sets built by storage_backed_index is this call's
      throwaway buffered storage — adopting it would route later node
      writes into a dead buffer and lose them. *)
-  let adopt_node_storage = restoring_node_storage ~schema:db.schema storage in
+  let snapshot = remember_snapshot storage root in
+  let adopt_node_storage = restoring_node_storage ~schema:db.schema snapshot in
   let adopt index address metadata =
     match
       PSet.restore ~cmp:(Util.compare_datom index) ~settings:(settings_of_root root)
@@ -348,7 +368,8 @@ let store_to_storage db storage =
      scans return (e.g. number representation after transit roundtrip) —
      install fresh tables *)
   { db with
-      eavt_index = adopt Eavt eavt_address eavt_metadata
+      storage_snapshot = Some snapshot
+    ; eavt_index = adopt Eavt eavt_address eavt_metadata
     ; aevt_index = adopt Aevt aevt_address aevt_metadata
     ; avet_index = adopt Avet avet_address avet_metadata
     ; eavt_entity_memo = Hashtbl.create 0
@@ -366,7 +387,8 @@ let store ?storage db =
     | None, Some storage -> batch_node_writes storage
     | None, None -> invalid_arg "db has no attached storage"
   in
-  { (store_to_storage db storage) with storage_ref = Some storage }
+  Platform.with_storage_lock (fun () ->
+    { (store_to_storage db storage) with storage_ref = Some storage })
 
 let store_tail storage tail =
   storage.storage_store [ tail_address, Storage_tail tail ]
@@ -380,14 +402,15 @@ let tail_compaction_threshold (db : db) =
 let tail_datom_count tail =
   List.fold_left (fun count group -> count + List.length group) 0 tail
 
-let restore_root_snapshot storage =
+let read_root_snapshot storage =
   let storage = batch_node_writes storage in
   match storage.storage_restore root_address with
   | Some (Storage_root root) ->
     note_storage_root root;
     let schema = Schema.validate_schema root.storage_schema in
     let settings = settings_of_root root in
-    let node_storage = restoring_node_storage ~schema storage in
+    let snapshot = remember_snapshot storage root in
+    let node_storage = restoring_node_storage ~schema snapshot in
     (match PSet.restore ~cmp:(Util.compare_datom Eavt) ~settings node_storage root.storage_eavt with
      | Some eavt ->
        Some
@@ -402,6 +425,9 @@ let restore_root_snapshot storage =
   | Some (Storage_tail _) -> invalid_arg "storage root does not contain a db"
   | Some (Storage_node _) -> invalid_arg "storage root does not contain root metadata"
   | None -> None
+
+let restore_root_snapshot storage =
+  Platform.with_storage_lock (fun () -> read_root_snapshot storage)
 
 let restore_tail_groups storage =
   match storage.storage_restore tail_address with
@@ -426,7 +452,7 @@ let db_with_tail context db tail =
     db
     tail
 
-let restore context storage =
+let restore_db context storage =
   let storage = batch_node_writes storage in
   match storage.storage_restore root_address with
   | None -> None
@@ -434,7 +460,8 @@ let restore context storage =
     note_storage_root root;
     let schema = Schema.validate_schema root.storage_schema in
     let settings = settings_of_root root in
-    let node_storage = restoring_node_storage ~schema storage in
+    let snapshot = remember_snapshot storage root in
+    let node_storage = restoring_node_storage ~schema snapshot in
     let restore_index index address metadata =
       let cmp = Util.compare_datom index in
       (* Counts and index addresses come from the same stored root
@@ -496,6 +523,7 @@ let restore context storage =
       ; max_tx = root.storage_max_tx
       ; filter_pred = None
       ; storage_ref = Some storage
+      ; storage_snapshot = Some snapshot
       ; tx_fns = []
       }
     in
@@ -503,34 +531,37 @@ let restore context storage =
   | Some (Storage_tail _) -> invalid_arg "storage root does not contain root metadata"
   | Some (Storage_node _) -> invalid_arg "storage root does not contain root metadata"
 
+let restore context storage =
+  Platform.with_storage_lock (fun () -> restore_db context storage)
+
 let storage_addresses storage = storage.storage_list_addresses ()
 
 let storage (db : db) = db.storage_ref
 
-let rec node_addresses storage address =
-  match storage.storage_restore address with
-  | Some (Storage_node (PSet.Leaf _)) -> [ address ]
-  | Some (Storage_node (PSet.Branch (_, child_addresses))) ->
-    address :: List.concat_map (node_addresses storage) (Array.to_list child_addresses)
-  | Some _ -> [ address ]
-  | None -> []
-
-let storage_root_addresses storage =
-  match storage.storage_restore root_address with
-  | Some (Storage_root root) ->
-    [ root_address; tail_address ]
-    @ node_addresses storage root.storage_eavt
-    @ node_addresses storage root.storage_aevt
-    @ node_addresses storage root.storage_avet
-  | Some (Storage_tail _) | Some (Storage_node _) | None ->
-    []
+(* Several snapshots usually share most of their subtrees. Read each
+   address once per backend, regardless of how many roots reach it. *)
+let mark_indexes live storage roots =
+  let rec visit address =
+    if not (Hashtbl.mem live address) then begin
+      Hashtbl.add live address ();
+      match storage.storage_restore address with
+      | Some (Storage_node (PSet.Branch (_, children))) -> Array.iter visit children
+      | Some (Storage_node (PSet.Leaf _)) -> ()
+      | _ -> invalid_arg ("invalid stored index node: " ^ address)
+    end
+  in
+  Hashtbl.replace live root_address ();
+  Hashtbl.replace live tail_address ();
+  List.iter visit roots
 
 let addresses dbs =
-  dbs
-  |> List.concat_map (fun db ->
-    match db.storage_ref with
+  List.concat_map (fun db ->
+    match db.storage_snapshot with
     | None -> []
-    | Some storage -> storage_root_addresses storage)
+    | Some snapshot ->
+      let live = Hashtbl.create 257 in
+      mark_indexes live snapshot.snapshot_storage snapshot.snapshot_roots;
+      List.of_seq (Hashtbl.to_seq_keys live)) dbs
   |> List.sort_uniq compare
 
 let ref_type_keyword = function
@@ -544,9 +575,20 @@ let settings (db : db) =
   ; "storage", Bool (Option.is_some db.storage_ref)
   ]
 
-let collect_garbage storage =
+let sweep storage =
   let live = Hashtbl.create 257 in
-  List.iter (fun address -> Hashtbl.replace live address ()) (storage_root_addresses storage);
+  (match storage.storage_restore root_address with
+   | Some (Storage_root root) -> mark_indexes live storage (index_roots root)
+   | None -> ()
+   | Some _ -> invalid_arg "storage root does not contain root metadata");
+  visit_snapshots (fun snapshot ->
+    (* batch_node_writes preserves this callback across all wrappers. *)
+    if snapshot.snapshot_storage.storage_list_addresses == storage.storage_list_addresses then
+      mark_indexes live storage snapshot.snapshot_roots);
   storage.storage_list_addresses ()
   |> List.filter (fun address -> not (Hashtbl.mem live address))
   |> storage.storage_delete
+
+let collect_garbage storage =
+  Platform.collect_snapshots ();
+  Platform.with_storage_lock (fun () -> sweep storage)

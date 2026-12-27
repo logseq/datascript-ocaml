@@ -230,3 +230,13 @@ let thread_local () =
     update ()
   in
   get, set
+
+let weak_snapshot snapshot =
+  let slot = Weak.create 1 in
+  Weak.set slot 0 (Some snapshot);
+  fun () -> Weak.get slot 0
+
+let collect_snapshots = Gc.full_major
+
+let storage_lock = Mutex.create ()
+let with_storage_lock f = Mutex.protect storage_lock f

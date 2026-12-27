@@ -65,3 +65,15 @@ let () =
   let value a = (Option.get (find_datom db Eavt ~e:1 ~a ())).v in
   if value "extra" <> Int64 7L || value "label" <> Int64 7L || value "parent" <> Ref 7 then
     fail "Restoring a partial schema must only coerce the declared reference"
+
+let () =
+  let storage = memory_storage () in
+  let save name =
+    ignore (store ~storage (init_db [ datom ~e:1 ~a:"name" ~v:(String name) () ]))
+  in
+  save "before";
+  let before = Option.get (restore storage) in
+  save "after";
+  collect_garbage storage;
+  if (Option.get (find_datom before Eavt ~e:1 ())).v <> String "before" then
+    failwith "GC lost a live snapshot"

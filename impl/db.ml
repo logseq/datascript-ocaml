@@ -148,7 +148,8 @@ let set_indexes_from_datoms db datoms =
   let duplicate_avet_by_attr = duplicate_datoms_by_attr duplicate_avet_datoms in
   let max_datom_e = List.fold_left (fun max_e d -> max max_e d.e) 0 datoms in
   { db with
-    eavt_index
+    storage_snapshot = None
+  ; eavt_index
   ; aevt_index
   ; avet_index
   ; aevt_by_attr = datoms_by_attr (PSet.to_list aevt_index)
@@ -340,6 +341,7 @@ let empty_db context ?(schema = []) ?storage () =
   ; max_tx = tx0
   ; filter_pred = None
   ; storage_ref = storage
+  ; storage_snapshot = None
   ; tx_fns = []
   }
 
@@ -372,6 +374,7 @@ let init_db context ?(schema = []) ?storage datoms =
   ; max_tx
   ; filter_pred = None
   ; storage_ref = storage
+  ; storage_snapshot = None
   ; tx_fns = []
   }
   |> fun db -> with_datoms db datoms

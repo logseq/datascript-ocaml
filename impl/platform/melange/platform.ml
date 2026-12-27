@@ -80,3 +80,16 @@ let strong_index_node_cache = false
 let thread_local () =
   let value = ref None in
   (fun () -> !value), (fun v -> value := v)
+
+type weak_ref
+external make_weak_ref : Datascript_types.storage_snapshot -> weak_ref = "WeakRef" [@@mel.new]
+external deref : (weak_ref [@mel.this]) -> Datascript_types.storage_snapshot Js.undefined =
+  "deref" [@@mel.send]
+
+let weak_snapshot snapshot =
+  let slot = make_weak_ref snapshot in
+  fun () -> Js.undefinedToOption (deref slot)
+
+let collect_snapshots () = ()
+
+let with_storage_lock f = f ()

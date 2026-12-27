@@ -140,6 +140,7 @@
  (libraries
   datascript-ocaml-native
   datascript-ocaml-native.sqlite
+  sqlite3
   datascript-ocaml-native.logseq-sqlite-storage))
 
 (test

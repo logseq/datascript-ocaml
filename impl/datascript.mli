@@ -428,10 +428,21 @@ val store_tail : storage -> datom list list -> unit
 val restore : storage -> db option
 val db_with_tail : db -> datom list list -> db
 val storage : db -> storage option
+
+(** Addresses of the stored index snapshots backing these DB values.
+    Derived DBs retain their base snapshot until stored or fully rebuilt. *)
 val addresses : db list -> storage_address list
+
 val settings : db -> (attr * value) list
 val storage_addresses : storage -> storage_address list
+
+(** Reclaim addresses unreachable from the current disk root and all live
+    snapshots of the same storage. Reuse one storage handle for a backing
+    store. Independent handles and other processes do not share tracking.
+    On JavaScript runtimes, unreachable snapshots may survive until the
+    runtime next clears weak references. *)
 val collect_garbage : storage -> unit
+
 val db_hash : db -> int
 val db_hash_cache_size : unit -> int
 val diff : db -> db -> datom list * datom list * datom list

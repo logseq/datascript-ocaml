@@ -115,6 +115,12 @@ type storage =
   ; storage_delete : storage_address list -> unit
   }
 
+(* Shared by a stored DB, its derived values and their lazy index readers. *)
+type storage_snapshot =
+  { snapshot_storage : storage
+  ; snapshot_roots : storage_address list
+  }
+
 type tx_value =
   | One_value of value
   | Many_values of value list
@@ -169,6 +175,7 @@ and db =
   ; max_tx : tx
   ; filter_pred : (datom -> bool) option
   ; storage_ref : storage option
+  ; storage_snapshot : storage_snapshot option
   ; tx_fns : (entity_id * (db -> value list -> tx_op list)) list
   }
 

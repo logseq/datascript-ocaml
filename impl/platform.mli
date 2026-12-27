@@ -46,3 +46,12 @@ val split_regex_limited : regex -> string -> int -> string list
     every major collection and would thrash the node cache; false on JS
     runtimes where WeakRef behaves like upstream DataScript. *)
 val strong_index_node_cache : bool
+
+(** The returned reader does not keep the snapshot alive. *)
+val weak_snapshot : storage_snapshot -> unit -> storage_snapshot option
+
+(** Request a collection before sweeping weak snapshots where supported. *)
+val collect_snapshots : unit -> unit
+
+(** Serialize publication and acquisition of snapshot roots with GC. *)
+val with_storage_lock : (unit -> 'a) -> 'a

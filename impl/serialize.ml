@@ -109,6 +109,7 @@ let from_serializable context snapshot =
   ; max_tx
   ; filter_pred = None
   ; storage_ref = None
+  ; storage_snapshot = None
   ; tx_fns = []
   }
   |> context.refresh_db_indexes

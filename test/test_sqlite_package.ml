@@ -52,6 +52,57 @@ let test_storage_roundtrip () =
   let _packaged_logseq_reader = Logseq_sqlite_storage.inspect in
   Datascript_sqlite.close session
 
+let test_gc_preserves_deferred_sqlite_reads () =
+  let path = temp_db_path "datascript-sqlite-gc" in
+  let session = Datascript_sqlite.open_session path in
+  Fun.protect
+    ~finally:(fun () -> Datascript_sqlite.close session; Sys.remove path)
+    (fun () ->
+      let storage = Datascript_sqlite.storage session in
+      let conn = create_conn ~storage () in
+      let write prefix =
+        List.init 300 (fun i ->
+          Add (Entity_id (i + 1), "name", String (prefix ^ string_of_int i)))
+        |> transact_conn conn |> ignore
+      in
+      write "before";
+      let before = Option.get (restore storage) in
+      write "after";
+      collect_garbage (Datascript_sqlite.storage session);
+      let check db expected =
+        let d = Option.get (find_datom db Eavt ~e:300 ~a:"name" ()) in
+        require (d.v = String expected) "unexpected SQLite value after GC"
+      in
+      check before "before299";
+      check (Option.get (restore storage)) "after299")
+
+let test_delete_batch_is_atomic () =
+  let path = temp_db_path "datascript-delete-batch" in
+  let session = Datascript_sqlite.open_session path in
+  let storage = Datascript_sqlite.storage session in
+  let execute sql =
+    let db = Sqlite3.db_open path in
+    Fun.protect
+      ~finally:(fun () -> ignore (Sqlite3.db_close db))
+      (fun () -> Sqlite3.Rc.check (Sqlite3.exec db sql))
+  in
+  Fun.protect
+    ~finally:(fun () -> Datascript_sqlite.close session; Sys.remove path)
+    (fun () ->
+      let keys = [ "a"; "b"; "c" ] in
+      storage.storage_store (List.map (fun key -> key, Storage_tail []) keys);
+      execute "CREATE TRIGGER stop_delete BEFORE DELETE ON kvs WHEN OLD.address = 'b' \
+               BEGIN SELECT RAISE(ABORT, 'stop batch'); END";
+      storage.storage_delete [];
+      (match storage.storage_delete keys with
+       | () -> failwith "expected the trigger to abort deletion"
+       | exception Failure message ->
+         require (String.ends_with ~suffix:"stop batch" message) "unexpected delete error");
+      require (storage_addresses storage = keys) "a failed delete batch removed some rows";
+      execute "DROP TRIGGER stop_delete";
+      storage.storage_delete [ "a"; "a"; "missing"; "b" ];
+      require (storage_addresses storage = [ "c" ]) "delete retry should leave only c")
+
 let test_session_close_blocks_use () =
   let path = temp_db_path "datascript-sqlite-session-close" in
   let session = Datascript_sqlite.open_session path in
@@ -66,4 +117,6 @@ let test_session_close_blocks_use () =
 
 let () =
   test_storage_roundtrip ();
+  test_delete_batch_is_atomic ();
+  test_gc_preserves_deferred_sqlite_reads ();
   test_session_close_blocks_use ()

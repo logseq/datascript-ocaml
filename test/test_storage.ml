@@ -162,6 +162,61 @@ let test_storage__test_gc () =
       [ 1, "name", String "Alex"; 2, "name", String "Oleg"; 3, "name", String "Petr" ]
       (datoms restored Eavt ())
 
+let test_gc_keeps_live_snapshots () =
+  let storage = memory_storage () in
+  let check_snapshots () =
+    let stored = store ~storage (small_db ()) in
+    let original = storage_addresses storage in
+    ignore (store ~storage (db_with [ Add (Entity_id 1, "name", String "Alex") ] stored));
+    let restored = Option.get (restore storage) in
+    let second = addresses [ restored ] in
+    ignore (store ~storage (large_db ()));
+    collect_garbage storage;
+    List.iter
+      (fun (snapshot, name, expected) ->
+        assert_equal_triples "GC preserves lazy reads of earlier snapshots"
+          [ 1, "name", String name ] (datoms snapshot Eavt ~e:1 ());
+        if addresses [ snapshot ] <> expected then
+          failwith "addresses should walk the snapshot's original indexes")
+      [ stored, "Ivan", original; restored, "Alex", second ]
+  in
+  check_snapshots ();
+  Gc.full_major ();
+  collect_garbage storage;
+  let latest = Option.get (restore storage) in
+  if storage_addresses storage <> addresses [ latest ] then
+    failwith "GC should reclaim nodes after old snapshots are released";
+  assert_equal_triples "GC preserves the latest on-disk snapshot"
+    [ 1, "str", String "1" ] (datoms latest Eavt ~e:1 ())
+
+let test_gc_keeps_derived_snapshot () =
+  let storage = memory_storage () in
+  let derive () =
+    let base = store ~storage (large_db ()) in
+    db_with [ Add (Entity_id 1, "str", String "changed") ] base
+  in
+  let derived = derive () in
+  ignore (store ~storage (small_db ()));
+  Gc.full_major ();
+  collect_garbage storage;
+  assert_equal_triples "derived DB keeps untouched subtrees"
+    [ 1000, "str", String "1000" ] (datoms derived Eavt ~e:1000 ())
+
+let test_gc_isolates_storages () =
+  let first = memory_storage () and second = memory_storage () in
+  let held = store ~storage:first (small_db ()) in
+  (* A copy can have identical node addresses but independent readers. *)
+  List.iter (fun addr ->
+    second.storage_store [ addr, Option.get (first.storage_restore addr) ])
+    (storage_addresses first);
+  ignore (store ~storage:second (large_db ()));
+  collect_garbage second;
+  let current = Option.get (restore second) in
+  if storage_addresses second <> addresses [ current ] then
+    failwith "a different backend must not pin obsolete nodes";
+  assert_equal_triples "other backend remains readable"
+    [ 1, "name", String "Ivan" ] (datoms held Eavt ~e:1 ())
+
 let test_storage__test_restored_db_addresses () =
   let storage = memory_storage () in
   let db = small_db () in
@@ -628,6 +683,9 @@ let () =
   test_storage__test_upstream_wire_addresses ();
   test_storage__test_file_storage ();
   test_storage__test_gc ();
+  test_gc_keeps_live_snapshots ();
+  test_gc_keeps_derived_snapshot ();
+  test_gc_isolates_storages ();
   test_storage__test_restored_db_addresses ();
   test_storage__test_restored_incremental_store_reuses_index_nodes ();
   test_storage__test_restore_is_lazy ();
