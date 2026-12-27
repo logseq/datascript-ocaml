@@ -6,8 +6,13 @@ type session =
   ; backend : Ds.storage Lazy.t
   }
 
+(* Adapters with their own SQLite schema store None as the original text. *)
+external compress_content : string array -> string option array = "datascript_sqlite_compress_content"
+external decompress_content : string -> string = "datascript_sqlite_decompress_content"
+
 external sqlite_open : string -> unit = "datascript_sqlite_open"
 external sqlite_close : string -> unit = "datascript_sqlite_close"
+external sqlite_compact : string -> unit = "datascript_sqlite_compact"
 external sqlite_store : string -> (string * string) list -> unit = "datascript_sqlite_store"
 external sqlite_restore : string -> string -> string option = "datascript_sqlite_restore"
 external sqlite_list_addresses : string -> string list = "datascript_sqlite_list_addresses"
@@ -20,6 +25,10 @@ let close session =
   if not session.closed then (
     sqlite_close session.path;
     session.closed <- true)
+
+let compact session =
+  ensure_open session;
+  sqlite_compact session.path
 
 let make_storage session : Ds.storage =
   { storage_store =

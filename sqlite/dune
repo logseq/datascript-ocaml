@@ -4,7 +4,12 @@
  (wrapped false)
  (foreign_stubs
   (language c)
-  (names datascript_sqlite_stubs))
+  (names datascript_sqlite_stubs)
+  (flags (:standard (:include zstd_cflags.sexp))))
  (c_library_flags
-  (:standard -L%{env:DATASCRIPT_SQLITE_LIB_DIR=.} -lsqlite3))
+  (:standard -L%{env:DATASCRIPT_SQLITE_LIB_DIR=.} -lsqlite3 (:include zstd_libs.sexp)))
  (libraries datascript-ocaml-native persistent_sorted_set_ocaml melange-transit-native))
+
+(rule
+ (targets zstd_cflags.sexp zstd_libs.sexp)
+ (action (run ./config/discover.exe)))
