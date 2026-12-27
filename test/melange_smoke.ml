@@ -77,3 +77,14 @@ let () =
   collect_garbage storage;
   if (Option.get (find_datom before Eavt ~e:1 ())).v <> String "before" then
     failwith "GC lost a live snapshot"
+
+let () =
+  let backend = memory_storage () in
+  let first = create_conn ~storage:backend () in
+  let alias = Option.get (storage (db first)) in
+  let second = Option.get (restore_conn alias) in
+  let write conn id = transact_conn conn [Add (Entity_id id, "x", Bool true)] in
+  ignore (write second 2);
+  match write first 1 with
+  | _ -> failwith "aliased writer overwrote the committed tail"
+  | exception Invalid_argument message when message = "stale storage snapshot" -> ()

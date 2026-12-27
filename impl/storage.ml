@@ -70,33 +70,61 @@ let register_writer storage ~read ~decode ~commit =
   Platform.register_writer storage (make_writer storage ~read ~decode ~commit)
 
 (* store and store_tail serialize this check with other local writers. *)
-let local_writer storage =
+let local_writer ?(project = Fun.id) storage =
   let read () = storage.storage_restore root_address, storage.storage_restore tail_address in
   let commit expected entries =
     (match expected with
      | Some head when compare head (read ()) <> 0 -> invalid_arg "stale storage snapshot"
      | _ -> ());
+    (* Compute the next witness before writing. A read after a durable
+       write could fail or observe another writer's replacement. *)
+    let next =
+      List.fold_left (fun (root, tail) (address, payload) ->
+        if address = root_address then Some (project payload), tail
+        else if address = tail_address then root, Some (project payload)
+        else root, tail)
+        (Option.value expected ~default:(None, None)) entries
+    in
     storage.storage_store entries;
-    (* Third-party adapters can canonicalize keys and values on disk. *)
-    read ()
+    next
   in
   make_writer storage ~read ~decode:Fun.id ~commit
 
-(* Each connection needs its own persisted base even when restoring
-   through a storage handle returned by another connection. Only restore
-   itself needs pinned reads; later explicit storage reads see the disk. *)
+let register_projection storage project =
+  Platform.register_writer storage (local_writer ~project storage)
+
+(* A db exposes the same batched storage used by its indexes. Only a
+   connection publication may advance its private writer, never an
+   explicit store through that handle or a second connection using it. *)
+type writer = unit ref
+let current_writer, set_writer = Platform.thread_local ()
+
+let publishing writer use =
+  let previous = current_writer () in
+  set_writer writer;
+  (* Fun.protect relies on backtrace primitives unavailable in Melange. *)
+  match use () with
+  | result -> set_writer previous; result
+  | exception exn -> set_writer previous; raise exn
+
 let with_writer storage use =
   let make = Option.value (Platform.new_writer storage) ~default:(local_writer storage) in
   let writer = make () in
+  let key = ref () in
   let binding = ref true in
   let storage_restore address =
     (if !binding then writer else storage).storage_restore address
   in
-  let bound = { writer with storage_restore } in
+  let storage_store rows =
+    match current_writer () with
+    | Some active when active == key -> publishing None (fun () -> writer.storage_store rows)
+    | _ -> storage.storage_store rows
+  in
+  let bound = { storage with storage_restore; storage_store } in
   Platform.register_writer bound make;
-  Fun.protect ~finally:(fun () -> binding := false) (fun () -> use bound)
-
-let connection_storage storage = with_writer storage Fun.id
+  match publishing (Some key) (fun () -> use key bound) with
+  | result -> binding := false; result
+  | exception exn -> binding := false; raise exn
 
 let buffered_node_storage pending_entries =
   { PSet.store_node =

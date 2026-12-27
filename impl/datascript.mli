@@ -269,6 +269,10 @@ module Storage : sig
     decode:('a -> storage_payload) ->
     commit:(('a option * 'a option) option -> (storage_address * storage_payload) list -> 'a option * 'a option) ->
     unit
+
+  (** For a native backend that canonicalizes values, predict what a
+      stored root or tail will look like on the next read. *)
+  val register_projection : storage -> (storage_payload -> storage_payload) -> unit
   val store : ?storage:storage -> db -> db
   val store_tail : storage -> datom list list -> unit
   val tail_compaction_threshold : db -> int

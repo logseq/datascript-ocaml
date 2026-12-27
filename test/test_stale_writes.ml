@@ -48,7 +48,41 @@ let check_external_write path storage address =
   let fresh = Option.get (restore_conn storage) in
   ignore (transact_conn fresh [add 81])
 
+let check_explicit_write storage =
+  let writer = create_conn ~storage () in
+  let exposed = Option.get (Datascript.storage (db writer)) in
+  let tail = [[datom ~tx:(tx0 + 1) ~e:10 ~a:"x" ~v:(Int64 10L) ()]] in
+  Storage.store_tail exposed tail;
+  require_stale (fun () -> transact_conn writer [add 2]);
+  if Storage.restore_tail_groups storage <> tail then failwith "explicit tail was discarded";
+  let restored = Option.get (restore_conn storage) in
+  let exposed = Option.get (db restored).storage_ref in
+  exposed.storage_store [Storage.tail_address, Storage_tail []];
+  require_stale (fun () -> transact_conn restored [add 3])
+
+let check_post_write_failure () =
+  let disk = memory_storage () in
+  let inject_failure = ref false in
+  let fail_next_read = ref false in
+  let storage =
+    { disk with
+      storage_store = (fun entries -> disk.storage_store entries; fail_next_read := !inject_failure)
+    ; storage_restore = (fun address ->
+        if !fail_next_read then begin fail_next_read := false; failwith "unavailable after write" end;
+        disk.storage_restore address)
+    }
+  in
+  let writer = create_conn ~storage () in
+  inject_failure := true;
+  ignore (transact_conn writer [add 1]);
+  inject_failure := false;
+  fail_next_read := false;
+  ignore (transact_conn writer [add 2]);
+  if List.length (Storage.restore_tail_groups disk) <> 2 then failwith "writer lost its durable base"
+
 let () =
+  check_post_write_failure ();
+  check_explicit_write (memory_storage ());
   let memory = memory_storage () in
   check_writes memory memory;
   let dir = Filename.temp_dir "datascript-stale-writer" "" in
@@ -64,6 +98,7 @@ let () =
     ~finally:(fun () -> Datascript_sqlite.close second; Datascript_sqlite.close session; Sys.remove path)
     (fun () ->
       let storage = Datascript_sqlite.storage session in
+      check_explicit_write storage;
       check_writes storage storage;
       check_writes storage (Datascript_sqlite.storage second);
       check_external_write path storage Storage.root_address;

@@ -5,6 +5,7 @@ type t =
   ; mutable listeners : (string * (tx_report -> unit)) list
   ; mutable next_listener_id : int
   ; storage : storage option
+  ; writer : Storage.writer option
   ; (* per-transaction datom batches, newest first: consing each report's
        tx_data is O(1); reversed back to on-disk tx order only when the
        tail is written or read out *)
@@ -73,7 +74,7 @@ let make ?storage ?(storage_tail = []) db =
     | None -> db
     | Some _ -> { db with storage_ref = storage }
   in
-  { db; listeners = []; next_listener_id = 0; storage; storage_tail = List.rev storage_tail }
+  { db; listeners = []; next_listener_id = 0; storage; writer = None; storage_tail = List.rev storage_tail }
 
 let create (context : creation_context) ?schema ?storage () =
   let db = context.empty_db ?schema ?storage () in
@@ -96,6 +97,9 @@ let from_db (context : creation_context) db =
 
 let from_datoms (context : creation_context) ?schema ?storage datoms =
   from_db context (context.init_db ?schema ?storage datoms)
+
+let with_writer writer conn = { conn with writer = Some writer }
+let publishing conn use = Storage.publishing conn.writer use
 
 let db conn = conn.db
 

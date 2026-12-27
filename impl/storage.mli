@@ -35,5 +35,7 @@ val register_writer :
   decode:('a -> storage_payload) ->
   commit:(('a option * 'a option) option -> (storage_address * storage_payload) list -> 'a option * 'a option) ->
   unit
-val connection_storage : storage -> storage
-val with_writer : storage -> (storage -> 'a) -> 'a
+val register_projection : storage -> (storage_payload -> storage_payload) -> unit
+type writer
+val publishing : writer option -> (unit -> 'a) -> 'a
+val with_writer : storage -> (writer -> storage -> 'a) -> 'a

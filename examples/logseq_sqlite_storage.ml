@@ -1371,8 +1371,13 @@ let storage db_path =
     | "" -> ()
     | sql -> exec_sql db_path sql
   in
-  { storage_store = store
-  ; storage_restore = restore
-  ; storage_list_addresses = list_addresses
-  ; storage_delete = delete
-  }
+  let storage =
+    { storage_store = store
+    ; storage_restore = restore
+    ; storage_list_addresses = list_addresses
+    ; storage_delete = delete
+    }
+  in
+  Storage.register_projection storage (fun payload ->
+    Option.get (payload_of_content (payload_to_content payload)));
+  storage

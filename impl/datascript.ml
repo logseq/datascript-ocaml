@@ -131,19 +131,25 @@ let collect_garbage = Storage.collect_garbage
 let conn_creation_context : Conn.creation_context =
   { empty_db; init_db; store }
 
+let bind_writer storage create =
+  match storage with
+  | None -> create None
+  | Some backend ->
+    Storage.with_writer backend (fun writer bound -> Conn.with_writer writer (create (Some bound)))
+
 let create_conn ?schema ?storage () =
-  Conn.create conn_creation_context ?schema
-    ?storage:(Option.map Storage.connection_storage storage) ()
+  bind_writer storage (fun storage -> Conn.create conn_creation_context ?schema ?storage ())
 
 let conn_from_db db =
-  Conn.from_db conn_creation_context
-    { db with
-        storage_ref = Option.map (fun s -> Storage.batch_node_writes (Storage.connection_storage s)) db.storage_ref
-    }
+  bind_writer db.storage_ref (fun storage ->
+    Conn.from_db conn_creation_context
+      { db with storage_ref = Option.map Storage.batch_node_writes storage })
 
 let conn_from_datoms ?schema ?storage datoms =
-  Conn.from_datoms conn_creation_context ?schema
-    ?storage:(Option.map Storage.connection_storage storage) datoms
+  bind_writer storage (fun storage -> Conn.from_datoms conn_creation_context ?schema ?storage datoms)
+
+let publish_snapshot conn ?storage db = Conn.publishing conn (fun () -> store ?storage db)
+let publish_tail conn storage tail = Conn.publishing conn (fun () -> store_tail storage tail)
 
 let conn_db = Conn.db
 
@@ -168,7 +174,7 @@ let schema db = db.schema
 let with_schema db schema = refresh_db_indexes (refresh_db_identity { db with schema = validate_schema schema })
 
 let reset_schema conn schema =
-  let context : Conn.schema_context = { store; with_schema } in
+  let context : Conn.schema_context = { store = publish_snapshot conn; with_schema } in
   Conn.reset_schema context conn schema
 
 let reset_schema_bang = reset_schema
@@ -867,7 +873,8 @@ let restore storage =
 
 let restore_conn storage =
   let context : Conn.restore_context = { restore; restore_tail_groups } in
-  Storage.with_writer storage (Conn.restore context)
+  Storage.with_writer storage (fun writer bound ->
+    Option.map (Conn.with_writer writer) (Conn.restore context bound))
 
 let tx_meta_skips_store tx_meta =
   List.exists
@@ -911,8 +918,8 @@ let with_tx ?tx_meta db tx_ops = transact_report ?tx_meta db tx_ops
 
 let transact_conn ?(tx_meta = []) conn tx_data =
   let context : Conn.transact_context =
-    { store
-    ; store_tail
+    { store = publish_snapshot conn
+    ; store_tail = publish_tail conn
     ; storage_tail_datom_count
     ; storage_tail_compaction_threshold
     ; transact = (fun ~tx_meta db tx_data -> transact_report ~tx_meta db tx_data)
@@ -922,8 +929,8 @@ let transact_conn ?(tx_meta = []) conn tx_data =
 
 let apply_report (conn : conn) (report : tx_report) : tx_report =
   let context : Conn.transact_context =
-    { store
-    ; store_tail
+    { store = publish_snapshot conn
+    ; store_tail = publish_tail conn
     ; storage_tail_datom_count
     ; storage_tail_compaction_threshold
     ; transact = (fun ~tx_meta db tx_data -> transact_report ~tx_meta db tx_data)
@@ -975,7 +982,7 @@ let squuid_time_millis = Db_impl.squuid_time_millis
 
 let reset_conn ?(tx_meta = []) conn db =
   let context : Conn.reset_context =
-    { store; datoms = (fun db -> datoms_list db Eavt ()) }
+    { store = publish_snapshot conn; datoms = (fun db -> datoms_list db Eavt ()) }
   in
   Conn.reset context ~tx_meta conn db
 
