@@ -554,6 +554,7 @@ let apply_tx context tx_ops db =
     | Some (base_max_eid, datoms) ->
       Hashtbl.reset tx_memo.datoms;
       Hashtbl.iter (Hashtbl.replace tx_memo.datoms) datoms;
+      tx_memo.active <- true;
       tx_memo.base_max_eid <- base_max_eid
     | None ->
       (* The outermost transaction is over: the memo table is dead state
@@ -717,7 +718,14 @@ let apply_tx context tx_ops db =
     vt_journal := [];
     mat_journal := []
   in
-  let rollback_tempid_bookkeeping () =
+  let rollback_deferred_op () =
+    (* The discarded operation may already have written fresh entity
+       buckets. Clearing them alone would hide earlier successful writes.
+       Use the surviving indexes for the rest of this attempt. *)
+    if tx_memo.active then begin
+      tx_memo.active <- false;
+      Hashtbl.reset tx_memo.datoms
+    end;
     List.iter
       (fun (eid, previous) ->
         match previous with
@@ -2146,7 +2154,7 @@ let apply_tx context tx_ops db =
         with Unresolved_lookup_ref (attr, value) ->
           (* The lookup ref target may be defined by a later op in this tx:
              queue the op and retry it once more datoms accumulate. *)
-          rollback_tempid_bookkeeping ();
+          rollback_deferred_op ();
           let datoms, max_eid, tempids, tx_data = state in
           deferred_ops := (tx_op, attr, value) :: !deferred_ops;
           datoms, reserve_deferred_entity_position max_eid tx_op, tempids, tx_data)
@@ -2171,7 +2179,7 @@ let apply_tx context tx_ops db =
               progressed := true;
               state
             with Unresolved_lookup_ref (attr', value') ->
-              rollback_tempid_bookkeeping ();
+              rollback_deferred_op ();
               deferred_ops := (tx_op, attr', value') :: !deferred_ops;
               state)
           state
@@ -2199,6 +2207,7 @@ let apply_tx context tx_ops db =
     reset_tempid_journals ();
     deferred_ops := [];
     max_tx_seen := tx;
+    tx_memo.active <- true;
     Hashtbl.reset tx_memo.datoms;
     tx_memo.base_max_eid <- db.max_eid
   in

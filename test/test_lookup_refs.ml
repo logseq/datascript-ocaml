@@ -335,7 +335,46 @@ let test_lookup_refs__test_lookup_refs_query () =
            ; where = [ Pattern (QLookupRef ("name", String "Valery"), QAttr "friend", QVar "e") ]
            }))
 
+let test_deferred_entity_keeps_earlier_fields () =
+  let db = empty_db ~schema:[ "name", unique_identity; "friend", ref_attr ] () in
+  let report =
+    with_tx_string db
+      {|[{:db/id 1 :age 42 :friend [:name "Lin"]} {:db/id 2 :name "Lin"}]|}
+  in
+  assert_equal_triples "deferred map publishes the full entity"
+    [ 1, "age", Int64 42L; 1, "friend", Ref 2; 2, "name", String "Lin" ]
+    (datoms report.db_after Eavt ());
+  assert_equal_triples "deferred map reports each assertion once"
+    [ 2, "name", String "Lin"; 1, "age", Int64 42L; 1, "friend", Ref 2 ]
+    report.tx_data;
+  let updated =
+    with_tx_string db
+      {|[[:db/add 1 :age 40]
+         {:db/id 1 :age 42 :friend [:name "Lin"]}
+         {:db/id 2 :name "Lin"}]|}
+  in
+  assert_equal_triples "retry replaces a value from an earlier successful op"
+    [ 1, "age", Int64 42L; 1, "friend", Ref 2; 2, "name", String "Lin" ]
+    (datoms updated.db_after Eavt ());
+  let ages = List.filter (fun d -> d.a = "age") updated.tx_data in
+  if List.map (fun d -> d.added, d.v) ages
+     <> [ true, Int64 40L; false, Int64 40L; true, Int64 42L ]
+  then failf "retry should retract the committed age exactly once";
+  let chained =
+    with_tx_string db
+      {|[{:db/id [:name "Ada"] :age 42 :friend [:name "Lin"]}
+         {:db/id 2 :name "Lin" :friend [:name "Jo"]}
+         {:db/id 1 :name "Ada"}
+         {:db/id 3 :name "Jo"}]|}
+  in
+  assert_equal_triples "a second deferral keeps fields from both maps"
+    [ 1, "age", Int64 42L; 1, "friend", Ref 2; 1, "name", String "Ada"
+    ; 2, "friend", Ref 3; 2, "name", String "Lin"; 3, "name", String "Jo"
+    ]
+    (datoms chained.db_after Eavt ())
+
 let () =
+  test_deferred_entity_keeps_earlier_fields ();
   test_lookup_refs__test_lookup_refs ();
   test_lookup_refs__test_lookup_refs_transact ();
   test_lookup_refs__test_lookup_refs_transact_multi ();
