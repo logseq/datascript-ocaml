@@ -245,26 +245,46 @@ let rec value_of_transit = function
   | Tagged ("regex", Transit.String value) -> Regex value
   | Tagged (tag, value) -> Vector [ String tag; value_of_transit value ]
 
-let datom_to_transit datom =
-  let tx = if datom.Ds.added then datom.tx else -datom.tx in
-  Transit.Array [ Transit.Int datom.e; Transit.Keyword datom.a; value_to_transit datom.v; Transit.Int tx ]
+(* Transit.Int64 uses the ordinary numeric encoding for safe integers and
+   a tagged representation when a JSON double would lose precision. *)
+let tx_to_transit tx = Transit.Int64 (Int64.of_int tx)
+
+let datom_to_transit (datom : Ds.datom) =
+  let e = Transit.Int datom.e in
+  let a = Transit.Keyword datom.a in
+  let v = value_to_transit datom.v in
+  if datom.tx < 0 || (datom.tx = 0 && not datom.added) then
+    (* A signed tx cannot represent these datoms. Use the explicit added
+       flag from #datascript/Datom. Older readers reject these cases
+       instead of silently interpreting an assertion as a retraction. *)
+    Transit.Array [ e; a; v; tx_to_transit datom.tx; Transit.Bool datom.added ]
+  else
+    Transit.Array [ e; a; v; tx_to_transit (if datom.added then datom.tx else -datom.tx) ]
 
 let int_of_transit label value =
   match int_of_transit_value value with
   | Some value -> value
   | None -> invalid_arg (label ^ " must be a Transit integer")
 
-let datom_of_transit = function
-  | Transit.Array [ entity; attr; value; tx ] ->
-      let e = int_of_transit "datom entity" entity in
-      let a =
-        match keyword_of_transit attr with
-        | Some attr -> attr
-        | None -> invalid_arg "datom attr must be a Transit keyword"
-      in
-      let tx = int_of_transit "datom tx" tx in
-      { Ds.e; a; v = value_of_transit value; tx = abs tx; added = tx >= 0 }
-  | _ -> invalid_arg "storage datom must be [e a v tx]"
+let datom_of_transit form =
+  let entity, attr, value, tx, added =
+    match form with
+    | Transit.Array [ entity; attr; value; tx ] ->
+        let tx = int_of_transit "datom tx" tx in
+        (* Preserve legacy retractions at min_int, where both negation
+           and abs return min_int. New writes use the explicit flag. *)
+        entity, attr, value, abs tx, tx >= 0
+    | Transit.Array [ entity; attr; value; tx; Transit.Bool added ] ->
+        entity, attr, value, int_of_transit "datom tx" tx, added
+    | _ -> invalid_arg "storage datom must be [e a v tx] or [e a v tx added]"
+  in
+  let e = int_of_transit "datom entity" entity in
+  let a =
+    match keyword_of_transit attr with
+    | Some attr -> attr
+    | None -> invalid_arg "datom attr must be a Transit keyword"
+  in
+  { Ds.e; a; v = value_of_transit value; tx; added }
 
 let datoms_to_transit datoms = Transit.Array (List.map datom_to_transit datoms)
 
@@ -288,7 +308,7 @@ let storage_root_to_transit root =
     ([
        (Transit.Keyword "schema", schema_to_transit ~eids:root.storage_schema_idents root.storage_schema);
        (Transit.Keyword "max-eid", Transit.Int root.storage_max_eid);
-       (Transit.Keyword "max-tx", Transit.Int root.storage_max_tx);
+       (Transit.Keyword "max-tx", tx_to_transit root.storage_max_tx);
        (Transit.Keyword "eavt", address_to_transit root.storage_eavt);
        (Transit.Keyword "aevt", address_to_transit root.storage_aevt);
        (Transit.Keyword "avet", address_to_transit root.storage_avet);

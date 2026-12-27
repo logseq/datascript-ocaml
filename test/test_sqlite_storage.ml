@@ -832,6 +832,50 @@ let test_sqlite_storage_raw_layout_after_transact () =
                       [?e :friend ?friend]
                       [?friend :name ?friend-name]]"))
 
+let test_sqlite_storage_exact_transaction_ids () =
+  let legacy =
+    Transit.Array [Transit.Int 1; Transit.Keyword "name"; Transit.String "Ada"; Transit.Int min_int]
+  in
+  let retraction = Datascript_sqlite_codec.datom_of_transit legacy in
+  assert_equal_int "Legacy min_int tx" min_int retraction.tx;
+  if retraction.added then failwith "Legacy negative tx must remain a retraction";
+  let test tx =
+    with_temp_db (fun path ->
+      let with_storage f =
+        let session = Datascript_sqlite.open_session path in
+        Fun.protect
+          ~finally:(fun () -> Datascript_sqlite.close session)
+          (fun () -> f (Datascript_sqlite.storage session))
+      in
+      let d = datom ~tx ~e:1 ~a:"name" ~v:(String "Ada") () in
+      let check label db =
+        match datoms db Eavt () with
+        | [actual] when actual = d -> ()
+        | _ -> failf "%s: expected the original added datom at tx %d" label tx
+      in
+      with_storage (fun storage ->
+        ignore (store ~storage (empty_db ()));
+        let conn = Option.get (restore_conn storage) in
+        check "Before closing" (transact_conn conn [Raw_datom d]).db_after);
+      with_storage (fun storage ->
+        let db = Option.get (restore storage) in
+        check "Restored from tail" db;
+        assert_equal_int "Tail clock" tx db.max_tx;
+        ignore (store ~storage (init_db [d])));
+      with_storage (fun storage ->
+        let db = Option.get (restore storage) in
+        check "Restored from snapshot" db;
+        assert_equal_int "Snapshot clock" (max tx0 tx) db.max_tx;
+        store_tail storage [[{ d with added = false }]]);
+      with_storage (fun storage ->
+        let db = Option.get (restore storage) in
+        assert_equal_int "Retraction clock" tx db.max_tx;
+        assert_equal_int "Retraction removes the datom" 0 (List.length (datoms db Eavt ()))))
+  in
+  List.iter test [ -1; 0; 1; tx0 + 1 ];
+  if Sys.int_size = 63 then
+    List.iter test [ Int64.to_int 9007199254740993L; max_int; min_int ]
+
 let test_sqlite_storage_tail_unique_transfer () =
   with_temp_db (fun path ->
     let with_storage f =
@@ -3118,6 +3162,7 @@ let () =
   test_sqlite_codec_instant_uuid_transit_reps ();
   test_sqlite_storage_raw_layout_after_transact ();
   test_sqlite_storage_tail_unique_transfer ();
+  test_sqlite_storage_exact_transaction_ids ();
   test_sqlite_storage_does_not_require_sqlite3_binary ();
   test_sqlite_storage_store_and_delete_are_separate ();
   test_sqlite_storage_backed_connections_query_and_transact_after_restore ();
