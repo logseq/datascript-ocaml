@@ -146,6 +146,15 @@ jobs:
             opam install . --deps-only --with-test -y
           }
 
+      - name: Verify generated opam manifests
+        run: |
+          opam exec -- dune build ./*.opam
+          git diff --exit-code -- ./*.opam
+          pin=$(grep -F '"persistent_sorted_set_ocaml.dev"' datascript_ocaml.opam)
+          for manifest in datascript-ocaml-{melange,native}.opam; do
+            grep -Fx "$pin" "$manifest"
+          done
+
       - name: Save opam root
         if: steps.opam-root.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
