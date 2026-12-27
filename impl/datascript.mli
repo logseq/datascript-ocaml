@@ -481,7 +481,12 @@ val transact_conn : ?tx_meta:tx_meta -> conn -> tx_op list -> tx_report
 val transact_conn_string : ?tx_meta:tx_meta -> conn -> string -> tx_report
 val transact_bang : ?tx_meta:tx_meta -> conn -> tx_op list -> tx_report
 val transact_bang_string : ?tx_meta:tx_meta -> conn -> string -> tx_report
+
+(** [apply_report conn report] requires [report.db_before] to be the current
+    snapshot of [conn]. A stale report raises [Invalid_argument] before any
+    storage update or listener notification. *)
 val apply_report : conn -> tx_report -> tx_report
+
 val transact_async : ?tx_meta:tx_meta -> conn -> tx_op list -> tx_report
 val transact_async_string : ?tx_meta:tx_meta -> conn -> string -> tx_report
 val tempid : ?part:string -> ?value:int -> unit -> entity_ref

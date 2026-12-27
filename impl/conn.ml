@@ -170,6 +170,7 @@ let transact (context : transact_context) ?(tx_meta = []) conn tx_data =
    its tx-data through the storage tail, and notify listeners with that
    exact report rather than a re-transaction. *)
 let apply_report (context : transact_context) conn (report : tx_report) =
+  if report.db_before != conn.db then invalid_arg "stale transaction report";
   let db_after =
     match conn.storage with
     | None -> report.db_after
