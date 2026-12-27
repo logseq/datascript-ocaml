@@ -138,6 +138,7 @@
  (name test_sqlite_package)
  (modules test_sqlite_package)
  (libraries
+  unix
   datascript-ocaml-native
   datascript-ocaml-native.sqlite
   sqlite3

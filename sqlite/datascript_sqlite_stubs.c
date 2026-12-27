@@ -5,6 +5,12 @@
 #include <caml/mlvalues.h>
 
 #include <sqlite3.h>
+#include <stdint.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/stat.h>
+#endif
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -89,6 +95,50 @@ CAMLprim value datascript_sqlite_initialize(value handle)
   CAMLparam1(handle);
   ensure_schema(connection(handle));
   CAMLreturn(Val_unit);
+}
+
+/* Capture identity at open. A symlink or a hard link can name the same
+   file, and a pathname can later be reused for a different database. */
+CAMLprim value datascript_sqlite_file_id(value handle, value raw_path)
+{
+  CAMLparam2(handle, raw_path);
+  sqlite3 *db = connection(handle);
+  const char *path = sqlite3_db_filename(db, "main");
+  if (!path || !*path) CAMLreturn(Val_none); /* anonymous or temporary */
+  char key[80];
+#ifdef _WIN32
+  HANDLE file = INVALID_HANDLE_VALUE;
+  BY_HANDLE_FILE_INFORMATION info;
+  if (sqlite3_file_control(db, "main", SQLITE_FCNTL_WIN32_GET_HANDLE, &file) != SQLITE_OK ||
+      !GetFileInformationByHandle(file, &info))
+    caml_failwith("SQLite file identity unavailable at open");
+  snprintf(key, sizeof(key), "sqlite:%lu:%lu:%lu",
+           info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow);
+#else
+  struct stat st;
+  if (stat(path, &st) != 0) caml_failwith("SQLite file identity unavailable at open");
+  int moved = 0;
+  int rc = sqlite3_file_control(db, "main", SQLITE_FCNTL_HAS_MOVED, &moved);
+  if (rc == SQLITE_NOTFOUND) {
+    /* The VFS cannot verify the open file. Before any schema operation,
+       reopen the existing file between two identity checks. This also
+       covers a file just created by the initial open. */
+    release_handle(handle);
+    db = NULL;
+    rc = sqlite3_open_v2(String_val(raw_path), &db, SQLITE_OPEN_READWRITE, NULL);
+    Db_val(handle) = db;
+    if (rc != SQLITE_OK) fail_sqlite(db, "reopen database");
+    path = sqlite3_db_filename(db, "main");
+    struct stat after;
+    if (!path || stat(path, &after) != 0 ||
+        after.st_dev != st.st_dev || after.st_ino != st.st_ino)
+      caml_failwith("SQLite file moved during open");
+  } else if (rc != SQLITE_OK || moved) {
+    caml_failwith("SQLite file identity unavailable at open");
+  }
+  snprintf(key, sizeof(key), "sqlite:%ju:%ju", (uintmax_t)st.st_dev, (uintmax_t)st.st_ino);
+#endif
+  CAMLreturn(make_some(caml_copy_string(key)));
 }
 
 CAMLprim value datascript_sqlite_close(value handle)

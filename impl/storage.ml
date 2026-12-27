@@ -668,7 +668,10 @@ let settings (db : db) =
   ; "storage", Bool (Option.is_some db.storage_ref)
   ]
 
+let set_gc_identity = Platform.set_gc_identity
+
 let sweep storage =
+  let identity = Platform.gc_identity storage in
   let live = Hashtbl.create 257 in
   (match storage.storage_restore root_address with
    | Some (Storage_root root) -> mark_indexes live storage (index_roots root)
@@ -676,7 +679,9 @@ let sweep storage =
    | Some _ -> invalid_arg "storage root does not contain root metadata");
   visit_snapshots (fun snapshot ->
     (* batch_node_writes preserves this callback across all wrappers. *)
-    if snapshot.snapshot_storage.storage_list_addresses == storage.storage_list_addresses then
+    let source = snapshot.snapshot_storage in
+    if source.storage_list_addresses == storage.storage_list_addresses
+       || (Option.is_some identity && Platform.gc_identity source = identity) then
       mark_indexes live storage snapshot.snapshot_roots);
   storage.storage_list_addresses ()
   |> List.filter (fun address -> not (Hashtbl.mem live address))

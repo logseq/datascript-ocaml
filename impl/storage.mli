@@ -27,6 +27,7 @@ val storage_addresses : storage -> storage_address list
 val storage : db -> storage option
 val addresses : db list -> storage_address list
 val settings : db -> (attr * value) list
+val set_gc_identity : storage -> string option -> unit
 val collect_garbage : storage -> unit
 
 val register_writer :
