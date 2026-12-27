@@ -97,17 +97,30 @@ let register_projection storage project =
    connection publication may advance its private writer, never an
    explicit store through that handle or a second connection using it. *)
 type writer = unit ref
+type publication = Preparing of writer | Committing
 let current_writer, set_writer = Platform.thread_local ()
 
-let publishing writer use =
+let with_publication scope use =
   let previous = current_writer () in
-  set_writer writer;
+  set_writer (Some scope);
   (* Fun.protect relies on backtrace primitives unavailable in Melange. *)
   match use () with
   | result -> set_writer previous; result
   | exception exn -> set_writer previous; raise exn
 
-let with_writer storage use =
+(* Raw tail delegation may reuse the lock. A nested transaction would
+   validate against the outer writer's old base and then be overwritten. *)
+let check_writer writer =
+  if Option.is_some writer && Option.is_some (current_writer ()) then
+    invalid_arg "reentrant storage write"
+
+let publishing writer use =
+  check_writer writer;
+  match writer with
+  | None -> use ()
+  | Some key -> with_publication (Preparing key) use
+
+let with_writer ?(restore = false) storage use =
   let make = Option.value (Platform.new_writer storage) ~default:(local_writer storage) in
   let writer = make () in
   let key = ref () in
@@ -117,12 +130,13 @@ let with_writer storage use =
   in
   let storage_store rows =
     match current_writer () with
-    | Some active when active == key -> publishing None (fun () -> writer.storage_store rows)
+    | Some (Preparing active) when active == key ->
+      with_publication Committing (fun () -> writer.storage_store rows)
     | _ -> storage.storage_store rows
   in
   let bound = { storage with storage_restore; storage_store } in
   Platform.register_writer bound make;
-  match publishing (Some key) (fun () -> use key bound) with
+  match publishing (if restore then None else Some key) (fun () -> use key bound) with
   | result -> binding := false; result
   | exception exn -> binding := false; raise exn
 

@@ -99,6 +99,7 @@ let from_datoms (context : creation_context) ?schema ?storage datoms =
   from_db context (context.init_db ?schema ?storage datoms)
 
 let with_writer writer conn = { conn with writer = Some writer }
+let check_writer conn = Storage.check_writer conn.writer
 let publishing conn use = Storage.publishing conn.writer use
 
 let db conn = conn.db

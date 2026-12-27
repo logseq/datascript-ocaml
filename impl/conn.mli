@@ -62,4 +62,5 @@ val reset : reset_context -> ?tx_meta:tx_meta -> t -> db -> db
 val apply_report : transact_context -> t -> tx_report -> tx_report
 
 val with_writer : Storage.writer -> t -> t
+val check_writer : t -> unit
 val publishing : t -> (unit -> 'a) -> 'a

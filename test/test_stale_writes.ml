@@ -98,7 +98,38 @@ let check_delegated_tail () =
   if !writes <> 2 || List.length (Storage.restore_tail_groups disk) <> 2 then
     failwith "delegated writes must publish only the current writer's tail"
 
+let check_reentrant_write ~same =
+  let disk = memory_storage () in
+  let before_store = ref ignore in
+  let storage_store entries =
+    let nested = !before_store in
+    before_store := ignore;
+    nested ();
+    disk.storage_store entries
+  in
+  let backend = { disk with storage_store } in
+  let outer = create_conn ~storage:backend () in
+  let inner = if same then outer else Option.get (restore_conn backend) in
+  let rejected = ref false in
+  before_store := (fun () ->
+    (* A read-only reopen and an unbacked transaction need no writer. *)
+    ignore (Option.get (restore_conn backend));
+    ignore (transact_conn (create_conn ()) [add 2]);
+    match transact_conn inner [add 2] with
+    | _ -> ()
+    | exception Invalid_argument message when message = "reentrant storage write" ->
+      rejected := true);
+  ignore (transact_conn outer [add 1]);
+  if not !rejected then failwith "nested transaction committed during a storage write";
+  if find_datom (db inner) Eavt ~e:2 () <> None then failwith "nested transaction changed live state";
+  ignore (transact_conn outer [add 3]);
+  let persisted = Option.get (restore disk) in
+  let ids = datoms persisted Eavt () |> Seq.map (fun d -> d.e) |> List.of_seq in
+  if ids <> [1; 3] then failwith "nested transaction changed the outer tail"
+
 let () =
+  check_reentrant_write ~same:false;
+  check_reentrant_write ~same:true;
   check_delegated_tail ();
   check_post_write_failure ();
   check_explicit_write (memory_storage ());

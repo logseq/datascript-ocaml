@@ -37,5 +37,6 @@ val register_writer :
   unit
 val register_projection : storage -> (storage_payload -> storage_payload) -> unit
 type writer
+val check_writer : writer option -> unit
 val publishing : writer option -> (unit -> 'a) -> 'a
-val with_writer : storage -> (writer -> storage -> 'a) -> 'a
+val with_writer : ?restore:bool -> storage -> (writer -> storage -> 'a) -> 'a

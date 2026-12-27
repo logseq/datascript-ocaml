@@ -174,6 +174,7 @@ let schema db = db.schema
 let with_schema db schema = refresh_db_indexes (refresh_db_identity { db with schema = validate_schema schema })
 
 let reset_schema conn schema =
+  Conn.check_writer conn;
   let context : Conn.schema_context = { store = publish_snapshot conn; with_schema } in
   Conn.reset_schema context conn schema
 
@@ -873,7 +874,7 @@ let restore storage =
 
 let restore_conn storage =
   let context : Conn.restore_context = { restore; restore_tail_groups } in
-  Storage.with_writer storage (fun writer bound ->
+  Storage.with_writer ~restore:true storage (fun writer bound ->
     Option.map (Conn.with_writer writer) (Conn.restore context bound))
 
 let tx_meta_skips_store tx_meta =
@@ -917,6 +918,7 @@ let transact ?(tx_meta = []) db tx_ops =
 let with_tx ?tx_meta db tx_ops = transact_report ?tx_meta db tx_ops
 
 let transact_conn ?(tx_meta = []) conn tx_data =
+  Conn.check_writer conn;
   let context : Conn.transact_context =
     { store = publish_snapshot conn
     ; store_tail = publish_tail conn
@@ -928,6 +930,7 @@ let transact_conn ?(tx_meta = []) conn tx_data =
   Conn.transact context ~tx_meta conn tx_data
 
 let apply_report (conn : conn) (report : tx_report) : tx_report =
+  Conn.check_writer conn;
   let context : Conn.transact_context =
     { store = publish_snapshot conn
     ; store_tail = publish_tail conn
@@ -981,6 +984,7 @@ let squuid = Db_impl.squuid
 let squuid_time_millis = Db_impl.squuid_time_millis
 
 let reset_conn ?(tx_meta = []) conn db =
+  Conn.check_writer conn;
   let context : Conn.reset_context =
     { store = publish_snapshot conn; datoms = (fun db -> datoms_list db Eavt ()) }
   in
