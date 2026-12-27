@@ -505,7 +505,7 @@ let compare_eavt_datom = Util.compare_datom Eavt
 let sorted_retractions tx datoms =
   datoms |> List.sort compare_eavt_datom |> List.map (retraction_datom tx)
 
-let add_active_datom_with_report_db ?(use_tx_memo = true) ?(allow_tuple = false) ?(validate_value = true) schema_db tx db d =
+let add_active_datom_with_report_db ?(allow_tuple = false) ?(validate_value = true) schema_db tx db d =
   let d = { d with v = normalize_value d.v } in
   if is_tuple_attr schema_db d.a && not allow_tuple then
     if tuple_direct_write_matches_sources_db schema_db db d then db, []
@@ -524,7 +524,7 @@ let add_active_datom_with_report_db ?(use_tx_memo = true) ?(allow_tuple = false)
        already carry index datoms from earlier transactions, so they are
        never memo-fresh. *)
     let tx_fresh_bucket =
-      if use_tx_memo && transact_tx_memo.active && d.e > transact_tx_memo.base_max_eid
+      if transact_tx_memo.active && d.e > transact_tx_memo.base_max_eid
          && d.e <= Db_impl.max_allocatable_entity_id
       then
         Some
@@ -556,10 +556,7 @@ let add_active_datom_with_report_db ?(use_tx_memo = true) ?(allow_tuple = false)
       (* Index decisions use schema_db (the current schema, which may have been
          updated by schema datoms earlier in this transaction); the working db
          is also synced so subsequent datoms see the same schema. *)
-      let refresh =
-        if use_tx_memo then refresh_db_indexes_with_tx_data else Db_impl.refresh_indexes_with_tx_data
-      in
-      refresh { db with schema = schema_db.schema } tx_data, tx_data
+      refresh_db_indexes_with_tx_data { db with schema = schema_db.schema } tx_data, tx_data
   end
 
 let retract_active_datom_with_report_db tx db e a value =
@@ -795,7 +792,7 @@ let transact_apply_context : Transact_impl.apply_context =
   ; compare_and_set_failure_message = compare_and_set_failure_message_db
   ; datom
   ; normalize_datom_for_schema
-  ; add_active_datom_with_report = add_active_datom_with_report_db ~use_tx_memo:true
+  ; add_active_datom_with_report = add_active_datom_with_report_db
   ; validate_explicit_upsert_target = validate_explicit_upsert_target_db
   ; entity_unique_identity = entity_unique_identity_db
   ; existing_unique_entity =
@@ -829,42 +826,21 @@ let db_with tx_ops db =
   let db_after, _, _ = apply_tx tx_ops db in
   db_after
 
+(* Replay committed datoms through the transaction path. Each change sees
+   earlier releases, claims and schema updates, and a conflict rolls back
+   the whole group. Decode stored values using the schema at that step. *)
+let tail_apply_context =
+  { transact_apply_context with
+    normalize_datom_for_schema = Storage.normalize_stored_datom
+    (* The tail already contains derived tuple changes and component
+       retractions. Apply them directly without generating them again. *)
+  ; retract_user_attr_with_report = (fun _ -> retract_active_datom_with_report_db)
+  }
+
 let apply_tail_group db group =
-  (* upstream replays each committed tx through the transact path, so schema
-     datoms carried by the tail update db.schema for later groups; refresh it
-     before inserting so unique/cardinality checks and ref value tags see
-     the attrs this and earlier groups installed *)
-  let db =
-    match schema_datoms_for_tx db group with
-    | [] -> db
-    | schema_datoms ->
-      { db with
-        schema =
-          schema_from_transaction_datoms ~strict:false ~validate:false
-            db.schema schema_datoms
-      }
-  in
-  (* A retraction or cardinality-one replacement can free a unique value
-     for a later addition in the same group. Use the evolving indexes so
-     a second claimant also sees the first. Storage.db_with_tail discards
-     the whole group if any step conflicts. Replay can run inside Call,
-     so neither reads nor writes may use the enclosing transaction memo. *)
-  List.fold_left
-    (fun db stored ->
-      let d = Storage.normalize_stored_datom db.schema stored in
-      let db =
-        if d.added then
-          fst
-            (add_active_datom_with_report_db ~use_tx_memo:false ~allow_tuple:true
-               ~validate_value:false db d.tx db d)
-        else
-          Db_impl.refresh_indexes_with_tx_data db [ d ]
-      in
-      let max_eid =
-        if d.e <= max_allocatable_entity_id then max db.max_eid d.e else db.max_eid
-      in
-      { db with max_eid = max_eid_in_value max_eid d.v })
-    db group
+  let ops = List.map (fun d -> Raw_datom d) group in
+  let after, _, _ = Transact_impl.apply_tx tail_apply_context ops db in
+  after
 
 let storage_tail_context : Storage.tail_context =
   { apply_group = apply_tail_group }

@@ -586,6 +586,24 @@ let test_storage__test_nested_tail_replay () =
   assert_equal_triples "replay leaves the outer transaction memo untouched"
     [ 2, "email", String "b" ] (datoms outer Eavt ~e:2 ())
 
+let test_storage__test_tail_schema_order () =
+  let initial = empty_db ~schema:[ "email", indexed ] () in
+  let tx =
+    [ Add (Entity_id 1, "email", String "a")
+    ; Add (Entity_id 2, "email", String "a")
+    ; Retract (Entity_id 1, "email", Some (String "a"))
+    ; Add (Entity_id 10, "db/ident", Keyword "email")
+    ; Add (Entity_id 10, "db/unique", Keyword "db.unique/value")
+    ]
+  in
+  let report = with_tx initial tx in
+  let replayed = db_with_tail initial [ report.tx_data ] in
+  assert_equal_triples "live transaction transfers ownership before installing uniqueness"
+    [ 2, "email", String "a" ] (datoms report.db_after Avet ~a:"email" ());
+  if datoms replayed Eavt () <> datoms report.db_after Eavt ()
+     || schema replayed <> schema report.db_after then
+    failwith "a later schema assertion must not reject earlier tail changes"
+
 module PSet = Persistent_sorted_set
 
 let count_fixture () =
@@ -738,3 +756,4 @@ let () =
   test_storage__test_db_with_tail ();
   test_storage__test_tail_unique_ownership ();
   test_storage__test_nested_tail_replay ();
+  test_storage__test_tail_schema_order ();
