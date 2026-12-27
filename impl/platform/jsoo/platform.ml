@@ -62,3 +62,6 @@ let weak_snapshot snapshot =
 let collect_snapshots () = ()
 
 let with_storage_lock f = f ()
+
+let register_writer _ _ = ()
+let new_writer _ = None

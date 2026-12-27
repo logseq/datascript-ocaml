@@ -144,15 +144,71 @@ static _Noreturn void fail_batch(sqlite3 *db, sqlite3_stmt *stmt, const char *op
   caml_failwith(message);
 }
 
-CAMLprim value datascript_sqlite_store(value raw_path, value raw_entries)
+/* A single SELECT keeps root and tail on the same SQLite snapshot. */
+static int read_head(sqlite3 *db, sqlite3_stmt **stmt)
 {
-  CAMLparam2(raw_path, raw_entries);
+  const char *sql =
+    "select (select payload from kvs where address = '0'),"
+    "       (select payload from kvs where address = '1');";
+  return sqlite3_prepare_v2(db, sql, -1, stmt, NULL) == SQLITE_OK &&
+         sqlite3_step(*stmt) == SQLITE_ROW;
+}
+
+CAMLprim value datascript_sqlite_head(value raw_path)
+{
+  CAMLparam1(raw_path);
+  CAMLlocal2(head, payload);
+  sqlite3 *db = open_db(raw_path);
+  sqlite3_stmt *stmt = NULL;
+  if (!read_head(db, &stmt)) {
+    sqlite3_finalize(stmt);
+    fail_sqlite(db, "read storage head");
+  }
+  head = caml_alloc_tuple(2);
+  for (int i = 0; i < 2; ++i) {
+    payload = Val_none;
+    if (sqlite3_column_type(stmt, i) != SQLITE_NULL) {
+      const unsigned char *text = sqlite3_column_text(stmt, i);
+      payload = caml_alloc_initialized_string(sqlite3_column_bytes(stmt, i), (const char *)text);
+      payload = make_some(payload);
+    }
+    Store_field(head, i, payload);
+  }
+  sqlite3_finalize(stmt);
+  CAMLreturn(head);
+}
+
+static bool column_matches(sqlite3_stmt *stmt, int column, value expected)
+{
+  if (sqlite3_column_type(stmt, column) == SQLITE_NULL) return expected == Val_none;
+  if (expected == Val_none) return false;
+  value payload = Field(expected, 0);
+  const unsigned char *text = sqlite3_column_text(stmt, column);
+  size_t size = sqlite3_column_bytes(stmt, column);
+  return text && size == caml_string_length(payload) && !memcmp(text, String_val(payload), size);
+}
+
+CAMLprim value datascript_sqlite_store(value raw_path, value raw_entries, value expected)
+{
+  CAMLparam3(raw_path, raw_entries, expected);
   sqlite3 *db = open_db(raw_path);
   sqlite3_stmt *stmt = NULL;
   const char *sql = "replace into kvs (address, payload) values (?, ?);";
 
   ensure_schema(db);
   exec_sql(db, "begin immediate transaction;");
+  if (expected != Val_none) {
+    if (!read_head(db, &stmt)) goto failed;
+    value head = Field(expected, 0);
+    bool matches = column_matches(stmt, 0, Field(head, 0)) &&
+                   column_matches(stmt, 1, Field(head, 1));
+    sqlite3_finalize(stmt);
+    stmt = NULL;
+    if (!matches) {
+      exec_sql(db, "rollback;");
+      caml_invalid_argument("stale storage snapshot");
+    }
+  }
   if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) goto failed;
   for (value cursor = raw_entries; cursor != Val_emptylist; cursor = Field(cursor, 1)) {
     value pair = Field(cursor, 0);

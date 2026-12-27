@@ -133,17 +133,17 @@ let conn_creation_context : Conn.creation_context =
 
 let create_conn ?schema ?storage () =
   Conn.create conn_creation_context ?schema
-    ?storage:(Option.map Storage.batch_node_writes storage) ()
+    ?storage:(Option.map Storage.connection_storage storage) ()
 
 let conn_from_db db =
   Conn.from_db conn_creation_context
     { db with
-        storage_ref = Option.map Storage.batch_node_writes db.storage_ref
+        storage_ref = Option.map (fun s -> Storage.batch_node_writes (Storage.connection_storage s)) db.storage_ref
     }
 
 let conn_from_datoms ?schema ?storage datoms =
   Conn.from_datoms conn_creation_context ?schema
-    ?storage:(Option.map Storage.batch_node_writes storage) datoms
+    ?storage:(Option.map Storage.connection_storage storage) datoms
 
 let conn_db = Conn.db
 
@@ -867,7 +867,7 @@ let restore storage =
 
 let restore_conn storage =
   let context : Conn.restore_context = { restore; restore_tail_groups } in
-  Conn.restore context storage
+  Storage.with_writer storage (Conn.restore context)
 
 let tx_meta_skips_store tx_meta =
   List.exists

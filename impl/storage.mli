@@ -28,3 +28,12 @@ val storage : db -> storage option
 val addresses : db list -> storage_address list
 val settings : db -> (attr * value) list
 val collect_garbage : storage -> unit
+
+val register_writer :
+  storage ->
+  read:(unit -> 'a option * 'a option) ->
+  decode:('a -> storage_payload) ->
+  commit:(('a option * 'a option) option -> (storage_address * storage_payload) list -> 'a option * 'a option) ->
+  unit
+val connection_storage : storage -> storage
+val with_writer : storage -> (storage -> 'a) -> 'a

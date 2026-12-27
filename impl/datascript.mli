@@ -257,6 +257,18 @@ module Storage : sig
   val tail_address : storage_address
   val memory_storage : unit -> storage
   val file_storage : string -> storage
+
+  (** Register native atomic writes for connections using this backend.
+      [read] returns raw root and tail from one snapshot. [commit] must
+      reject a different pair atomically before replacing any rows,
+      then return the new pair after committing.
+      [None] as the expected pair means explicit initialization. *)
+  val register_writer :
+    storage ->
+    read:(unit -> 'a option * 'a option) ->
+    decode:('a -> storage_payload) ->
+    commit:(('a option * 'a option) option -> (storage_address * storage_payload) list -> 'a option * 'a option) ->
+    unit
   val store : ?storage:storage -> db -> db
   val store_tail : storage -> datom list list -> unit
   val tail_compaction_threshold : db -> int

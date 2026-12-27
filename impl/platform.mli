@@ -55,3 +55,8 @@ val collect_snapshots : unit -> unit
 
 (** Serialize publication and acquisition of snapshot roots with GC. *)
 val with_storage_lock : (unit -> 'a) -> 'a
+
+(** Native adapters can provide a writer with an atomic compare-and-store.
+    Otherwise connections use the in-process check. *)
+val register_writer : storage -> (unit -> storage) -> unit
+val new_writer : storage -> (unit -> storage) option

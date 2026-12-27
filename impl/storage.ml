@@ -49,6 +49,55 @@ let memory_storage () =
 
 let file_storage = Platform.file_storage
 
+(* A connection retains the root and tail as the backend actually wrote
+   them. Only a successful publication advances either part of the base. *)
+let make_writer storage ~read ~decode ~commit () =
+  let expected = ref None in
+  let storage_restore address =
+    if address <> root_address && address <> tail_address then storage.storage_restore address
+    else begin
+      if !expected = None then expected := Some (read ());
+      let root, tail = Option.get !expected in
+      Option.map decode (if address = root_address then root else tail)
+    end
+  in
+  let storage_store entries =
+    expected := Some (commit !expected entries)
+  in
+  { storage with storage_restore; storage_store }
+
+let register_writer storage ~read ~decode ~commit =
+  Platform.register_writer storage (make_writer storage ~read ~decode ~commit)
+
+(* store and store_tail serialize this check with other local writers. *)
+let local_writer storage =
+  let read () = storage.storage_restore root_address, storage.storage_restore tail_address in
+  let commit expected entries =
+    (match expected with
+     | Some head when compare head (read ()) <> 0 -> invalid_arg "stale storage snapshot"
+     | _ -> ());
+    storage.storage_store entries;
+    (* Third-party adapters can canonicalize keys and values on disk. *)
+    read ()
+  in
+  make_writer storage ~read ~decode:Fun.id ~commit
+
+(* Each connection needs its own persisted base even when restoring
+   through a storage handle returned by another connection. Only restore
+   itself needs pinned reads; later explicit storage reads see the disk. *)
+let with_writer storage use =
+  let make = Option.value (Platform.new_writer storage) ~default:(local_writer storage) in
+  let writer = make () in
+  let binding = ref true in
+  let storage_restore address =
+    (if !binding then writer else storage).storage_restore address
+  in
+  let bound = { writer with storage_restore } in
+  Platform.register_writer bound make;
+  Fun.protect ~finally:(fun () -> binding := false) (fun () -> use bound)
+
+let connection_storage storage = with_writer storage Fun.id
+
 let buffered_node_storage pending_entries =
   { PSet.store_node =
       (fun ?address:_ node ->
@@ -293,7 +342,7 @@ let store_index node_storage index index_set =
    the outer flush call. *)
 let batch_node_writes (storage : storage) : storage =
   let pending = ref [] in
-  { storage with
+  let batched = { storage with
       storage_store =
         (fun entries ->
           let nodes, rest =
@@ -325,7 +374,9 @@ let batch_node_writes (storage : storage) : storage =
             (fun (addr, _) -> not (List.mem addr addresses))
             !pending;
         storage.storage_delete addresses)
-  }
+  } in
+  Option.iter (Platform.register_writer batched) (Platform.new_writer storage);
+  batched
 
 let store_to_storage db storage =
   let pending_entries = ref [] in
@@ -391,7 +442,7 @@ let store ?storage db =
     { (store_to_storage db storage) with storage_ref = Some storage })
 
 let store_tail storage tail =
-  storage.storage_store [ tail_address, Storage_tail tail ]
+  Platform.with_storage_lock (fun () -> storage.storage_store [ tail_address, Storage_tail tail ])
 
 (* cljs store-after-transact! compacts the tail once its datom count
    exceeds (:branching-factor (set/settings (:eavt db))) — read the

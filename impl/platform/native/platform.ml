@@ -240,3 +240,21 @@ let collect_snapshots = Gc.full_major
 
 let storage_lock = Mutex.create ()
 let with_storage_lock f = Mutex.protect storage_lock f
+
+(* Keep the public storage record usable by custom backends. A factory
+   belongs to the exact adapter that registered it, never to a wrapper
+   overriding its write function. It must not keep a closed session alive. *)
+module Writers = Ephemeron.K1.Make (struct
+  type t = storage
+  let equal a b = a == b
+  let hash _ = 0
+end)
+
+let writer_lock = Mutex.create ()
+let writers = Writers.create 8
+let register_writer storage make =
+  Mutex.protect writer_lock (fun () ->
+    Writers.clean writers;
+    Writers.replace writers storage make)
+
+let new_writer storage = Mutex.protect writer_lock (fun () -> Writers.find_opt writers storage)
