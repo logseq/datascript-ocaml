@@ -133,6 +133,16 @@ let test_storage__test_file_storage () =
     ~finally:(fun () -> remove_dir_if_exists dir)
     (fun () ->
       let storage = file_storage dir in
+      storage.storage_store [ "", Storage_tail []; "a", Storage_tail [] ];
+      let reopened = file_storage dir in
+      if reopened.storage_restore "" <> Some (Storage_tail []) then
+        failwith "empty address did not survive reopen";
+      if storage_addresses reopened <> [ ""; "a" ] then
+        failwith "file_storage omitted a readable address";
+      reopened.storage_delete [ "" ];
+      if storage_addresses reopened <> [ "a" ] || reopened.storage_restore "" <> None then
+        failwith "deleting an empty address changed its neighbor";
+      reopened.storage_delete [ "a" ];
       let db = small_db () in
       ignore (store ~storage db);
       store_tail storage [ [ datom ~tx:(tx0 + 2) ~e:1 ~a:"name" ~v:(String "Alex") () ] ];
