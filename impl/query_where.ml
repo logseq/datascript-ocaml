@@ -230,40 +230,29 @@ end) = struct
     | Result_attr attr | Result_value (Keyword attr | String attr | Symbol attr) -> Some attr
     | _ -> None
 
+  (* A scalar input can supply the same transaction id as a parsed integer
+     literal. Match both against the entity-valued transaction column. *)
+  let transaction_term = function
+    | QValue (Int64 tx) as term ->
+      (match Util.int64_to_int tx with Some id -> QEntity id | None -> term)
+    | term -> term
+
   let relation_rows_of_pattern_datoms (source_context : Query.source_context) source_db attrs terms datoms =
+    (* A direct row skips matching. The index may return a superset for a
+       transaction constraint and never filters on the operation. *)
     let can_direct =
       direct_pattern_terms terms
       &&
       match terms with
-      | [ _; QAttr attr; _ ] | [ _; QAttr attr; _; _ ] ->
+      | [ _; QAttr attr; _ ] | [ _; QAttr attr; _; (QVar _ | QWildcard) ] ->
         not (query_evaluator_context.is_reverse_ref attr)
-      | [ _; _; _; _; _ ] -> false
+      | [ _; QVar _; (QVar _ | QWildcard) ]
+      | [ _; QVar _; (QVar _ | QWildcard); (QVar _ | QWildcard) ]
+      | [ _; QVar _; (QVar _ | QWildcard); (QVar _ | QWildcard); (QVar _ | QWildcard) ] -> true
       | _ -> false
     in
-    let can_direct_dynamic_attr =
-      direct_pattern_terms terms
-      &&
-      match terms with
-      | [ _; QVar _; (QVar _ | QWildcard) ] -> true
-      | [ _; QVar _; (QVar _ | QWildcard); _ ] -> true
-      | [ _; QVar _; (QVar _ | QWildcard); _; _ ] -> true
-      | _ -> false
-    in
-    if can_direct || can_direct_dynamic_attr then
-      match terms with
-      | [ e_term; a_term; v_term ] ->
-        datoms
-        |> Seq.map (direct_pattern_row attrs [ e_term; a_term; v_term ])
-        |> List.of_seq
-      | [ e_term; a_term; v_term; tx_term ] ->
-        datoms
-        |> Seq.map (direct_pattern_row attrs [ e_term; a_term; v_term; tx_term ])
-        |> List.of_seq
-      | [ e_term; a_term; v_term; tx_term; op_term ] ->
-        datoms
-        |> Seq.map (direct_pattern_row attrs [ e_term; a_term; v_term; tx_term; op_term ])
-        |> List.of_seq
-      | _ -> invalid_arg "database source patterns expect 3, 4, or 5 terms"
+    if can_direct then
+      datoms |> Seq.map (direct_pattern_row attrs terms) |> List.of_seq
     else
       match terms with
       | [ e_term; a_term; v_term ] ->
@@ -276,7 +265,7 @@ end) = struct
         datoms
         |> Seq.filter_map (fun datom ->
           let* binding =
-            source_context.match_data_pattern_tx source_db [] e_term a_term v_term tx_term datom
+            source_context.match_data_pattern_tx source_db [] e_term a_term v_term (transaction_term tx_term) datom
           in
           binding_row attrs binding)
         |> List.of_seq
@@ -284,7 +273,7 @@ end) = struct
         datoms
         |> Seq.filter_map (fun datom ->
           let* binding =
-            source_context.match_data_pattern_tx_op source_db [] e_term a_term v_term tx_term op_term datom
+            source_context.match_data_pattern_tx_op source_db [] e_term a_term v_term (transaction_term tx_term) op_term datom
           in
           binding_row attrs binding)
         |> List.of_seq

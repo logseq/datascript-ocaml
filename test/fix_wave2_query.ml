@@ -158,6 +158,36 @@ let test_repeated_var_in_pattern_binds_last_position_only () =
   assert_rows "transaction is the last occurrence" [ [ int_result tx0 ] ]
     (q_string db "[:find ?t :where [(ground 536870912) ?t] [?t :friend _ ?t]]")
 
+let test_transaction_and_operation_constraints () =
+  let db = init_db ~schema:[ "edge", ref_attr ] [ datom ~e:4 ~a:"edge" ~v:(Ref 4) () ] in
+  let query pattern = q_string db ("[:find ?e :where " ^ pattern ^ "]") in
+  let tx = string_of_int tx0 in
+  assert_rows "wrong literal transaction" [] (query "[?e :edge _ 42]");
+  assert_rows "correct literal transaction" [ [ Result_entity 4 ] ] (query ("[?e :edge _ " ^ tx ^ "]"));
+  assert_rows "transaction outside the native integer range" [] (query "[?e :edge _ 9223372036854775807]");
+  assert_rows "unresolved keyword in transaction position" [] (query "[?e :edge _ :missing]");
+  assert_rows "entity and attribute index probe with wrong transaction" []
+    (q_string db "[:find ?v :where [4 :edge ?v 42]]");
+  List.iter
+    (fun input ->
+       List.iter
+         (fun pattern ->
+            assert_rows ("bound transaction in " ^ pattern) []
+              (q_string ~inputs:[ Arg_scalar input ] db ("[:find ?x :in $ ?x :where " ^ pattern ^ "]")))
+         [ "[?x :edge ?x ?x]"; "[_ :edge _ ?x]"; "[$ ?x :edge ?x ?x]" ])
+    [ Result_entity 4; int_result 4 ];
+  List.iter
+    (fun input ->
+       assert_rows "a bound transaction keeps its input type" [ [ input ] ]
+         (q_string ~inputs:[ Arg_scalar input ] db "[:find ?x :in $ ?x :where [?x :edge ?x ?x]]"))
+    [ Result_entity tx0; int_result tx0 ];
+  assert_rows "rule result in transaction position" []
+    (q_string db "[:find ?x :where (r ?x ?x) [?x :edge ?x ?x] :rules [(r ?a ?b) [?a :edge ?b]]]");
+  assert_rows "operation must match when the attribute is unbound" []
+    (q_string db "[:find ?a :where [4 ?a _ _ :db/retract]]");
+  assert_rows "the asserted operation still matches" [ [ Result_attr "edge" ] ]
+    (q_string db "[:find ?a :where [4 ?a _ _ :db/add]]")
+
 let test_reverse_pull_uses_reverse_key () =
   let db =
     empty_db ~schema:[ "friend", ref_attr ] ()
@@ -195,5 +225,6 @@ let () =
   test_aggregate_projection_set_semantics ();
   test_grouped_aggregate_projection_set_semantics ();
   test_repeated_var_in_pattern_binds_last_position_only ();
+  test_transaction_and_operation_constraints ();
   test_reverse_pull_uses_reverse_key ();
   print_endline "fix_wave2_query ok"
