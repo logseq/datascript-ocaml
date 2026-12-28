@@ -6,6 +6,45 @@ let assert_rows label expected actual =
   let norm rows = List.sort compare rows in
   if norm expected <> norm actual then failf "%s" label
 
+let test_implicit_tx_projects_distinct_facts () =
+  let n = datom ~e:1 ~a:"n" ~v:(Int64 7L) () in
+  let db =
+    init_db
+      [ n; { n with tx = n.tx + 1 }
+      ; datom ~e:1 ~a:"tag" ~v:(String "red") ()
+      ; datom ~e:2 ~a:"n" ~v:(Int64 7L) ()
+      ]
+  in
+  let check query expected =
+    let check_rows name = assert_rows (name ^ " " ^ query) expected in
+    check_rows "q_string" (q_string db query);
+    check_rows "q_sources_string" (q_sources_string db [] query);
+    check_rows "q" (q db (parse_query_string query));
+    match q_return_string db query with
+    | Query_relation rows -> check_rows "q_return_string" rows
+    | _ -> failf "expected a relation for %s" query
+  in
+  let one = Result_entity 1 and two = Result_entity 2 in
+  let value = Result_value n.v in
+  check "[:find ?e ?n :where [?e :n ?n]]" [[one; value]; [two; value]];
+  check "[:find ?n ?e :where [?e :n ?n]]" [[value; one]; [value; two]];
+  check "[:find ?e ?n :where [?e :n ?n] [(> ?n 0)]]" [[one; value]; [two; value]];
+  check "[:find ?e ?n ?tag :where [?e :n ?n] [?e :tag ?tag]]"
+    [[one; value; Result_value (String "red")]];
+  check "[:find ?e ?n ?t :where [?e :n ?n ?t]]"
+    [[one; value; Result_entity n.tx]; [one; value; Result_entity (n.tx + 1)]; [two; value; Result_entity n.tx]];
+  check "[:find ?e ?n :with ?t :where [?e :n ?n ?t]]"
+    [[one; value]; [one; value]; [two; value]]
+
+let test_implicit_tx_keeps_numeric_constructors () =
+  let n = datom ~e:1 ~a:"n" ~v:(Int64 7L) () in
+  let db = init_db [n; { n with tx = n.tx + 1; v = Float 7. }; { n with tx = n.tx + 2 }] in
+  let entity = Result_entity 1 in
+  let expected = [[entity; Result_value (Int64 7L)]; [entity; Result_value (Float 7.)]] in
+  let query = "[:find ?e ?n :where [?e :n ?n]]" in
+  assert_rows "hidden tx keeps both numeric constructors" expected (q_string db query);
+  assert_rows "parsed query keeps both numeric constructors" expected (q db (parse_query_string query))
+
 let rules_of_string s = Parser.parse_rules (Parser.read_edn s)
 
 (* Bug 1: recursive rules should walk the graph in the direction the body says.
@@ -1083,6 +1122,20 @@ let test_not_over_recursive_ref_rule () =
     (q_string ~inputs:[ Arg_rules rules ] db
        "[:find ?b :in $ % :where [?b :block/parent _] (not (has-ref ?b 9))]")
 
+let test_negation_with_scalar_input () =
+  let db = empty_db ~schema:(schema_of_edn_string "{:friend {:db/valueType :db.type/ref}}") ()
+    |> db_with_string "[{:db/id 1 :friend 2 :banned true} {:db/id 3 :friend 2}]" in
+  List.iter (fun clause ->
+    let query = "[:find ?f :in $ ?p :where [?p :friend ?f] " ^ clause ^ "]" in
+    let run p = q_string ~inputs:[Arg_scalar (Result_value (Int64 p))] db query in
+    assert_rows ("exclude banned person " ^ clause) [] (run 1L);
+    assert_rows ("keep allowed person " ^ clause) [[Result_entity 2]] (run 3L))
+    [ "(not [?p :banned ?b])"
+    ; "(not-join [?p] [?p :banned _])"
+    ; "(not-join [?p] [?p :banned ?f])"
+    ; "[(> ?f 0)] (not [?p :banned ?b])"
+    ]
+
 let test_query_timeout () =
   let db = empty_db () in
   let query = "[:find ?x :in ?f :where [(?f) ?x] :timeout 100]" in
@@ -1104,11 +1157,14 @@ let () =
     (fun (name, f) ->
       f ();
       Printf.printf "%s ok\n" name)
-    [ "recursive_rules_direction", test_recursive_rules_direction
+    [ "implicit_tx_projects_distinct_facts", test_implicit_tx_projects_distinct_facts
+    ; "implicit_tx_keeps_numeric_constructors", test_implicit_tx_keeps_numeric_constructors
+    ; "recursive_rules_direction", test_recursive_rules_direction
     ; "rule_branches_positional_binding", test_rule_branches_positional_binding
     ; "recursive_rule_swapped_args", test_recursive_rule_swapped_args
     ; "logseq_parent_rule", test_logseq_parent_rule
     ; "recursive_rule_bound_head_arg", test_recursive_rule_bound_head_arg
+    ; "negation_with_scalar_input", test_negation_with_scalar_input
     ; "in_scalar_result_entity", test_in_scalar_result_entity
     ; "mutually_recursive_rules", test_mutually_recursive_rules
     ; "rule_joined_with_clauses", test_rule_joined_with_clauses

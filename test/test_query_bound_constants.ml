@@ -74,6 +74,16 @@ let source_database () =
                   [scalar 11; Result_entity 1]; [scalar 11; Result_entity 3]];
   expect_bounded reads
 
+let mixed_attribute_values () =
+  let db = init_db ~schema:["friend", {indexed with value_type = Some RefType}; "age", indexed]
+    [datom ~e:1 ~a:"friend" ~v:(Ref 2) ();
+     datom ~e:3 ~a:"age" ~v:(Int64 2L) ();
+     datom ~e:4 ~a:"friend" ~v:(Ref 3) ()] in
+  let attrs = Arg_collection [Result_value (Keyword "age"); Result_value (Keyword "friend")] in
+  q_string ~inputs:[Arg_scalar (scalar 2); attrs] db
+    "[:find ?x :in $ ?v [?a ...] :where [?x ?a ?v]]"
+  |> assert_rows [[Result_entity 1]; [Result_entity 3]]
+
 let transaction_pattern () =
   let db, reads = fixture () in
   let rule_set = rules "[[(named-tx ?scope ?b ?title ?tx ?op) [?b :name ?title ?tx ?op] [(identity ?scope) ?scope]]]" in
@@ -371,6 +381,7 @@ let () =
      "attribute comparison avoids allocations", attribute_comparison_preserves_keyword_order_without_allocation;
      "matching rows", matching_rows; "missing rows", missing_rows;
      "varying bound values", varying_values; "source database", source_database;
+     "mixed reference and numeric attributes", mixed_attribute_values;
      "transaction and operation columns", transaction_pattern;
      "nonindexed values", nonindexed_pattern; "dynamic attributes", dynamic_attribute;
      "indexed keyword aliases use bounded ranges", alias_value_ranges;

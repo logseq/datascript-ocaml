@@ -127,14 +127,16 @@ let notify_listeners conn report =
   |> List.rev
   |> List.iter (fun (_, callback) -> callback report)
 
+let install_snapshot (store : ?storage:storage -> db -> db) conn db =
+  match conn.storage with
+  | None -> conn.db <- db
+  | Some storage ->
+    conn.db <- store ~storage db;
+    conn.storage_tail <- []
+
 let reset_schema (context : schema_context) conn schema =
   let db = context.with_schema conn.db schema in
-  conn.db <- db;
-  (match conn.storage with
-   | None -> ()
-   | Some storage ->
-     conn.db <- context.store ~storage db;
-     conn.storage_tail <- []);
+  install_snapshot context.store conn db;
   db
 
 let restore (context : restore_context) storage =
@@ -143,26 +145,27 @@ let restore (context : restore_context) storage =
   | Some db ->
     Some (make ?storage:db.storage_ref ~storage_tail:(context.restore_tail_groups storage) db)
 
+(* Persist before installing either field. Otherwise a rejected tail can
+   be flushed by the next successful transaction. *)
+let publish (context : transact_context) conn ~skip_store report =
+  (match conn.storage with
+   | Some storage when not skip_store && report.tx_data <> [] ->
+     let tail = report.tx_data :: conn.storage_tail in
+     if context.storage_tail_datom_count tail > context.storage_tail_compaction_threshold report.db_after
+     then install_snapshot context.store conn report.db_after
+     else begin
+       context.store_tail storage (List.rev tail);
+       conn.storage_tail <- tail;
+       conn.db <- report.db_after
+     end
+   | _ -> conn.db <- report.db_after);
+  notify_listeners conn report;
+  report
+
 let transact (context : transact_context) ?(tx_meta = []) conn tx_data =
   let skip_store = tx_meta_skips_store tx_meta in
   let report = context.transact ~tx_meta:(tx_meta_without_store_control tx_meta) conn.db tx_data in
-  conn.db <- report.db_after;
-  if not skip_store then
-    (match conn.storage with
-     | None -> ()
-     | Some storage ->
-       if report.tx_data <> [] then begin
-         let tail = report.tx_data :: conn.storage_tail in
-         if context.storage_tail_datom_count tail > context.storage_tail_compaction_threshold report.db_after then begin
-           conn.db <- context.store ~storage report.db_after;
-           conn.storage_tail <- []
-         end else begin
-           conn.storage_tail <- tail;
-           context.store_tail storage (List.rev conn.storage_tail)
-         end
-       end);
-  notify_listeners conn report;
-  report
+  publish context conn ~skip_store report
 
 (* cljs compare-and-set! + dc/store-after-transact! + dc/run-callbacks:
    install a report computed off-conn (e.g. by a post-process pipeline
@@ -170,28 +173,13 @@ let transact (context : transact_context) ?(tx_meta = []) conn tx_data =
    its tx-data through the storage tail, and notify listeners with that
    exact report rather than a re-transaction. *)
 let apply_report (context : transact_context) conn (report : tx_report) =
+  if report.db_before != conn.db then invalid_arg "stale transaction report";
   let db_after =
     match conn.storage with
     | None -> report.db_after
     | Some _ -> { report.db_after with storage_ref = conn.storage }
   in
-  conn.db <- db_after;
-  (match conn.storage with
-   | None -> ()
-   | Some storage ->
-     if report.tx_data <> [] then begin
-       let tail = report.tx_data :: conn.storage_tail in
-       if context.storage_tail_datom_count tail > context.storage_tail_compaction_threshold db_after then begin
-         conn.db <- context.store ~storage db_after;
-         conn.storage_tail <- []
-       end else begin
-         conn.storage_tail <- tail;
-         context.store_tail storage (List.rev conn.storage_tail)
-       end
-     end);
-  let report = { report with db_after } in
-  notify_listeners conn report;
-  report
+  publish context conn ~skip_store:false { report with db_after }
 
 let reset (context : reset_context) ?(tx_meta = []) conn db =
   let db =
@@ -204,11 +192,6 @@ let reset (context : reset_context) ?(tx_meta = []) conn db =
     @ context.datoms db
   in
   let report = { db_before = conn.db; db_after = db; tx_data; tempids = []; tx_meta } in
-  conn.db <- db;
-  (match conn.storage with
-   | None -> ()
-   | Some storage ->
-     conn.db <- context.store ~storage db;
-     conn.storage_tail <- []);
+  install_snapshot context.store conn db;
   notify_listeners conn report;
   db

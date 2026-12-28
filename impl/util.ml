@@ -62,6 +62,18 @@ let string_of_instant_millis millis =
 let canon_tuple_elements values =
   List.map (fun value -> match value with None -> Some Nil | Some _ -> value) values
 
+(* Converting the integer first can collapse adjacent keys above 2^53.
+   Compare in integer space, then use the float only to break a tie with
+   a fractional value. Preserve Float.compare's ordering of NaN below
+   all numbers and keep out-of-range values away from Int64.of_float. *)
+let compare_int64_float integer number =
+  if Float.is_nan number || number < -0x1p63 then 1
+  else if number >= 0x1p63 then -1
+  else
+    let whole = Int64.of_float number in
+    let order = Int64.compare integer whole in
+    if order <> 0 then order else Float.compare (Int64.to_float whole) number
+
 let rec entity_ref_equal left right =
   match left, right with
   | Entity_id left, Entity_id right -> left = right
@@ -85,12 +97,10 @@ and value_equal left right =
      value as an input Int64 5 or Ref 5 — otherwise a storage round trip,
      which canonicalizes integral numbers to Float, silently changes which
      values compare-and-set, retractions, and dedup match. *)
-  | Int64 left, Float right -> Int64.to_float left = right
-  | Float left, Int64 right -> left = Int64.to_float right
+  | Int64 n, Float f | Float f, Int64 n -> compare_int64_float n f = 0
   | Ref left, Int64 right -> Int64.equal (Int64.of_int left) right
   | Int64 left, Ref right -> Int64.equal left (Int64.of_int right)
-  | Ref left, Float right -> Float.equal (float_of_int left) right
-  | Float left, Ref right -> Float.equal left (float_of_int right)
+  | Ref id, Float f | Float f, Ref id -> compare_int64_float (Int64.of_int id) f = 0
   | String left, String right -> left = right
   | Symbol left, Symbol right -> left = right
   | Bool left, Bool right -> left = right
@@ -603,19 +613,17 @@ let rec compare_value left right =
   match left, right with
   | Int64 left, Int64 right -> Int64.compare left right
   | Float left, Float right -> compare left right
-  | Int64 left, Float right -> compare (Int64.to_float left) right
-  | Float left, Int64 right -> compare left (Int64.to_float right)
+  | (Int64 n | Instant n), Float f -> compare_int64_float n f
+  | Float f, (Int64 n | Instant n) -> -(compare_int64_float n f)
   | Ref left, Ref right -> compare left right
   | Int64 left, Ref right -> Int64.compare left (Int64.of_int right)
   | Ref left, Int64 right -> Int64.compare (Int64.of_int left) right
-  | Float left, Ref right -> compare left (float_of_int right)
-  | Ref left, Float right -> compare (float_of_int left) right
+  | Float f, Ref id -> -(compare_int64_float (Int64.of_int id) f)
+  | Ref id, Float f -> compare_int64_float (Int64.of_int id) f
   | Instant left, Int64 right -> Int64.compare left right
   | Int64 left, Instant right -> Int64.compare left right
   | Instant left, Ref right -> Int64.compare left (Int64.of_int right)
   | Ref left, Instant right -> Int64.compare (Int64.of_int left) right
-  | Instant left, Float right -> compare (Int64.to_float left) right
-  | Float left, Instant right -> compare left (Int64.to_float right)
   | String left, String right -> compare left right
   | Symbol left, Symbol right -> compare_attr left right
   | Bool left, Bool right -> compare left right
