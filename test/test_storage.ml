@@ -156,6 +156,49 @@ let test_storage__test_file_storage () =
           [ 1, "name", String "Alex"; 2, "name", String "Oleg"; 3, "name", String "Petr" ]
           (datoms restored Eavt ()))
 
+(* Run the buffered write in a process that cannot write even one byte.
+   The parent can then reopen the store without inheriting the limit. *)
+let () =
+  match Sys.argv with
+  | [| _; "--limited-write"; dir |] ->
+    let storage = file_storage dir in
+    (match storage.storage_store [ "1", Storage_tail [] ] with
+     | () -> exit 1
+     | exception (Sys_error _ | Unix.Unix_error _) -> exit 0)
+  | _ -> ()
+
+let test_file_write_failure () =
+  let dir = Filename.temp_dir "datascript-write" ".test" in
+  Fun.protect ~finally:(fun () -> remove_dir_if_exists dir) (fun () ->
+    let storage = file_storage dir in
+    let first = Storage_tail [[datom ~e:1 ~a:"name" ~v:(String "first") ()]] in
+    let second = Storage_tail [] in
+    let path = Filename.concat dir "31.bin" in
+    storage.storage_store ["1", first];
+    Unix.chmod path 0o640;
+    if Sys.unix then begin
+      let args = [| "sh"; "-c"; "trap '' XFSZ && ulimit -f 0 && exec \"$1\" --limited-write \"$2\"";
+                    "sh"; Sys.executable_name; dir |] in
+      let child = Unix.create_process "/bin/sh" args Unix.stdin Unix.stdout Unix.stderr in
+      if snd (Unix.waitpid [] child) <> Unix.WEXITED 0 then
+        failwith "file_storage failed to report a buffered write error";
+      if (file_storage dir).storage_restore "1" <> Some first then
+        failwith "failed write damaged the prior tail"
+    end;
+    let blocked = Filename.concat dir "32.bin" in
+    Unix.mkdir blocked 0o700;
+    Fun.protect ~finally:(fun () -> Unix.rmdir blocked) (fun () ->
+      match storage.storage_store ["1", second; "new", first; "2", second] with
+      | () -> failwith "file_storage overwrote a directory"
+      | exception (Sys_error _ | Unix.Unix_error _) -> ());
+    if Sys.readdir dir <> [|"31.bin"|] || storage.storage_restore "1" <> Some first then
+      failwith "failed batch changed earlier addresses or leaked staging files";
+    storage.storage_store ["1", first; "2", first; "1", second];
+    if storage.storage_restore "1" <> Some second || storage.storage_restore "2" <> Some first then
+      failwith "retry did not preserve batch order";
+    if Sys.unix && (Unix.stat path).st_perm land 0o777 <> 0o640 then
+      failwith "replacement changed permissions")
+
 let test_storage__test_gc () =
   let storage = memory_storage () in
   let db = small_db () in
@@ -782,6 +825,7 @@ let () =
   test_storage__test_basics ();
   test_storage__test_upstream_wire_addresses ();
   test_storage__test_file_storage ();
+  test_file_write_failure ();
   test_storage__test_gc ();
   test_gc_keeps_live_snapshots ();
   test_gc_keeps_derived_snapshot ();

@@ -40,14 +40,70 @@ let decode_storage_address encoded =
 let storage_payload_path dir address =
   Filename.concat dir (encode_storage_address address ^ ".bin")
 
+(* Keep the last readable version until every channel has successfully
+   flushed and closed. All renames stay on the store's filesystem. *)
+let write_payloads dir entries =
+  let staging = Filename.temp_dir ~temp_dir:dir ".datascript-" ".tmp" in
+  let keep_backups = ref false in
+  let cleanup () =
+    if not !keep_backups then
+      try
+        Array.iter (fun name -> Sys.remove (Filename.concat staging name)) (Sys.readdir staging);
+        Unix.rmdir staging
+      with Sys_error _ | Unix.Unix_error _ -> ()
+  in
+  let stage i (address, payload) =
+    let path = storage_payload_path dir address in
+    let temp = Filename.concat staging (string_of_int i) in
+    let previous =
+      match Unix.lstat path with
+      | exception Unix.Unix_error (Unix.ENOENT, _, _) -> None
+      | ({ st_kind = Unix.S_REG; _ } as info) ->
+        (* A writable directory alone must not permit replacing a read-only file. *)
+        close_out (open_out_gen [Open_wronly; Open_binary] 0 path);
+        Some info
+      | _ -> raise (Sys_error (path ^ ": expected a regular storage file"))
+    in
+    let channel = open_out_gen [Open_wronly; Open_creat; Open_excl; Open_binary] 0o666 temp in
+    Fun.protect ~finally:(fun () -> close_out_noerr channel) (fun () ->
+      Marshal.to_channel channel payload [];
+      close_out channel);
+    Option.iter (fun (old : Unix.stats) ->
+      let fresh = Unix.stat temp in
+      if old.st_uid <> fresh.st_uid || old.st_gid <> fresh.st_gid then
+        Unix.chown temp old.st_uid old.st_gid;
+      Unix.chmod temp (old.st_perm land 0o777)) previous;
+    let backup =
+      match previous, entries with
+      | Some _, _ :: _ :: _ ->
+        let backup = temp ^ ".old" in
+        Unix.link path backup;
+        Some backup
+      | _ -> None
+    in
+    temp, path, backup
+  in
+  Fun.protect ~finally:cleanup (fun () ->
+    let staged = List.mapi stage entries in
+    let published = ref [] in
+    try
+      List.iter (fun (temp, path, backup) ->
+        let next = (path, backup) :: !published in
+        Unix.rename temp path;
+        published := next) staged
+    with exn ->
+      (* Roll back in reverse order. Leave backups for recovery if the
+         filesystem also refuses a rollback operation. *)
+      List.iter (fun (path, backup) ->
+        try
+          match backup with
+          | Some copy -> Unix.rename copy path
+          | None -> if Sys.file_exists path then Sys.remove path
+        with Sys_error _ | Unix.Unix_error _ -> keep_backups := true) !published;
+      raise exn)
+
 let file_storage dir =
   ensure_storage_dir dir;
-  let write_payload address payload =
-    let channel = open_out_bin (storage_payload_path dir address) in
-    Fun.protect
-      ~finally:(fun () -> close_out_noerr channel)
-      (fun () -> Marshal.to_channel channel payload [])
-  in
   let read_payload address =
     let path = storage_payload_path dir address in
     if not (Sys.file_exists path) then None
@@ -76,9 +132,7 @@ let file_storage dir =
         if Sys.file_exists path then Sys.remove path)
       addresses
   in
-  { storage_store =
-      (fun entries ->
-        List.iter (fun (address, payload) -> write_payload address payload) entries)
+  { storage_store = (function [] -> () | entries -> write_payloads dir entries)
   ; storage_restore = read_payload
   ; storage_list_addresses = list_addresses
   ; storage_delete = delete
