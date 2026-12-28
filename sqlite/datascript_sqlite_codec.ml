@@ -453,4 +453,40 @@ let payload_of_transit = function
 (* cljs datascript writes storage payloads in transit's non-verbose JSON
    mode: maps as ["^ ",k,v] arrays with the write cache's ^N refs *)
 let encode payload = payload |> payload_to_transit |> Transit.to_string ~mode:Transit.Normal
-let decode content = content |> Transit.of_string |> payload_of_transit
+
+(* Transit converts JSON numbers through float. Beyond the safe integer
+   range that can round an integer or turn a double into a different
+   integer. On arm64, for example, 2^63 becomes Int64.max_int. *)
+let wide_integer i = i < -9007199254740991L || i > 9007199254740991L
+
+let rec has_wide_integer = function
+  | Transit.Int64 i -> wide_integer i
+  | Array xs | List xs | Set xs -> List.exists has_wide_integer xs
+  | Map xs -> List.exists (fun (k, v) -> has_wide_integer k || has_wide_integer v) xs
+  | Tagged (_, v) -> has_wide_integer v
+  | _ -> false
+
+(* Quote the tagged number so a numeric map key stays a non-string key.
+   Otherwise the reader would allocate a cache slot and shift later refs. *)
+let quoted_number tag text =
+  `List [ `Stringlit {|"~#'"|}; `Stringlit ("\"~" ^ tag ^ text ^ "\"") ]
+
+let rec protect_numbers (json : Yojson.Raw.t) : Yojson.Raw.t =
+  match json with
+  | `Intlit text ->
+      (match Int64.of_string_opt text with
+       | Some i when wide_integer i -> quoted_number "i" text
+       | _ -> json)
+  | `Floatlit text ->
+      let f = float_of_string text in
+      if Float.is_finite f && Float.abs f >= 0x1p53 then quoted_number "d" text else json
+  | `List xs -> `List (List.map protect_numbers xs)
+  | `Assoc xs -> `Assoc (List.map (fun (k, v) -> k, protect_numbers v) xs)
+  | _ -> json
+
+let decode content =
+  let payload = Transit.of_string content in
+  if has_wide_integer payload then
+    content |> Yojson.Raw.from_string |> protect_numbers |> Yojson.Raw.to_string
+    |> Transit.of_string |> payload_of_transit
+  else payload_of_transit payload
