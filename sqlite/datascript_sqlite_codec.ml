@@ -129,17 +129,33 @@ let schema_attr_to_transit ~ident_backed attr ident =
   if ident_backed then add "db/ident" (Transit.Keyword ident);
   Transit.Map (List.rev !entries)
 
+let schema_declarations eids schema =
+  List.map
+    (fun (attr, spec) ->
+      let ident_backed = List.exists (fun (_, ident) -> String.equal ident attr) eids in
+      Transit.Keyword attr, schema_attr_to_transit ~ident_backed spec attr)
+    schema
+  @ List.map (fun (eid, ident) -> (Transit.Int eid, Transit.Keyword ident)) eids
+
+(* A schema is an ordered association list. Lookup takes the first
+   declaration, while Transit maps keep the last value of a duplicate key. *)
+let first_bindings entries =
+  let seen = Hashtbl.create 16 in
+  List.filter (fun (key, _) ->
+    if Hashtbl.mem seen key then false
+    else (Hashtbl.add seen key (); true)) entries
+
 let schema_to_transit ?(eids = []) schema =
-  Transit.Map
-    (List.map
-       (fun (attr, schema_attr) ->
-         ( Transit.Keyword attr
-         , schema_attr_to_transit
-             ~ident_backed:(List.exists (fun (_, ident) -> String.equal ident attr) eids)
-             schema_attr
-             attr ))
-       schema
-     @ List.map (fun (eid, ident) -> (Transit.Int eid, Transit.Keyword ident)) eids)
+  Transit.Map (first_bindings (schema_declarations eids schema))
+
+let schema_fields root =
+  let all = schema_declarations root.storage_schema_idents root.storage_schema in
+  let visible = first_bindings all in
+  let schema = Transit.Keyword "schema", Transit.Map visible in
+  if List.length visible = List.length all then [schema]
+  else
+    let pairs = List.map (fun (k, v) -> Transit.Array [k; v]) all in
+    [schema; Transit.Keyword "schema-order", Transit.Array pairs]
 
 let tuple_attrs_of_transit = function
   | Transit.Array values | Transit.List values -> Some (List.filter_map keyword_of_transit values)
@@ -203,7 +219,13 @@ let rec value_to_transit = function
   | Uuid value -> Transit.Uuid value
   | Instant value -> Transit.Date value
   | Regex value -> Transit.Tagged ("regex", Transit.String value)
-  | Ref entity_id -> Transit.Int entity_id
+  | Ref entity_id ->
+      (* Changing an attribute to RefType can turn a stored Int64 into a
+         full-width OCaml int. Keep small refs unchanged and let Transit
+         tag IDs outside the safe JSON integer range on the next write. *)
+      let id = Int64.of_int entity_id in
+      if Int64.abs id <= 9_007_199_254_740_991L then Transit.Int entity_id
+      else Transit.Int64 id
   | List values -> Transit.List (List.map value_to_transit values)
   | Vector values -> Transit.Array (List.map value_to_transit values)
   | Map entries ->
@@ -305,8 +327,7 @@ let optional_metadata_entry key = function
 
 let storage_root_to_transit root =
   Transit.Map
-    ([
-       (Transit.Keyword "schema", schema_to_transit ~eids:root.storage_schema_idents root.storage_schema);
+    (schema_fields root @ [
        (Transit.Keyword "max-eid", Transit.Int root.storage_max_eid);
        (Transit.Keyword "max-tx", tx_to_transit root.storage_max_tx);
        (Transit.Keyword "eavt", address_to_transit root.storage_eavt);
@@ -364,10 +385,32 @@ let optional_metadata key entries =
   | Some (Transit.Map metadata) -> index_metadata_of_transit metadata
   | _ -> None
 
+let storage_schema entries =
+  let decode value = schema_of_transit value, schema_eids_of_transit value in
+  let visible = decode (require_key "schema" entries) in
+  match lookup_transit_key "schema-order" entries with
+  | None -> visible
+  | Some (Transit.Array pairs) ->
+    let binding = function
+      | Transit.Array [(Transit.Keyword _ as key); (Transit.Map _ as spec)] -> key, spec
+      | Transit.Array [key; (Transit.Keyword _ as ident)] ->
+        Transit.Int (int_of_transit "schema ident" key), ident
+      | _ -> invalid_arg "invalid :schema-order entry"
+    in
+    let all = List.map binding pairs in
+    (* Transit maps do not promise iteration order. Compare their decoded
+       bindings before using the complete ordered declarations. *)
+    let canonical (schema, eids) = List.sort compare schema, List.sort compare eids in
+    if canonical (decode (Transit.Map (first_bindings all))) <> canonical visible then
+      invalid_arg "inconsistent :schema-order";
+    decode (Transit.Map all)
+  | Some _ -> invalid_arg "invalid :schema-order"
+
 let storage_root_of_transit entries =
+  let storage_schema, storage_schema_idents = storage_schema entries in
   {
-    Ds.storage_schema = schema_of_transit (require_key "schema" entries);
-    storage_schema_idents = schema_eids_of_transit (require_key "schema" entries);
+    Ds.storage_schema;
+    storage_schema_idents;
     storage_max_eid = int_of_transit "storage root :max-eid" (require_key "max-eid" entries);
     storage_max_tx = int_of_transit "storage root :max-tx" (require_key "max-tx" entries);
     storage_eavt = address_of_transit "storage root :eavt" (require_key "eavt" entries);

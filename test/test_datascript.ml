@@ -10770,6 +10770,30 @@ let test_q_not_join_projects_join_variables () =
     [ [ Result_entity 3 ] ]
     (q db query)
 
+let test_q_not_join_ref_value_lookup () =
+  let schema = schema_of_edn_string "{:edge {:db/valueType :db.type/ref}}" in
+  let db =
+    empty_db ~schema ()
+    |> db_with
+         [ Add (Entity_id 1, "edge", Ref 2)
+         ; Add (Entity_id 1, "kind", Keyword "active")
+         ; Add (Entity_id 3, "n", Int64 2L)
+         ; Add (Entity_id 4, "n", Int64 5L)
+         ]
+  in
+  let check body expected =
+    let query = "[:find ?x :where [?z :n ?x] (not-join [?x] " ^ body ^ ")]" in
+    assert_equal_query query expected (q_string db query)
+  in
+  let unmatched = [ [ Result_value (Int64 5L) ] ] in
+  check "[?y :edge ?x]" unmatched;
+  check "[?y :kind :active] [?y :edge ?x]" unmatched;
+  check "[?y :edge ?x] [?y :kind :active]" unmatched;
+  check "[_ :edge ?x]" unmatched;
+  check "[?y :edge ?x _]" unmatched;
+  check "[?y :edge ?x] [?y :kind :inactive]"
+    [ [ Result_value (Int64 2L) ]; [ Result_value (Int64 5L) ] ]
+
 let test_q_not_join_rejects_unbound_join_vars () =
   let db =
     empty_db ()
@@ -18334,6 +18358,7 @@ let () =
   test_q_not_rejects_clauses_without_outer_bindings ();
   test_q_not_insufficient_bindings_match_upstream_messages ();
   test_q_not_join_projects_join_variables ();
+  test_q_not_join_ref_value_lookup ();
   test_q_not_join_rejects_unbound_join_vars ();
   test_q_not_matches_upstream_edge_cases ();
   test_q_or_unions_branch_results ();

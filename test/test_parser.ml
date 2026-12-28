@@ -21,6 +21,25 @@ let sym name = QueryFormSymbol name
 
 let vec forms = QueryFormVector forms
 
+let test_integer_suffix () =
+  assert_equal "signed EDN integer suffixes"
+    (vec [ QueryFormInt 0L; QueryFormInt 2L; QueryFormInt (-3L); QueryFormInt Int64.max_int ])
+    (read_edn "[0N +2N -3N 9223372036854775807N]");
+  assert_equal "nondecimal EDN integer suffixes"
+    (vec [ QueryFormInt 10L; QueryFormInt (-16L); QueryFormInt 3L; QueryFormInt 255L ])
+    (read_edn "[012N -0x10N 2r11N 16RffN]");
+  assert_equal "explicit radix consumes N when it is a valid digit"
+    (QueryFormInt 47L) (read_edn "24r1N");
+  assert_equal "integer suffix beyond int64 does not wrap"
+    (QueryFormFloat 0x1p63) (read_edn "9223372036854775808N");
+  assert_equal "symbols ending in N" (sym "planN") (read_edn "planN");
+  assert_equal "dot-prefixed tokens remain symbols"
+    (vec [ sym ".1N"; sym "-.1N"; sym "+.1N" ]) (read_edn "[.1N -.1N +.1N]");
+  assert_equal "explicit hex radix accepts a 0x prefix"
+    (QueryFormInt 16L) (read_edn "16r0x10N");
+  assert_invalid "punctuation in radix literal" (fun () -> ignore (read_edn "2r12.N"));
+  assert_invalid "fractional N literal" (fun () -> ignore (read_edn "2.5N"))
+
 let test_parser__bindings () =
   assert_equal "parse scalar binding" (Bind_scalar "x") (Parser.parse_binding (sym "?x"));
   assert_equal "parse ignore binding" Bind_ignore (Parser.parse_binding (sym "_"));
@@ -344,6 +363,7 @@ let test_instant_fractions () =
 
 let () =
   test_instant_fractions ();
+  test_integer_suffix ();
   test_parser__bindings ();
   test_parser__in ();
   test_parser__with ();

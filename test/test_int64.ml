@@ -58,6 +58,50 @@ let test_int64_equality_and_ordering () =
   expect_true "Int64 ordering uses full 64-bit range" (Util.compare_value (Int64 Int64.max_int) (Int64 1L) > 0);
   expect_true "Int64 min sorts below max" (Util.compare_value (Int64 Int64.min_int) (Int64 Int64.max_int) < 0)
 
+let test_unique_mixed_numeric_keys () =
+  let schema = [ "x", { number_attr with unique = Some Identity; indexed = true } ] in
+  let exact = Int64 9_007_199_254_740_992L and adjacent = Int64 9_007_199_254_740_993L in
+  let db = db_with [ Add (Entity_id 1, "x", exact); Add (Entity_id 2, "x", adjacent) ]
+      (empty_db ~schema ()) in
+  let check v expected =
+    let matches = datoms db Avet ~a:"x" ~v () |> Seq.map (fun d -> d.e) |> List.of_seq in
+    if matches <> [expected] || entid db "x" v <> Some expected then
+      failf "unique numeric key should match only entity %d, got [%s]" expected
+        (String.concat ", " (List.map string_of_int matches))
+  in
+  check exact 1;
+  check adjacent 2;
+  check (Float 0x1p53) 1
+
+let test_mixed_numeric_order () =
+  (* Each row is an ordering equivalence class. Checking all pairs also
+     checks transitivity across the integer, reference and float forms. *)
+  let whole n =
+    let keys = [ Int64 n; Instant n ] in
+    match Util.int64_to_int n with Some id -> Ref id :: keys | None -> keys
+  in
+  let rows =
+    [ [ Float Float.nan ]; [ Float Float.neg_infinity ]; [ Float (Float.pred (-0x1p63)) ]
+    ; Float (-0x1p63) :: whole Int64.min_int; whole (Int64.succ Int64.min_int)
+    ; whole (-9_007_199_254_740_993L); Float (-0x1p53) :: whole (-9_007_199_254_740_992L)
+    ; whole (-9_007_199_254_740_991L); [ Float (-1.25) ]; whole (-1L); [ Float (-0.5) ]
+    ; Float (-0.) :: Float 0. :: whole 0L
+    ; [ Float 0.5 ]; whole 1L; [ Float 1.25 ]; whole 9_007_199_254_740_991L
+    ; Float 0x1p53 :: whole 9_007_199_254_740_992L; whole 9_007_199_254_740_993L
+    ; Float (Float.succ 0x1p53) :: whole 9_007_199_254_740_994L
+    ; whole Int64.max_int; [ Float 0x1p63 ]; [ Float Float.infinity ] ]
+  in
+  let instant = function Instant _ -> true | _ -> false in
+  let keys = List.mapi (fun rank -> List.map (fun v -> rank, v)) rows |> List.concat in
+  List.iter (fun (i, left) ->
+    List.iter (fun (j, right) ->
+      if Int.compare (Util.compare_value left right) 0 <> Int.compare i j then
+        failf "mixed numeric ordering mismatch at ranks %d and %d" i j;
+      if Util.value_equal left right <> (i = j && instant left = instant right) then
+        failf "mixed numeric equality mismatch at ranks %d and %d" i j)
+      keys)
+    keys
+
 let test_int64_predicates () =
   expect_true "number? accepts Int64" (Built_ins.matches_value_predicate NumberValue (Int64 1L));
   expect_true "integer? accepts Int64" (Built_ins.matches_value_predicate IntegerValue (Int64 1L));
@@ -188,6 +232,8 @@ let test_int64_lookup_ref_and_entity () =
 let () =
   test_int64_values_roundtrip ();
   test_int64_equality_and_ordering ();
+  test_unique_mixed_numeric_keys ();
+  test_mixed_numeric_order ();
   test_int64_predicates ();
   test_int64_edn ();
   test_int64_query ();

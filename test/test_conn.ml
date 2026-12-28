@@ -119,3 +119,35 @@ let test_conn__test_reset_conn_bang () =
 let () =
   test_conn__test_ways_to_create_conn ();
   test_conn__test_reset_conn_bang ()
+
+let test_apply_report_snapshot () =
+  let storage = memory_storage () in
+  let conn = create_conn ~storage () in
+  let add e = Add (Entity_id e, "n", Int64 (Int64.of_int e)) in
+  let stale = with_tx (conn_db conn) [add 2] in
+  ignore (transact_conn conn [add 1]);
+  let current = conn_db conn in
+  let tail = Conn.storage_tail conn in
+  let calls = ref 0 in
+  ignore (listen_auto conn (fun _ -> incr calls));
+  let reject report =
+    (match apply_report conn report with
+     | exception Invalid_argument msg when msg = "stale transaction report" -> ()
+     | _ -> failwith "accepted a report from another snapshot");
+    if conn_db conn != current || Conn.storage_tail conn <> tail || !calls <> 0 then
+      failwith "rejecting a report must leave the connection and listeners untouched";
+    assert_equal_triples "stored snapshot after rejection" [1, "n", Int64 1L]
+      (datoms (Option.get (restore storage)) Eavt ())
+  in
+  reject stale;
+  let other = db_with [add 3] (empty_db ()) in
+  if other.max_tx <> current.max_tx then failwith "expected equal transaction clocks";
+  reject (with_tx other [add 2]);
+  let fresh = with_tx ~tx_meta:["source", String "pipeline"] current [add 2] in
+  let applied = apply_report conn fresh in
+  if !calls <> 1 || applied.tx_meta <> fresh.tx_meta then failwith "lost report metadata or callback";
+  let facts = [1, "n", Int64 1L; 2, "n", Int64 2L] in
+  assert_equal_triples "accepted report" facts (datoms (conn_db conn) Eavt ());
+  assert_equal_triples "reopened report" facts (datoms (Option.get (restore storage)) Eavt ())
+
+let () = test_apply_report_snapshot ()

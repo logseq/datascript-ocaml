@@ -75,6 +75,61 @@ let parse_instant_millis value =
   (((to_i local_minutes - to_i timezone_offset_minutes) * 60L + to_i second) * 1000L)
   + to_i millis
 
+(* The ClojureScript reader treats N-suffixed integers as numbers. Keep
+   decimal integers exact when possible, just as for unsuffixed literals. *)
+let read_integer_suffix token =
+  let stop = String.length token - 1 in
+  let start = match token.[0] with '+' | '-' -> 1 | _ -> 0 in
+  let invalid () = invalid_arg ("Invalid number: " ^ token ^ ".") in
+  let is_digit = function '0' .. '9' -> true | _ -> false in
+  let digits = String.sub token start (stop - start) in
+  if not (is_digit digits.[0]) then QueryFormSymbol token
+  else if (digits = "0" || digits.[0] <> '0') && String.for_all is_digit digits then
+    let decimal = if token.[0] = '-' && digits <> "0" then "-" ^ digits else digits in
+    (* Melange's Int64 parser can wrap on overflow instead of returning None. *)
+    match Int64.of_string_opt decimal with
+    | Some n when Int64.to_string n = decimal -> QueryFormInt n
+    | _ -> QueryFormFloat (float_of_string decimal)
+  else (
+    let alphanumeric = function '0' .. '9' | 'a' .. 'z' | 'A' .. 'Z' -> true | _ -> false in
+    if String.length digits < 2 || not (String.for_all alphanumeric digits) then invalid ();
+    let radix, first =
+      match digits.[0], digits.[1] with
+      | '0', ('x' | 'X') -> 16, 2
+      | '0', _ -> 8, 1
+      | '1' .. '9', ('r' | 'R') -> parse_int_slice digits 0 1, 2
+      | '1' .. '9', '0' .. '9' when String.length digits > 2
+                                 && (digits.[2] = 'r' || digits.[2] = 'R') ->
+        parse_int_slice digits 0 2, 3
+      | _ -> invalid ()
+    in
+    if radix < 2 || radix > 36 then invalid ();
+    (* The reader passes the entire alphanumeric tail of an explicit
+       radix literal to parseInt, including N if it is a valid digit. *)
+    let explicit = digits.[0] <> '0' in
+    let limit = if explicit then stop + 1 else stop in
+    let first =
+      if explicit && radix = 16 && first + 1 < String.length digits
+         && digits.[first] = '0' && Char.lowercase_ascii digits.[first + 1] = 'x'
+      then start + first + 2
+      else start + first
+    in
+    let rec parse i value =
+      if i = limit then (if i = first then invalid () else value)
+      else
+        let digit = match Char.lowercase_ascii token.[i] with
+          | '0' .. '9' as c -> Char.code c - Char.code '0'
+          | c -> Char.code c - Char.code 'a' + 10
+        in
+        if digit < radix then parse (i + 1) (value *. float_of_int radix +. float_of_int digit)
+        else if explicit && i > first then value
+        else invalid ()
+    in
+    let value = parse first 0. in
+    let n = if token.[0] = '-' then -.value else value in
+    if n >= -.0x1p63 && n < 0x1p63 then QueryFormInt (Int64.of_float n)
+    else QueryFormFloat n)
+
 let read_edn input =
   let length = String.length input in
   let is_whitespace = function
@@ -133,7 +188,9 @@ let read_edn input =
             || (length > 1 && token.[0] = '.' && is_digit token.[1])
             || (length > 1 && token.[0] = '_' && is_digit token.[1]))
       in
-      if starts_like_number then
+      if starts_like_number && token.[length - 1] = 'N' then
+        read_integer_suffix token
+      else if starts_like_number then
         (match Int64.of_string_opt token with
          | Some value -> QueryFormInt value
          | None ->

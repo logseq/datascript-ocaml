@@ -40,14 +40,93 @@ let decode_storage_address encoded =
 let storage_payload_path dir address =
   Filename.concat dir (encode_storage_address address ^ ".bin")
 
+(* Keep the last readable version until every channel has successfully
+   flushed and closed. All renames stay on the store's filesystem. *)
+let write_payloads dir entries =
+  let staging = Filename.temp_dir ~temp_dir:dir ".datascript-" ".tmp" in
+  let keep_backups = ref false in
+  let cleanup () =
+    if not !keep_backups then
+      try
+        Array.iter (fun name -> Sys.remove (Filename.concat staging name)) (Sys.readdir staging);
+        Unix.rmdir staging
+      with Sys_error _ | Unix.Unix_error _ -> ()
+  in
+  let preserve_mode path (old : Unix.stats) =
+    let fresh = Unix.stat path in
+    if old.st_uid <> fresh.st_uid || old.st_gid <> fresh.st_gid then
+      Unix.chown path old.st_uid old.st_gid;
+    Unix.chmod path (old.st_perm land 0o777)
+  in
+  let save_previous path backup info =
+    try Unix.link path backup with
+    | Unix.Unix_error ((Unix.EOPNOTSUPP | Unix.ENOSYS | Unix.EPERM | Unix.EMLINK), _, _) ->
+      (* Some writable filesystems do not support hard links. Copy in
+         bounded chunks and finish the backup before publishing anything. *)
+      In_channel.with_open_bin path (fun source ->
+        Out_channel.with_open_bin backup (fun dest ->
+          let buf = Bytes.create 65536 in
+          let rec copy () =
+            let n = input source buf 0 (Bytes.length buf) in
+            if n > 0 then (output dest buf 0 n; copy ())
+          in
+          copy ();
+          flush dest));
+      preserve_mode backup info
+  in
+  let stage i (address, payload) =
+    let path = storage_payload_path dir address in
+    let temp = Filename.concat staging (string_of_int i) in
+    let previous =
+      match Unix.lstat path with
+      | exception Unix.Unix_error (Unix.ENOENT, _, _) -> None
+      | ({ st_kind = Unix.S_REG; _ } as info) ->
+        (* A writable directory alone must not permit replacing a read-only file. *)
+        close_out (open_out_gen [Open_wronly; Open_binary] 0 path);
+        Some info
+      | _ -> raise (Sys_error (path ^ ": expected a regular storage file"))
+    in
+    let channel = open_out_gen [Open_wronly; Open_creat; Open_excl; Open_binary] 0o666 temp in
+    Fun.protect ~finally:(fun () -> close_out_noerr channel) (fun () ->
+      Marshal.to_channel channel payload [];
+      close_out channel);
+    Option.iter (preserve_mode temp) previous;
+    let backup =
+      match previous, entries with
+      | Some info, _ :: _ :: _ ->
+        let backup = temp ^ ".old" in
+        save_previous path backup info;
+        Some backup
+      | _ -> None
+    in
+    temp, path, backup
+  in
+  Fun.protect ~finally:cleanup (fun () ->
+    (* Directory enumeration during cleanup requires owner read access
+       even if the process umask removed it during creation. *)
+    let mode = (Unix.stat staging).st_perm in
+    if mode land 0o700 <> 0o700 then
+      Unix.chmod staging ((mode land 0o2000) lor 0o700);
+    let staged = List.mapi stage entries in
+    let published = ref [] in
+    try
+      List.iter (fun (temp, path, backup) ->
+        let next = (path, backup) :: !published in
+        Unix.rename temp path;
+        published := next) staged
+    with exn ->
+      (* Roll back in reverse order. Leave backups for recovery if the
+         filesystem also refuses a rollback operation. *)
+      List.iter (fun (path, backup) ->
+        try
+          match backup with
+          | Some copy -> Unix.rename copy path
+          | None -> if Sys.file_exists path then Sys.remove path
+        with Sys_error _ | Unix.Unix_error _ -> keep_backups := true) !published;
+      raise exn)
+
 let file_storage dir =
   ensure_storage_dir dir;
-  let write_payload address payload =
-    let channel = open_out_bin (storage_payload_path dir address) in
-    Fun.protect
-      ~finally:(fun () -> close_out_noerr channel)
-      (fun () -> Marshal.to_channel channel payload [])
-  in
   let read_payload address =
     let path = storage_payload_path dir address in
     if not (Sys.file_exists path) then None
@@ -61,7 +140,8 @@ let file_storage dir =
     Sys.readdir dir
     |> Array.to_list
     |> List.filter_map (fun filename ->
-      if Filename.extension filename = ".bin" then
+      if filename = ".bin" then Some ""
+      else if Filename.extension filename = ".bin" then
         let base = Filename.remove_extension filename in
         Some (decode_storage_address base)
       else
@@ -75,9 +155,7 @@ let file_storage dir =
         if Sys.file_exists path then Sys.remove path)
       addresses
   in
-  { storage_store =
-      (fun entries ->
-        List.iter (fun (address, payload) -> write_payload address payload) entries)
+  { storage_store = (function [] -> () | entries -> write_payloads dir entries)
   ; storage_restore = read_payload
   ; storage_list_addresses = list_addresses
   ; storage_delete = delete
@@ -85,7 +163,16 @@ let file_storage dir =
 
 let str_pattern_of_pattern pattern =
   let buffer = Buffer.create (String.length pattern) in
+  (* Str counts every group, including groups introduced for (?:...). *)
+  let groups = ref 0 in
+  let captures = Array.init 10 Fun.id in
+  let capture_count = ref 0 in
   let add_escaped = function
+    | '1' .. '9' as ch ->
+      let n = Char.code ch - Char.code '0' in
+      Buffer.add_char buffer '\\';
+      Buffer.add_string buffer (string_of_int captures.(n))
+    | ('|' | '(' | ')') as ch -> Buffer.add_char buffer ch
     | 'd' -> Buffer.add_string buffer "[0-9]"
     | 'D' -> Buffer.add_string buffer "[^0-9]"
     | 's' -> Buffer.add_string buffer "[ \t\n\r\012]"
@@ -109,6 +196,21 @@ let str_pattern_of_pattern pattern =
       else
         match ch with
         | '\\' -> loop (index + 1) in_char_class true
+        (* Str uses escaped alternation and grouping outside character classes. *)
+        | ('|' | ')') when not in_char_class ->
+          Buffer.add_char buffer '\\';
+          Buffer.add_char buffer ch;
+          loop (index + 1) false false
+        | '(' when not in_char_class ->
+          Buffer.add_string buffer "\\(";
+          incr groups;
+          if index + 2 < String.length pattern
+             && pattern.[index + 1] = '?' && pattern.[index + 2] = ':' then
+            loop (index + 3) false false
+          else (
+            incr capture_count;
+            if !capture_count < Array.length captures then captures.(!capture_count) <- !groups;
+            loop (index + 1) false false)
         | '[' ->
           Buffer.add_char buffer ch;
           loop (index + 1) true false
@@ -122,10 +224,8 @@ let str_pattern_of_pattern pattern =
   loop 0 false false;
   Buffer.contents buffer
 
-(* [Str] treats bare parentheses and other grouping syntax as literals, so
-   patterns JavaScript rejects compile fine after translation. Validate the
-   JavaScript syntax first, reporting the same message shape V8 produces so
-   callers see "Invalid regular expression: /<pattern>/: <reason>". *)
+(* Validate JavaScript syntax before translation so errors refer to the
+   original pattern and follow V8's message format. *)
 let validate_regex pattern =
   let invalid reason =
     invalid_arg

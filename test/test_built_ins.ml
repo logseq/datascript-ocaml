@@ -160,6 +160,18 @@ let test_string_helpers () =
     "regex_find returns the first regex match"
     (Some "123")
     (Built_ins.regex_find "[0-9]+" "a123b456");
+  assert_equal_string_list "alternation matches both branches"
+    [ "TODO"; "DONE" ] (Built_ins.regex_seq "TODO|DONE" "TODO call, DONE call");
+  assert_equal_string_option "grouped alternatives respect surrounding text"
+    (Some "abx") (Built_ins.regex_find "a(b|c)x" "ab abx");
+  assert_equal_string_option "noncapturing groups keep alternation local"
+    (Some "acx") (Built_ins.regex_find "a(?:b|c)x" "ab acx");
+  assert_equal_string_option "noncapturing alternatives preserve backreference numbers"
+    (Some "acc") (Built_ins.regex_find {|(?:a|b)(c)\1|} "acc");
+  assert_equal_string_option "escaped pipes are literal"
+    (Some "a|b") (Built_ins.regex_find {|a\|b|} "a a|b");
+  assert_equal_string_option "a pipe in a character class is literal"
+    (Some "|") (Built_ins.regex_find "[|]" "a|b");
   assert_equal_string_option
     "regex_matches requires a full string match"
     None

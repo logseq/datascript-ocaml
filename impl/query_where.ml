@@ -230,40 +230,29 @@ end) = struct
     | Result_attr attr | Result_value (Keyword attr | String attr | Symbol attr) -> Some attr
     | _ -> None
 
+  (* A scalar input can supply the same transaction id as a parsed integer
+     literal. Match both against the entity-valued transaction column. *)
+  let transaction_term = function
+    | QValue (Int64 tx) as term ->
+      (match Util.int64_to_int tx with Some id -> QEntity id | None -> term)
+    | term -> term
+
   let relation_rows_of_pattern_datoms (source_context : Query.source_context) source_db attrs terms datoms =
+    (* A direct row skips matching. The index may return a superset for a
+       transaction constraint and never filters on the operation. *)
     let can_direct =
       direct_pattern_terms terms
       &&
       match terms with
-      | [ _; QAttr attr; _ ] | [ _; QAttr attr; _; _ ] ->
+      | [ _; QAttr attr; _ ] | [ _; QAttr attr; _; (QVar _ | QWildcard) ] ->
         not (query_evaluator_context.is_reverse_ref attr)
-      | [ _; _; _; _; _ ] -> false
+      | [ _; QVar _; (QVar _ | QWildcard) ]
+      | [ _; QVar _; (QVar _ | QWildcard); (QVar _ | QWildcard) ]
+      | [ _; QVar _; (QVar _ | QWildcard); (QVar _ | QWildcard); (QVar _ | QWildcard) ] -> true
       | _ -> false
     in
-    let can_direct_dynamic_attr =
-      direct_pattern_terms terms
-      &&
-      match terms with
-      | [ _; QVar _; (QVar _ | QWildcard) ] -> true
-      | [ _; QVar _; (QVar _ | QWildcard); _ ] -> true
-      | [ _; QVar _; (QVar _ | QWildcard); _; _ ] -> true
-      | _ -> false
-    in
-    if can_direct || can_direct_dynamic_attr then
-      match terms with
-      | [ e_term; a_term; v_term ] ->
-        datoms
-        |> Seq.map (direct_pattern_row attrs [ e_term; a_term; v_term ])
-        |> List.of_seq
-      | [ e_term; a_term; v_term; tx_term ] ->
-        datoms
-        |> Seq.map (direct_pattern_row attrs [ e_term; a_term; v_term; tx_term ])
-        |> List.of_seq
-      | [ e_term; a_term; v_term; tx_term; op_term ] ->
-        datoms
-        |> Seq.map (direct_pattern_row attrs [ e_term; a_term; v_term; tx_term; op_term ])
-        |> List.of_seq
-      | _ -> invalid_arg "database source patterns expect 3, 4, or 5 terms"
+    if can_direct then
+      datoms |> Seq.map (direct_pattern_row attrs terms) |> List.of_seq
     else
       match terms with
       | [ e_term; a_term; v_term ] ->
@@ -276,7 +265,7 @@ end) = struct
         datoms
         |> Seq.filter_map (fun datom ->
           let* binding =
-            source_context.match_data_pattern_tx source_db [] e_term a_term v_term tx_term datom
+            source_context.match_data_pattern_tx source_db [] e_term a_term v_term (transaction_term tx_term) datom
           in
           binding_row attrs binding)
         |> List.of_seq
@@ -284,11 +273,19 @@ end) = struct
         datoms
         |> Seq.filter_map (fun datom ->
           let* binding =
-            source_context.match_data_pattern_tx_op source_db [] e_term a_term v_term tx_term op_term datom
+            source_context.match_data_pattern_tx_op source_db [] e_term a_term v_term (transaction_term tx_term) op_term datom
           in
           binding_row attrs binding)
         |> List.of_seq
       | _ -> invalid_arg "database source patterns expect 3, 4, or 5 terms"
+
+  (* init_db may contain the same fact at more than one transaction.
+     Only a pattern that includes tx can account for the whole index key. *)
+  let pattern_rows_unique source_db terms =
+    List.length terms >= 4
+    && source_db.duplicate_datoms = []
+    && List.for_all (fun term -> term <> QWildcard) terms
+    && pattern_vars_unique terms
 
   let relation_of_pattern db source terms =
     match source with
@@ -306,10 +303,7 @@ end) = struct
         | _ -> invalid_arg "database source patterns expect 3, 4, or 5 terms"
       in
       let rows = relation_rows_of_pattern_datoms source_context source_db attrs terms datoms in
-      (* Rows are provably unique when every pattern position is either
-         projected (a var) or constant: each datom then yields at most one
-         row, and distinct datoms cannot collapse onto the same row. *)
-      let unique_rows = List.for_all (fun term -> term <> QWildcard) terms && pattern_vars_unique terms in
+      let unique_rows = pattern_rows_unique source_db terms in
       Some { attrs; rows; lookup_vars; unique_rows }
 
   let reverse_comparison_predicate = function
@@ -406,7 +400,14 @@ end) = struct
     else
       None
 
+  (* DataScript uses the same numeric key for a ref and an integer even
+     when a dynamic attribute gives us no lookup-ref context. *)
   let relation_join_key_value = function
+    | Result_value (Ref entity_id) -> Result_entity entity_id
+    | Result_value (Int64 entity_id) as result ->
+      (match Util.int64_to_int entity_id with
+       | Some entity_id -> Result_entity entity_id
+       | None -> result)
     | Result_attr attr -> Result_value (Keyword attr)
     | result -> result
 
@@ -419,11 +420,6 @@ end) = struct
     match result with
     | Result_value (List _ | Vector _ | Ref_to _) ->
       (match query_result_entity_id db result with
-       | Some entity_id -> Result_entity entity_id
-       | None -> relation_join_key_value result)
-    | Result_value (Ref entity_id) -> Result_entity entity_id
-    | Result_value (Int64 entity_id) ->
-      (match Util.int64_to_int entity_id with
        | Some entity_id -> Result_entity entity_id
        | None -> relation_join_key_value result)
     | _ -> relation_join_key_value result
@@ -1122,7 +1118,7 @@ end) = struct
       let attrs = unique_vars terms in
       let lookup_vars = relation_lookup_vars source_db terms in
       let rows = relation_rows_of_pattern_datoms source_context source_db attrs terms datoms in
-      let unique_rows = List.for_all (fun term -> term <> QWildcard) terms && pattern_vars_unique terms in
+      let unique_rows = pattern_rows_unique source_db terms in
       Some { attrs; rows; lookup_vars; unique_rows }
     | _ -> None
 
@@ -1250,7 +1246,15 @@ end) = struct
             |> List.concat_map (fun (e_var, attr, value_term) -> [ QVar e_var; QAttr attr; value_term ])
             |> unique_vars
           in
-          let lookup_vars = relation_lookup_vars source_db [ QVar e_var; QWildcard; QWildcard ] in
+          (* Projected joins need the same lookup contexts as individual
+             patterns, including every reference-valued column. *)
+          let lookup_vars =
+            (e_var, source_db)
+            :: List.concat_map
+                 (fun (var, attr) ->
+                   relation_lookup_vars source_db [ QWildcard; QAttr attr; QVar var ])
+                 value_var_patterns
+          in
           if List.exists (fun (_, _, datoms) -> Lazy.force datoms = []) constant_datoms then
             Some { attrs; rows = []; lookup_vars; unique_rows = true }
           else
@@ -1668,12 +1672,7 @@ end) = struct
                   in
                   bindings |> List.filter_map (binding_row attrs))
           in
-          let unique_rows =
-            source_db.duplicate_datoms = []
-            && List.mem e_var attrs
-            && List.for_all (fun (_, attr) -> cardinality_one source_db attr) value_var_patterns
-          in
-          let relation = { attrs; rows; lookup_vars; unique_rows } in
+          let relation = { attrs; rows; lookup_vars; unique_rows = false } in
           Some
             (List.fold_left
                (fun relation -> function
@@ -1962,14 +1961,6 @@ end) = struct
         (bound_pattern_term binding namespace_term, bound_pattern_term binding name_term, output_var)
     | SourceClause (source_name, clause) ->
       SourceClause (source_name, bound_relation_clause binding clause)
-    | Not clauses ->
-      Not (List.map (bound_relation_clause binding) clauses)
-    | SourceNot (source_name, clauses) ->
-      SourceNot (source_name, List.map (bound_relation_clause binding) clauses)
-    | NotJoin (vars, clauses) ->
-      NotJoin (vars, List.map (bound_relation_clause binding) clauses)
-    | SourceNotJoin (source_name, vars, clauses) ->
-      SourceNotJoin (source_name, vars, List.map (bound_relation_clause binding) clauses)
     | clause -> clause
 
   let relation_prefix_clause = function
@@ -2426,13 +2417,21 @@ end) = struct
     | Some relation -> Some relation
     | None -> apply { attrs = []; rows = [ [| |] ]; lookup_vars = []; unique_rows = true } clauses
 
+  (* Negation checks which variables are bound and not-join limits their
+     scope. Keep the input columns in the relation in both cases. *)
+  let rec negation_uses_input binding = function
+    | (Not _ | SourceNot _ | NotJoin _ | SourceNotJoin _) as clause ->
+      List.exists (fun var -> List.mem_assoc var binding) (Query.vars_of_clause clause)
+    | SourceClause (_, clause) -> negation_uses_input binding clause
+    | _ -> false
+
   let eval_relation_rows db sources rules bindings clauses =
     let default_source = source db sources "$" in
     match rules, bindings, relation_only_clauses clauses with
     | [], [ [] ], true ->
       eval_relation_from_empty db sources default_source clauses
       |> Option.map (fun relation -> relation.attrs, relation.rows, relation.unique_rows)
-    | [], [ binding ], true ->
+    | [], [ binding ], true when not (List.exists (negation_uses_input binding) clauses) ->
       let clauses = List.map (bound_relation_clause binding) clauses in
       eval_relation_from_empty db sources default_source clauses
       |> Option.map (fun relation -> relation.attrs, relation.rows, relation.unique_rows)
@@ -2446,7 +2445,7 @@ end) = struct
     | _ when allow_initial_bindings ->
       let single_binding =
         match bindings with
-        | [ binding ] -> Some binding
+        | [ binding ] when not (List.exists (negation_uses_input binding) clauses) -> Some binding
         | _ -> None
       in
       let pattern_relation relation source terms =

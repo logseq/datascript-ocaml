@@ -242,6 +242,21 @@ end) = struct
       [] rows
     |> List.rev
 
+  (* A sorted, single-valued entity scan needs no dedup table, even when
+     the pattern omits tx. Repeated entities require checking full rows. *)
+  let increasing_entities entity_id rows =
+    let rec loop previous = function
+      | [] -> true
+      | row :: rest ->
+        let id = entity_id row in
+        id > previous && loop id rest
+    in
+    loop (-1) rows
+
+  let dedup_entity_rows rows =
+    let entity_id = function Result_entity id :: _ -> id | _ -> -1 in
+    if increasing_entities entity_id rows then rows else dedup rows
+
   let dedup_rows_array rows =
     let seen = Array_row_table.create (List.length rows) in
     List.fold_left
@@ -255,9 +270,11 @@ end) = struct
   let relation_rows_for_plain_find attrs (rows : query_result array list) unique_rows find =
     let* find_vars = find_var_names find in
     if find_vars = attrs then
-      Some
-        (if unique_rows then List.map Array.to_list rows
-         else dedup_rows_array rows |> List.map Array.to_list)
+      let first_entity row =
+        match row.(0) with Result_entity id -> id | _ -> -1
+      in
+      let distinct = unique_rows || (attrs <> [] && increasing_entities first_entity rows) in
+      Some (List.map Array.to_list (if distinct then rows else dedup_rows_array rows))
     else
       let* indexes =
         find_vars

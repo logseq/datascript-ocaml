@@ -83,6 +83,39 @@ let restore_counting_storage storage =
 
 let reset_writes writes = writes := []
 
+(* Both writes start with a fresh process-local address allocator. The
+   intervening reader deliberately leaves all three indexes deferred. *)
+let () =
+  match Sys.argv with
+  | [| _; "--replace-database"; dir; value |] ->
+    let storage = file_storage dir in
+    let db = init_db [datom ~e:1 ~a:"name" ~v:(String value) ()] in
+    ignore (store ~storage db);
+    exit 0
+  | _ -> ()
+
+let test_fresh_process_store () =
+  let dir = Filename.temp_dir "datascript-append" ".test" in
+  let replace value =
+    let exe = Sys.executable_name in
+    let args = [|exe; "--replace-database"; dir; value|] in
+    let child = Unix.create_process exe args Unix.stdin Unix.stdout Unix.stderr in
+    if snd (Unix.waitpid [] child) <> Unix.WEXITED 0 then failwith "replacement failed"
+  in
+  Fun.protect ~finally:(fun () -> remove_dir_if_exists dir) (fun () ->
+    replace "first";
+    let storage = file_storage dir in
+    let before = Option.get (restore storage) in
+    replace "second";
+    let after = Option.get (restore storage) in
+    let check expected db =
+      List.iter (fun index ->
+        assert_equal_triples "replacement changed a deferred snapshot"
+          [1, "name", String expected] (datoms db index ())) [Eavt; Aevt]
+    in
+    check "first" before;
+    check "second" after)
+
 let test_storage__test_basics () =
   let storage = memory_storage () in
   let db = small_db () in
@@ -133,6 +166,16 @@ let test_storage__test_file_storage () =
     ~finally:(fun () -> remove_dir_if_exists dir)
     (fun () ->
       let storage = file_storage dir in
+      storage.storage_store [ "", Storage_tail []; "a", Storage_tail [] ];
+      let reopened = file_storage dir in
+      if reopened.storage_restore "" <> Some (Storage_tail []) then
+        failwith "empty address did not survive reopen";
+      if storage_addresses reopened <> [ ""; "a" ] then
+        failwith "file_storage omitted a readable address";
+      reopened.storage_delete [ "" ];
+      if storage_addresses reopened <> [ "a" ] || reopened.storage_restore "" <> None then
+        failwith "deleting an empty address changed its neighbor";
+      reopened.storage_delete [ "a" ];
       let db = small_db () in
       ignore (store ~storage db);
       store_tail storage [ [ datom ~tx:(tx0 + 2) ~e:1 ~a:"name" ~v:(String "Alex") () ] ];
@@ -145,6 +188,54 @@ let test_storage__test_file_storage () =
           "file_storage restores root and replays persisted tail"
           [ 1, "name", String "Alex"; 2, "name", String "Oleg"; 3, "name", String "Petr" ]
           (datoms restored Eavt ()))
+
+(* Run the buffered write in a process that cannot write even one byte.
+   The parent can then reopen the store without inheriting the limit. *)
+let () =
+  match Sys.argv with
+  | [| _; "--limited-write"; dir |] ->
+    let storage = file_storage dir in
+    (match storage.storage_store [ "1", Storage_tail [] ] with
+     | () -> exit 1
+     | exception (Sys_error _ | Unix.Unix_error _) -> exit 0)
+  | _ -> ()
+
+let test_file_write_failure () =
+  let dir = Filename.temp_dir "datascript-write" ".test" in
+  Fun.protect ~finally:(fun () -> remove_dir_if_exists dir) (fun () ->
+    let storage = file_storage dir in
+    let first = Storage_tail [[datom ~e:1 ~a:"name" ~v:(String "first") ()]] in
+    let second = Storage_tail [] in
+    let path = Filename.concat dir "31.bin" in
+    storage.storage_store ["1", first];
+    Unix.chmod path 0o640;
+    if Sys.unix then begin
+      let args = [| "sh"; "-c"; "trap '' XFSZ && ulimit -f 0 && exec \"$1\" --limited-write \"$2\"";
+                    "sh"; Sys.executable_name; dir |] in
+      let child = Unix.create_process "/bin/sh" args Unix.stdin Unix.stdout Unix.stderr in
+      if snd (Unix.waitpid [] child) <> Unix.WEXITED 0 then
+        failwith "file_storage failed to report a buffered write error";
+      if (file_storage dir).storage_restore "1" <> Some first then
+        failwith "failed write damaged the prior tail"
+    end;
+    let blocked = Filename.concat dir "32.bin" in
+    Unix.mkdir blocked 0o700;
+    Fun.protect ~finally:(fun () -> Unix.rmdir blocked) (fun () ->
+      match storage.storage_store ["1", second; "new", first; "2", second] with
+      | () -> failwith "file_storage overwrote a directory"
+      | exception (Sys_error _ | Unix.Unix_error _) -> ());
+    if Sys.readdir dir <> [|"31.bin"|] || storage.storage_restore "1" <> Some first then
+      failwith "failed batch changed earlier addresses or leaked staging files";
+    let mask = Unix.umask 0o400 in
+    Fun.protect ~finally:(fun () -> ignore (Unix.umask mask)) (fun () ->
+      storage.storage_store ["1", first; "1", second]);
+    if Sys.readdir dir <> [|"31.bin"|] then
+      failwith "restrictive umask prevented cleanup";
+    storage.storage_store ["1", first; "2", first; "1", second];
+    if storage.storage_restore "1" <> Some second || storage.storage_restore "2" <> Some first then
+      failwith "retry did not preserve batch order";
+    if Sys.unix && (Unix.stat path).st_perm land 0o777 <> 0o640 then
+      failwith "replacement changed permissions")
 
 let test_storage__test_gc () =
   let storage = memory_storage () in
@@ -769,9 +860,11 @@ let () =
   test_storage__test_restore_keeps_snapshot_counts ();
   test_storage__test_restore_counts_after_tail ();
   test_storage__test_empty_and_missing_count_metadata ();
+  test_fresh_process_store ();
   test_storage__test_basics ();
   test_storage__test_upstream_wire_addresses ();
   test_storage__test_file_storage ();
+  test_file_write_failure ();
   test_storage__test_gc ();
   test_gc_keeps_live_snapshots ();
   test_gc_keeps_derived_snapshot ();
