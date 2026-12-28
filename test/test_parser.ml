@@ -343,7 +343,26 @@ let test_parser__pattern_term_helpers () =
   assert_equal_string "query_attr_name parses strings" "name" (Parser.query_attr_name (QueryFormString "name"));
   assert_invalid "query_attr_name rejects other forms" (fun () -> ignore (Parser.query_attr_name (sym "?name")))
 
+let test_instant_fractions () =
+  let parse value = Parser.parse_pattern_term (read_edn (Printf.sprintf "#inst %S" value)) in
+  let check value millis = assert_equal value (QValue (Instant millis)) (parse value) in
+  check "2020-01-01T00:00:00Z" 1_577_836_800_000L;
+  check "2020-01-01T00:00:00.1Z" 1_577_836_800_100L;
+  check "2020-01-01T00:00:00.12Z" 1_577_836_800_120L;
+  check "2020-01-01T00:00:00.123999Z" 1_577_836_800_123L;
+  check "2020-01-01T01:00:00.1234+01:00" 1_577_836_800_123L;
+  check "2019-12-31T21:30:00.123-0230" 1_577_836_800_123L;
+  List.iter
+    (fun suffix ->
+      let value = "2020-01-01T00:00:00." ^ suffix in
+      match parse value with
+      | exception Invalid_argument message ->
+        assert_equal_string value ("invalid #inst literal: " ^ value) message
+      | _ -> failf "accepted invalid #inst fraction in %s" value)
+    [ "123abcZ"; "123abc-01:30"; "12xZ"; "1_2Z"; "1.2Z"; "Z"; "+01:00"; "" ]
+
 let () =
+  test_instant_fractions ();
   test_integer_suffix ();
   test_parser__bindings ();
   test_parser__in ();
