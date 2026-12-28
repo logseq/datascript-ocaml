@@ -406,7 +406,14 @@ end) = struct
     else
       None
 
+  (* DataScript uses the same numeric key for a ref and an integer even
+     when a dynamic attribute gives us no lookup-ref context. *)
   let relation_join_key_value = function
+    | Result_value (Ref entity_id) -> Result_entity entity_id
+    | Result_value (Int64 entity_id) as result ->
+      (match Util.int64_to_int entity_id with
+       | Some entity_id -> Result_entity entity_id
+       | None -> result)
     | Result_attr attr -> Result_value (Keyword attr)
     | result -> result
 
@@ -419,11 +426,6 @@ end) = struct
     match result with
     | Result_value (List _ | Vector _ | Ref_to _) ->
       (match query_result_entity_id db result with
-       | Some entity_id -> Result_entity entity_id
-       | None -> relation_join_key_value result)
-    | Result_value (Ref entity_id) -> Result_entity entity_id
-    | Result_value (Int64 entity_id) ->
-      (match Util.int64_to_int entity_id with
        | Some entity_id -> Result_entity entity_id
        | None -> relation_join_key_value result)
     | _ -> relation_join_key_value result
@@ -1962,14 +1964,6 @@ end) = struct
         (bound_pattern_term binding namespace_term, bound_pattern_term binding name_term, output_var)
     | SourceClause (source_name, clause) ->
       SourceClause (source_name, bound_relation_clause binding clause)
-    | Not clauses ->
-      Not (List.map (bound_relation_clause binding) clauses)
-    | SourceNot (source_name, clauses) ->
-      SourceNot (source_name, List.map (bound_relation_clause binding) clauses)
-    | NotJoin (vars, clauses) ->
-      NotJoin (vars, List.map (bound_relation_clause binding) clauses)
-    | SourceNotJoin (source_name, vars, clauses) ->
-      SourceNotJoin (source_name, vars, List.map (bound_relation_clause binding) clauses)
     | clause -> clause
 
   let relation_prefix_clause = function
@@ -2426,13 +2420,21 @@ end) = struct
     | Some relation -> Some relation
     | None -> apply { attrs = []; rows = [ [| |] ]; lookup_vars = []; unique_rows = true } clauses
 
+  (* Negation checks which variables are bound and not-join limits their
+     scope. Keep the input columns in the relation in both cases. *)
+  let rec negation_uses_input binding = function
+    | (Not _ | SourceNot _ | NotJoin _ | SourceNotJoin _) as clause ->
+      List.exists (fun var -> List.mem_assoc var binding) (Query.vars_of_clause clause)
+    | SourceClause (_, clause) -> negation_uses_input binding clause
+    | _ -> false
+
   let eval_relation_rows db sources rules bindings clauses =
     let default_source = source db sources "$" in
     match rules, bindings, relation_only_clauses clauses with
     | [], [ [] ], true ->
       eval_relation_from_empty db sources default_source clauses
       |> Option.map (fun relation -> relation.attrs, relation.rows, relation.unique_rows)
-    | [], [ binding ], true ->
+    | [], [ binding ], true when not (List.exists (negation_uses_input binding) clauses) ->
       let clauses = List.map (bound_relation_clause binding) clauses in
       eval_relation_from_empty db sources default_source clauses
       |> Option.map (fun relation -> relation.attrs, relation.rows, relation.unique_rows)
@@ -2446,7 +2448,7 @@ end) = struct
     | _ when allow_initial_bindings ->
       let single_binding =
         match bindings with
-        | [ binding ] -> Some binding
+        | [ binding ] when not (List.exists (negation_uses_input binding) clauses) -> Some binding
         | _ -> None
       in
       let pattern_relation relation source terms =
