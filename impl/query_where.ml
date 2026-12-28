@@ -1246,7 +1246,15 @@ end) = struct
             |> List.concat_map (fun (e_var, attr, value_term) -> [ QVar e_var; QAttr attr; value_term ])
             |> unique_vars
           in
-          let lookup_vars = relation_lookup_vars source_db [ QVar e_var; QWildcard; QWildcard ] in
+          (* Projected joins need the same lookup contexts as individual
+             patterns, including every reference-valued column. *)
+          let lookup_vars =
+            (e_var, source_db)
+            :: List.concat_map
+                 (fun (var, attr) ->
+                   relation_lookup_vars source_db [ QWildcard; QAttr attr; QVar var ])
+                 value_var_patterns
+          in
           if List.exists (fun (_, _, datoms) -> Lazy.force datoms = []) constant_datoms then
             Some { attrs; rows = []; lookup_vars; unique_rows = true }
           else
