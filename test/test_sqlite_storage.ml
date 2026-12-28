@@ -1823,6 +1823,46 @@ let test_sqlite_storage_backed_pull_sources_and_relation_inputs_after_restore ()
                      }))
         then failwith "SQLite restored db should support pull find specs"))
 
+let test_sqlite_schema_changes_keep_indexes_searchable () =
+  if sqlite3_available () then
+    with_temp_db (fun db_path ->
+      let storage = Sqlite_storage.storage db_path in
+      let conn = create_conn ~storage () in
+      let pair n = [ Int64 n; Int64 n ] in
+      ignore (transact_conn conn
+        [ Add (Entity_id 1, "x", List (pair 9L))
+        ; Add (Entity_id 2, "x", Vector (pair 1L))
+        ; Add (Entity_id 1, "time", Int64 7L)
+        ; Add (Entity_id 2, "time", String "word")
+        ]);
+      let original = conn_db conn in
+      let schema = schema_of_edn_string
+        "{:x {:db/index true :db/valueType :db.type/tuple :db/tupleTypes [:db.type/number :db.type/number]}
+          :time {:db/index true :db/valueType :db.type/instant}}" in
+      let check label db =
+        let check_attr a v =
+          let ids rows = List.map (fun d -> d.e) rows in
+          if ids (datoms db Avet ~a ()) <> [ 2; 1 ] then
+            failf "%s: :%s AVET order does not match restored values" label a;
+          if ids (datoms db Avet ~a ~v ()) <> [ 2 ] then
+            failf "%s: exact AVET lookup missed entity 2 for :%s" label a
+        in
+        let tuple = Tuple [ Some (Int64 1L); Some (Int64 1L) ] in
+        check_attr "x" tuple;
+        check_attr "time" (String "word");
+        assert_equal_query label [ [ Result_entity 2 ] ]
+          (q_string ~inputs:[ Arg_scalar (Result_value tuple) ] db
+             "[:find ?e :in $ ?x :where [?e :x ?x]]")
+      in
+      ignore (reset_schema conn schema);
+      check "reset schema" (conn_db conn);
+      check "reopened schema" (Option.get (restore storage));
+      let raw = datoms original Eavt () in
+      if not (List.exists (fun d -> d.v = List (pair 9L)) raw) then
+        failwith "reset_schema modified the previous snapshot";
+      check "store init_db" (store ~storage (init_db ~schema raw));
+      check "reopened init_db" (Option.get (restore storage)))
+
 let test_sqlite_storage_backed_reset_schema_and_compaction_parity () =
   if not (sqlite3_available ()) then
     prerr_endline "Skipping SQLite storage-backed reset-schema/compaction test: sqlite3 is not available"
@@ -3176,6 +3216,7 @@ let () =
   test_sqlite_storage_backed_transact_history_and_current_tx_parity ();
   test_sqlite_storage_backed_transact_cljc_batch_after_restore ();
   test_sqlite_storage_backed_pull_sources_and_relation_inputs_after_restore ();
+  test_sqlite_schema_changes_keep_indexes_searchable ();
   test_sqlite_storage_backed_reset_schema_and_compaction_parity ();
   test_sqlite_storage_backed_aggregates_and_upserts_after_restore ();
   test_sqlite_storage_backed_parsed_transact_and_query_pull_parity ();

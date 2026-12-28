@@ -376,6 +376,30 @@ let store_to_storage db storage =
     ; avet_scan_memo = Hashtbl.create 0
     }
 
+(* A fresh index can still contain values from a previous schema.
+   Restore turns lists/vectors into tuples and integers into instants,
+   which can change their order relative to other values. Build all three
+   indexes with those keys before splitting pages. Incremental stores
+   already have normalized pages and must not force deferred subtrees. *)
+let prepare_snapshot db =
+  match db.storage_snapshot with
+  | Some _ -> db
+  | None ->
+    let changes_order = function Some (TupleType | InstantType) -> true | _ -> false in
+    if not (List.exists (fun (_, attr) -> changes_order attr.value_type) db.schema) then db
+    else
+      let lookup = memoized_value_type_by_name db.schema in
+      let normalize d =
+        let ty = lookup d.a in
+        if changes_order ty then normalize_stored_datom_with ty d else d
+      in
+      let needs_conversion d = normalize d != d in
+      if Seq.exists needs_conversion (PSet.to_seq (PSet.seq db.eavt_index))
+         || List.exists needs_conversion db.duplicate_datoms then
+        let datoms = List.rev_append (PSet.to_list db.eavt_index) db.duplicate_datoms in
+        Db.with_datoms db (List.rev_map normalize datoms)
+      else db
+
 let store ?storage db =
   (* The bound storage_ref always wins: it carries the batch buffer the
      index node storages write into. cljs throws when asked to store a db
@@ -387,6 +411,7 @@ let store ?storage db =
     | None, Some storage -> batch_node_writes storage
     | None, None -> invalid_arg "db has no attached storage"
   in
+  let db = prepare_snapshot db in
   Platform.with_storage_lock (fun () ->
     { (store_to_storage db storage) with storage_ref = Some storage })
 
