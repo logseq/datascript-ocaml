@@ -121,6 +121,16 @@ emit("tx.first.tempids", normalizeTempids(firstReport.tempids));
 emit("tx.first.datoms", normalizeDatoms(firstReport.tx_data));
 emit("datoms.eavt.after_first", normalizeDatoms(d.datoms(firstDb, ":eavt")));
 emit("query.names_ages", normalizeRows(d.q('[:find ?n ?a :where [?e "name" ?n] [?e "age" ?a]]', firstDb)));
+emit("query.dynamic_ref", normalizeRows(d.q(
+  '[:find ?e :in $ ?v [?a ...] :where [?e ?a ?v]]', firstDb, 2, ["friend", "age"])));
+emit("query.regex_alternation", normalizeRows(d.q(
+  '[:find ?e :where [?e "name" ?n] [(re-pattern "Ivan|John") ?re] (not [(re-find ?re ?n)])]', firstDb)));
+emit("query.integer_suffix", normalizeRows(d.q(
+  '[:find ?e :where [?e "age" ?age] [(> ?age 31N)]]', firstDb)));
+emit("query.scalar_not", normalizeRows(d.q(
+  '[:find ?f :in $ ?p :where [?p "friend" ?f] (not [?p "banned" ?b])]', firstDb, 1)));
+emit("query.scalar_not_join", normalizeRows(d.q(
+  '[:find ?f :in $ ?p :where [?p "friend" ?f] (not-join [?p] [?p "banned" _])]', firstDb, 1)));
 emit("pull.friend", d.pull(firstDb, '["name" {"friend" ["name"]}]', 1));
 
 const secondReport = d.transact(conn, [

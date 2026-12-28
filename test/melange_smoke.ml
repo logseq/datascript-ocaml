@@ -77,3 +77,8 @@ let () =
   collect_garbage storage;
   if (Option.get (find_datom before Eavt ~e:1 ())).v <> String "before" then
     failwith "GC lost a live snapshot"
+
+let () =
+  match read_edn "[9223372036854775808N -9223372036854775809N]" with
+  | QueryFormVector [ QueryFormFloat hi; QueryFormFloat lo ] when hi = 0x1p63 && lo = -.0x1p63 -> ()
+  | _ -> fail "Out-of-range EDN integers must not wrap around"
