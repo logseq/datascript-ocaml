@@ -75,19 +75,14 @@ let normalize_stored_datom_with value_type datom =
     { datom with v = Instant millis }
   | Some InstantType, Instant _ -> datom
   | Some NumberType, Int64 value ->
-    (* transit-json writes integral floats as bare JSON numbers and its
-       reader normalizes them back to integers, so the Float tag of an
-       integral float is lost on the wire. Upstream cljs has a single
-       number type (a double), so the canonical representation of a
-       number-typed value is Float; rebuild it when the round trip is
-       exact. Genuinely large ints that float64 cannot represent exactly
-       keep their Int64 tag - converting them would corrupt the value
-       itself, not just the tag. *)
-    let float = Int64.to_float value in
-    if Float.abs float < 9.223372036854775808e18 && Int64.equal (Int64.of_float float) value then
-      { datom with v = Float float }
-    else
-      datom
+    (* Transit uses bare JSON numbers for safe integers and integral
+       doubles. Restore their NumberType tag only in the safe range.
+       Even an exactly representable integer such as 2^53 must stay an
+       Int64, since a mixed comparison would round its neighbour to it. *)
+    if Int64.compare value (-9_007_199_254_740_991L) >= 0
+       && Int64.compare value 9_007_199_254_740_991L <= 0
+    then { datom with v = Float (Int64.to_float value) }
+    else datom
   | Some TupleType, Vector values ->
     { datom with v = Tuple (List.map (fun value -> Some value) values) }
   | Some TupleType, List values ->

@@ -103,6 +103,39 @@ let test_large_integral_float () =
   let restored = roundtrip_via_sqlite "large18" ~schema [ Add (Entity_id 1, "person/age", Float 1e18) ] in
   expect_float "large integral float 1e18 inline tail" 1e18 (value_of restored 1 "person/age")
 
+let test_number_identity_boundaries () =
+  let attr = { number_attr with unique = Some Identity } in
+  let schema = [ "serial", attr ] in
+  let values =
+    [ 9_007_199_254_740_992L; 9_007_199_254_740_993L
+    ; -9_007_199_254_740_992L; -9_007_199_254_740_993L
+    ; 1_000_000_000_000_000_000L; 1_000_000_000_000_000_001L
+    ; Int64.min_int; Int64.max_int
+    ]
+  in
+  let check label db =
+    List.iteri
+      (fun i value ->
+        let e = i + 1 in
+        if entid db "serial" (Int64 value) <> Some e then
+          failf "%s: wrong identity for %Ld" label value;
+        (match value_of db e "serial" with
+         | Int64 actual when Int64.equal actual value -> ()
+         | _ -> failf "%s: lost exact value %Ld" label value);
+        match List.of_seq (datoms db Avet ~a:"serial" ~v:(Int64 value) ()) with
+        | [ d ] when d.e = e -> ()
+        | _ -> failf "%s: incorrect AVET matches for %Ld" label value)
+      values
+  in
+  with_sqlite_storage "serial" (fun storage ->
+    let conn = create_conn ~schema ~storage () in
+    let ops = List.mapi (fun i value -> Add (Entity_id (i + 1), "serial", Int64 value)) values in
+    ignore (transact_conn conn ops);
+    check "live" (conn_db conn);
+    check "tail" (Option.get (restore storage));
+    ignore (store ~storage (conn_db conn));
+    check "snapshot" (Option.get (restore storage)))
+
 let test_non_integral_float_control () =
   let restored = roundtrip_via_sqlite "nonint" ~schema (seed_compacted (Float (-17.5))) in
   expect_float "non-integral float control" (-17.5) (value_of restored 1 "person/age")
@@ -175,6 +208,7 @@ let () =
   test_float_zero ();
   test_negative_float_zero ();
   test_large_integral_float ();
+  test_number_identity_boundaries ();
   test_non_integral_float_control ();
   test_untyped_int64_unaffected ();
   test_tags_survive_compaction ();
