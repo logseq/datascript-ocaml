@@ -832,6 +832,36 @@ let test_sqlite_storage_raw_layout_after_transact () =
                       [?e :friend ?friend]
                       [?friend :name ?friend-name]]"))
 
+let test_sqlite_storage_exact_refs () =
+  if Datascript_sqlite_codec.value_to_transit (Ref 42) <> Transit.Int 42 then
+    failwith "Small references must keep their ordinary Transit integer representation";
+  let test id =
+    with_temp_db (fun path ->
+      let with_storage f =
+        let session = Datascript_sqlite.open_session path in
+        Fun.protect
+          ~finally:(fun () -> Datascript_sqlite.close session)
+          (fun () -> f (Datascript_sqlite.storage session))
+      in
+      let check storage label =
+        let db = Option.get (restore storage) in
+        assert_equal_triples label [ 1, "x", Ref id ] (datoms db Eavt ~a:"x" ())
+      in
+      with_storage (fun storage ->
+        let conn = create_conn ~storage () in
+        ignore (transact_conn conn [ Add (Entity_id 1, "x", Int64 (Int64.of_int id)) ]);
+        ignore (reset_schema conn (schema_of_edn_string "{:x {:db/valueType :db.type/ref}}"));
+        check storage "Restored ref after schema change";
+        (* An unrelated change rewrites the page with the normalized Ref. *)
+        ignore (transact_conn conn [ Add (Entity_id 2, "y", Int64 1L) ]);
+        ignore (store ~storage (db conn)));
+      with_storage (fun storage -> check storage "Restored ref after page rewrite"))
+  in
+  test 42;
+  if Sys.int_size = 63 then
+    let large = Int64.to_int 9_007_199_254_740_993L in
+    List.iter test [ large; -large; max_int; min_int ]
+
 let test_sqlite_storage_exact_transaction_ids () =
   let legacy =
     Transit.Array [Transit.Int 1; Transit.Keyword "name"; Transit.String "Ada"; Transit.Int min_int]
@@ -3162,6 +3192,7 @@ let () =
   test_sqlite_codec_instant_uuid_transit_reps ();
   test_sqlite_storage_raw_layout_after_transact ();
   test_sqlite_storage_tail_unique_transfer ();
+  test_sqlite_storage_exact_refs ();
   test_sqlite_storage_exact_transaction_ids ();
   test_sqlite_storage_does_not_require_sqlite3_binary ();
   test_sqlite_storage_store_and_delete_are_separate ();

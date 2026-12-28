@@ -203,7 +203,13 @@ let rec value_to_transit = function
   | Uuid value -> Transit.Uuid value
   | Instant value -> Transit.Date value
   | Regex value -> Transit.Tagged ("regex", Transit.String value)
-  | Ref entity_id -> Transit.Int entity_id
+  | Ref entity_id ->
+      (* Changing an attribute to RefType can turn a stored Int64 into a
+         full-width OCaml int. Keep small refs unchanged and let Transit
+         tag IDs outside the safe JSON integer range on the next write. *)
+      let id = Int64.of_int entity_id in
+      if Int64.abs id <= 9_007_199_254_740_991L then Transit.Int entity_id
+      else Transit.Int64 id
   | List values -> Transit.List (List.map value_to_transit values)
   | Vector values -> Transit.Array (List.map value_to_transit values)
   | Map entries ->
