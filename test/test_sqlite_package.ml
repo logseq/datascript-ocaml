@@ -39,6 +39,17 @@ let test_wide_numbers () =
   in
   require (Codec.decode legacy = expected) "legacy Transit numbers lost precision or type";
   require (Codec.decode (Codec.encode expected) = expected) "Transit numbers changed on rewrite";
+  let cached_map key expected_key =
+    let wire = Printf.sprintf
+      {|[[[1,"~:amount",["^ ",%s,"~i9223372036854775807","~:nested","^1"],536870912]]]|} key
+    in
+    let entries = [ expected_key, Int64 Int64.max_int; Keyword "nested", Keyword "nested" ] in
+    require (Codec.decode wire = Storage_tail [[amount 1 (Map entries)]])
+      ("numeric map key changed the Transit cache: " ^ key)
+  in
+  cached_map "1e18" (Float 1e18);
+  cached_map "9007199254740993" (Int64 9007199254740993L);
+  cached_map "-9007199254740993" (Int64 (-9007199254740993L));
   let values =
     [ Float (-0x1p63); Float (Float.pred 0x1p63); Float 0x1p63; Float (Float.succ 0x1p63)
     ; Float 1e18; Float 0x1p53; Float (-0x1p53); Int64 Int64.min_int; Int64 Int64.max_int ]
