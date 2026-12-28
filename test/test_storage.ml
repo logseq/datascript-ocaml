@@ -193,6 +193,11 @@ let test_file_write_failure () =
       | exception (Sys_error _ | Unix.Unix_error _) -> ());
     if Sys.readdir dir <> [|"31.bin"|] || storage.storage_restore "1" <> Some first then
       failwith "failed batch changed earlier addresses or leaked staging files";
+    let mask = Unix.umask 0o400 in
+    Fun.protect ~finally:(fun () -> ignore (Unix.umask mask)) (fun () ->
+      storage.storage_store ["1", first; "1", second]);
+    if Sys.readdir dir <> [|"31.bin"|] then
+      failwith "restrictive umask prevented cleanup";
     storage.storage_store ["1", first; "2", first; "1", second];
     if storage.storage_restore "1" <> Some second || storage.storage_restore "2" <> Some first then
       failwith "retry did not preserve batch order";
