@@ -410,4 +410,32 @@ let payload_of_transit = function
 (* cljs datascript writes storage payloads in transit's non-verbose JSON
    mode: maps as ["^ ",k,v] arrays with the write cache's ^N refs *)
 let encode payload = payload |> payload_to_transit |> Transit.to_string ~mode:Transit.Normal
-let decode content = content |> Transit.of_string |> payload_of_transit
+
+(* Transit normalizes integral JSON doubles to integers. Outside the safe
+   range this loses the distinction from ~i, and on arm64 the float 2^63
+   becomes Int64.max_int because that integer rounds back to 2^63. *)
+let rec has_wide_integer = function
+  | Transit.Int64 i -> i < -9007199254740991L || i > 9007199254740991L
+  | Array xs | List xs | Set xs -> List.exists has_wide_integer xs
+  | Map xs -> List.exists (fun (k, v) -> has_wide_integer k || has_wide_integer v) xs
+  | Tagged (_, v) -> has_wide_integer v
+  | _ -> false
+
+(* Use the standard Transit double escape for wide floating-point tokens
+   only. Raw JSON retains integer literals, strings and cache references. *)
+let rec protect_doubles (json : Yojson.Raw.t) : Yojson.Raw.t =
+  match json with
+  | `Floatlit text ->
+      let f = float_of_string text in
+      if Float.is_finite f && Float.abs f >= 0x1p53 then `Stringlit ("\"~d" ^ text ^ "\"")
+      else json
+  | `List xs -> `List (List.map protect_doubles xs)
+  | `Assoc xs -> `Assoc (List.map (fun (k, v) -> k, protect_doubles v) xs)
+  | _ -> json
+
+let decode content =
+  let payload = Transit.of_string content in
+  if has_wide_integer payload then
+    content |> Yojson.Raw.from_string |> protect_doubles |> Yojson.Raw.to_string
+    |> Transit.of_string |> payload_of_transit
+  else payload_of_transit payload

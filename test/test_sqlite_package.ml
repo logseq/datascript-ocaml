@@ -20,6 +20,40 @@ let indexed =
   ; tuple_types = None
   }
 
+let test_wide_numbers () =
+  let module Codec = Datascript_sqlite_codec in
+  let legacy =
+    {|[[[1,"~:amount",9.223372036854776e+18,536870912],
+        [2,"^0","~i9223372036854775807",536870912],
+        [3,"^0",["^ ","~:nested",[9007199254740992.0,-1e18,"~i9007199254740992",
+           "~~d9.223372036854776e+18","quoted \"9.223372036854776e+18\""]],536870912]]]|}
+  in
+  let amount e v = datom ~e ~a:"amount" ~v () in
+  let nested =
+    Vector [ Float 0x1p53; Float (-1e18); Int64 9007199254740992L
+           ; String "~d9.223372036854776e+18"; String {|quoted "9.223372036854776e+18"|} ]
+  in
+  let expected = Storage_tail
+    [[ amount 1 (Float 0x1p63); amount 2 (Int64 Int64.max_int)
+     ; amount 3 (Map [Keyword "nested", nested]) ]]
+  in
+  require (Codec.decode legacy = expected) "legacy Transit numbers lost precision or type";
+  require (Codec.decode (Codec.encode expected) = expected) "Transit numbers changed on rewrite";
+  let values =
+    [ Float (-0x1p63); Float (Float.pred 0x1p63); Float 0x1p63; Float (Float.succ 0x1p63)
+    ; Float 1e18; Float 0x1p53; Float (-0x1p53); Int64 Int64.min_int; Int64 Int64.max_int ]
+  in
+  let path = temp_db_path "datascript-wide-numbers" in
+  let session = Datascript_sqlite.open_session path in
+  Fun.protect
+    ~finally:(fun () -> Datascript_sqlite.close session; Sys.remove path)
+    (fun () ->
+      let storage = Datascript_sqlite.storage session in
+      let facts = List.mapi (fun i value -> amount (i + 1) value) values in
+      ignore (store ~storage (init_db facts));
+      let restored = Option.get (restore storage) in
+      require (List.of_seq (datoms restored Eavt ()) = facts) "SQLite changed wide numbers")
+
 let test_storage_roundtrip () =
   let path = temp_db_path "datascript-sqlite-package" in
   let session = Datascript_sqlite.open_session path in
@@ -116,6 +150,7 @@ let test_session_close_blocks_use () =
         "expected closed session error message"
 
 let () =
+  test_wide_numbers ();
   test_storage_roundtrip ();
   test_delete_batch_is_atomic ();
   test_gc_preserves_deferred_sqlite_reads ();
