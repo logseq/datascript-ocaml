@@ -15,10 +15,11 @@ let days_from_civil year month day =
   (era * 146097) + day_of_era - 719468
 
 let parse_instant_millis value =
+  let invalid () = invalid_arg ("invalid #inst literal: " ^ value) in
   let length = String.length value in
   if length < 20 || value.[4] <> '-' || value.[7] <> '-' || value.[10] <> 'T'
      || value.[13] <> ':' || value.[16] <> ':'
-  then invalid_arg ("invalid #inst literal: " ^ value);
+  then invalid ();
   let year = parse_int_slice value 0 4 in
   let month = parse_int_slice value 5 2 in
   let day = parse_int_slice value 8 2 in
@@ -26,18 +27,22 @@ let parse_instant_millis value =
   let minute = parse_int_slice value 14 2 in
   let second = parse_int_slice value 17 2 in
   let millis, timezone_index =
-    if length > 20 && value.[19] = '.' then
-      let rec scan index =
-        if index >= length || value.[index] = 'Z' || value.[index] = '+' || value.[index] = '-' then index
-        else scan (index + 1)
+    if value.[19] = '.' then
+      (* The place value reaches zero after three digits, but all later
+         characters in the fraction must still be decimal digits. *)
+      let rec scan index millis place =
+        if index = length then millis, index
+        else
+          match value.[index] with
+          | '0' .. '9' as c ->
+            let digit = Char.code c - Char.code '0' in
+            scan (index + 1) (millis + (digit * place)) (place / 10)
+          | 'Z' | '+' | '-' -> millis, index
+          | _ -> invalid ()
       in
-      let stop = scan 20 in
-      let digits = String.sub value 20 (stop - 20) in
-      let millis_digits =
-        if String.length digits >= 3 then String.sub digits 0 3
-        else digits ^ String.make (3 - String.length digits) '0'
-      in
-      int_of_string millis_digits, stop
+      let millis, stop = scan 20 0 100 in
+      if stop = 20 then invalid ();
+      millis, stop
     else
       0, 19
   in
