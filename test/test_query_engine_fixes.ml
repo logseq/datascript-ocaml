@@ -1083,6 +1083,20 @@ let test_not_over_recursive_ref_rule () =
     (q_string ~inputs:[ Arg_rules rules ] db
        "[:find ?b :in $ % :where [?b :block/parent _] (not (has-ref ?b 9))]")
 
+let test_negation_with_scalar_input () =
+  let db = empty_db ~schema:(schema_of_edn_string "{:friend {:db/valueType :db.type/ref}}") ()
+    |> db_with_string "[{:db/id 1 :friend 2 :banned true} {:db/id 3 :friend 2}]" in
+  List.iter (fun clause ->
+    let query = "[:find ?f :in $ ?p :where [?p :friend ?f] " ^ clause ^ "]" in
+    let run p = q_string ~inputs:[Arg_scalar (Result_value (Int64 p))] db query in
+    assert_rows ("exclude banned person " ^ clause) [] (run 1L);
+    assert_rows ("keep allowed person " ^ clause) [[Result_entity 2]] (run 3L))
+    [ "(not [?p :banned ?b])"
+    ; "(not-join [?p] [?p :banned _])"
+    ; "(not-join [?p] [?p :banned ?f])"
+    ; "[(> ?f 0)] (not [?p :banned ?b])"
+    ]
+
 let test_query_timeout () =
   let db = empty_db () in
   let query = "[:find ?x :in ?f :where [(?f) ?x] :timeout 100]" in
@@ -1109,6 +1123,7 @@ let () =
     ; "recursive_rule_swapped_args", test_recursive_rule_swapped_args
     ; "logseq_parent_rule", test_logseq_parent_rule
     ; "recursive_rule_bound_head_arg", test_recursive_rule_bound_head_arg
+    ; "negation_with_scalar_input", test_negation_with_scalar_input
     ; "in_scalar_result_entity", test_in_scalar_result_entity
     ; "mutually_recursive_rules", test_mutually_recursive_rules
     ; "rule_joined_with_clauses", test_rule_joined_with_clauses

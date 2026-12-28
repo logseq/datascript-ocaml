@@ -339,6 +339,21 @@ let () =
   emit "tx.first.datoms" (datoms_json first_report.tx_data);
   emit "datoms.eavt.after_first" (datoms_json (datoms first_db Eavt ()));
   emit "query.names_ages" (query_rows_json (q_string first_db "[:find ?n ?a :where [?e :name ?n] [?e :age ?a]]"));
+  let emit_query ?(inputs = []) name query =
+    emit name (query_rows_json (q_string ~inputs first_db query))
+  in
+  emit_query "query.dynamic_ref"
+    ~inputs:[ Arg_scalar (Result_value (Int64 2L))
+            ; Arg_collection [ Result_value (Keyword "friend"); Result_value (Keyword "age") ] ]
+    "[:find ?e :in $ ?v [?a ...] :where [?e ?a ?v]]";
+  emit_query "query.regex_alternation"
+    {|[:find ?e :where [?e :name ?n] [(re-pattern "Ivan|John") ?re] (not [(re-find ?re ?n)])]|};
+  emit_query "query.integer_suffix" "[:find ?e :where [?e :age ?age] [(> ?age 31N)]]";
+  let inputs = [ Arg_scalar (Result_value (Int64 1L)) ] in
+  emit_query "query.scalar_not" ~inputs
+    "[:find ?f :in $ ?p :where [?p :friend ?f] (not [?p :banned ?b])]";
+  emit_query "query.scalar_not_join" ~inputs
+    "[:find ?f :in $ ?p :where [?p :friend ?f] (not-join [?p] [?p :banned _])]";
   (match pull first_db [ Pull_attr "name"; Pull_ref ("friend", [ Pull_attr "name" ]) ] (Entity_id 1) with
    | Some entity -> emit "pull.friend" (pulled_entity_json entity)
    | None -> emit "pull.friend" json_null);
