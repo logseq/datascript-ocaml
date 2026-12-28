@@ -52,6 +52,28 @@ let write_payloads dir entries =
         Unix.rmdir staging
       with Sys_error _ | Unix.Unix_error _ -> ()
   in
+  let preserve_mode path (old : Unix.stats) =
+    let fresh = Unix.stat path in
+    if old.st_uid <> fresh.st_uid || old.st_gid <> fresh.st_gid then
+      Unix.chown path old.st_uid old.st_gid;
+    Unix.chmod path (old.st_perm land 0o777)
+  in
+  let save_previous path backup info =
+    try Unix.link path backup with
+    | Unix.Unix_error ((Unix.EOPNOTSUPP | Unix.ENOSYS | Unix.EPERM | Unix.EMLINK), _, _) ->
+      (* Some writable filesystems do not support hard links. Copy in
+         bounded chunks and finish the backup before publishing anything. *)
+      In_channel.with_open_bin path (fun source ->
+        Out_channel.with_open_bin backup (fun dest ->
+          let buf = Bytes.create 65536 in
+          let rec copy () =
+            let n = input source buf 0 (Bytes.length buf) in
+            if n > 0 then (output dest buf 0 n; copy ())
+          in
+          copy ();
+          flush dest));
+      preserve_mode backup info
+  in
   let stage i (address, payload) =
     let path = storage_payload_path dir address in
     let temp = Filename.concat staging (string_of_int i) in
@@ -68,22 +90,23 @@ let write_payloads dir entries =
     Fun.protect ~finally:(fun () -> close_out_noerr channel) (fun () ->
       Marshal.to_channel channel payload [];
       close_out channel);
-    Option.iter (fun (old : Unix.stats) ->
-      let fresh = Unix.stat temp in
-      if old.st_uid <> fresh.st_uid || old.st_gid <> fresh.st_gid then
-        Unix.chown temp old.st_uid old.st_gid;
-      Unix.chmod temp (old.st_perm land 0o777)) previous;
+    Option.iter (preserve_mode temp) previous;
     let backup =
       match previous, entries with
-      | Some _, _ :: _ :: _ ->
+      | Some info, _ :: _ :: _ ->
         let backup = temp ^ ".old" in
-        Unix.link path backup;
+        save_previous path backup info;
         Some backup
       | _ -> None
     in
     temp, path, backup
   in
   Fun.protect ~finally:cleanup (fun () ->
+    (* Directory enumeration during cleanup requires owner read access
+       even if the process umask removed it during creation. *)
+    let mode = (Unix.stat staging).st_perm in
+    if mode land 0o700 <> 0o700 then
+      Unix.chmod staging ((mode land 0o2000) lor 0o700);
     let staged = List.mapi stage entries in
     let published = ref [] in
     try
