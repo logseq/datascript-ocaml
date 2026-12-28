@@ -83,6 +83,39 @@ let restore_counting_storage storage =
 
 let reset_writes writes = writes := []
 
+(* Both writes start with a fresh process-local address allocator. The
+   intervening reader deliberately leaves all three indexes deferred. *)
+let () =
+  match Sys.argv with
+  | [| _; "--replace-database"; dir; value |] ->
+    let storage = file_storage dir in
+    let db = init_db [datom ~e:1 ~a:"name" ~v:(String value) ()] in
+    ignore (store ~storage db);
+    exit 0
+  | _ -> ()
+
+let test_fresh_process_store () =
+  let dir = Filename.temp_dir "datascript-append" ".test" in
+  let replace value =
+    let exe = Sys.executable_name in
+    let args = [|exe; "--replace-database"; dir; value|] in
+    let child = Unix.create_process exe args Unix.stdin Unix.stdout Unix.stderr in
+    if snd (Unix.waitpid [] child) <> Unix.WEXITED 0 then failwith "replacement failed"
+  in
+  Fun.protect ~finally:(fun () -> remove_dir_if_exists dir) (fun () ->
+    replace "first";
+    let storage = file_storage dir in
+    let before = Option.get (restore storage) in
+    replace "second";
+    let after = Option.get (restore storage) in
+    let check expected db =
+      List.iter (fun index ->
+        assert_equal_triples "replacement changed a deferred snapshot"
+          [1, "name", String expected] (datoms db index ())) [Eavt; Aevt]
+    in
+    check "first" before;
+    check "second" after)
+
 let test_storage__test_basics () =
   let storage = memory_storage () in
   let db = small_db () in
@@ -827,6 +860,7 @@ let () =
   test_storage__test_restore_keeps_snapshot_counts ();
   test_storage__test_restore_counts_after_tail ();
   test_storage__test_empty_and_missing_count_metadata ();
+  test_fresh_process_store ();
   test_storage__test_basics ();
   test_storage__test_upstream_wire_addresses ();
   test_storage__test_file_storage ();

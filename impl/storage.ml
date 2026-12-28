@@ -328,6 +328,12 @@ let batch_node_writes (storage : storage) : storage =
   }
 
 let store_to_storage db storage =
+  (* A replacement can be the first operation in a new process. Observe
+     the destination's high-water mark before PSet.store assigns any new
+     addresses, even when the caller never restored the database. *)
+  (match storage.storage_restore root_address with
+   | Some (Storage_root root) -> note_storage_root root
+   | Some (Storage_node _ | Storage_tail _) | None -> ());
   let pending_entries = ref [] in
   let node_storage = buffered_node_storage pending_entries in
   let eavt_address = store_index node_storage Eavt db.eavt_index in
