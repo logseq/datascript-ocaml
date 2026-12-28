@@ -85,7 +85,16 @@ let file_storage dir =
 
 let str_pattern_of_pattern pattern =
   let buffer = Buffer.create (String.length pattern) in
+  (* Str counts every group, including groups introduced for (?:...). *)
+  let groups = ref 0 in
+  let captures = Array.init 10 Fun.id in
+  let capture_count = ref 0 in
   let add_escaped = function
+    | '1' .. '9' as ch ->
+      let n = Char.code ch - Char.code '0' in
+      Buffer.add_char buffer '\\';
+      Buffer.add_string buffer (string_of_int captures.(n))
+    | ('|' | '(' | ')') as ch -> Buffer.add_char buffer ch
     | 'd' -> Buffer.add_string buffer "[0-9]"
     | 'D' -> Buffer.add_string buffer "[^0-9]"
     | 's' -> Buffer.add_string buffer "[ \t\n\r\012]"
@@ -109,6 +118,21 @@ let str_pattern_of_pattern pattern =
       else
         match ch with
         | '\\' -> loop (index + 1) in_char_class true
+        (* Str uses escaped alternation and grouping outside character classes. *)
+        | ('|' | ')') when not in_char_class ->
+          Buffer.add_char buffer '\\';
+          Buffer.add_char buffer ch;
+          loop (index + 1) false false
+        | '(' when not in_char_class ->
+          Buffer.add_string buffer "\\(";
+          incr groups;
+          if index + 2 < String.length pattern
+             && pattern.[index + 1] = '?' && pattern.[index + 2] = ':' then
+            loop (index + 3) false false
+          else (
+            incr capture_count;
+            if !capture_count < Array.length captures then captures.(!capture_count) <- !groups;
+            loop (index + 1) false false)
         | '[' ->
           Buffer.add_char buffer ch;
           loop (index + 1) true false
@@ -122,10 +146,8 @@ let str_pattern_of_pattern pattern =
   loop 0 false false;
   Buffer.contents buffer
 
-(* [Str] treats bare parentheses and other grouping syntax as literals, so
-   patterns JavaScript rejects compile fine after translation. Validate the
-   JavaScript syntax first, reporting the same message shape V8 produces so
-   callers see "Invalid regular expression: /<pattern>/: <reason>". *)
+(* Validate JavaScript syntax before translation so errors refer to the
+   original pattern and follow V8's message format. *)
 let validate_regex pattern =
   let invalid reason =
     invalid_arg
