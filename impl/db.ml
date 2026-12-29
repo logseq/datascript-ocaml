@@ -108,30 +108,6 @@ let build_avet_index schema datoms =
   |> List.filter (fun d -> Schema.schema_attr_is_avet_accessible schema d.a)
   |> build_index Avet
 
-let datoms_by_attr datoms =
-  let table = Hashtbl.create 1024 in
-  List.iter
-    (fun datom ->
-      let existing = Option.value (Hashtbl.find_opt table datom.a) ~default:[] in
-      Hashtbl.replace table datom.a (datom :: existing))
-    datoms;
-  Hashtbl.iter (fun attr datoms -> Hashtbl.replace table attr (List.rev datoms)) table;
-  table
-
-let invalidate_attr_tables db =
-  if
-    Hashtbl.length db.aevt_by_attr = 0
-    && Hashtbl.length db.avet_by_attr = 0
-    && Hashtbl.length db.eavt_entity_memo = 0
-  then db
-  else
-    { db with
-      aevt_by_attr = Hashtbl.create 0
-    ; avet_by_attr = Hashtbl.create 0
-  ; eavt_entity_memo = Hashtbl.create 0
-  ; avet_scan_memo = Hashtbl.create 0
-    }
-
 let set_indexes_from_datoms db datoms =
   let eavt_index = build_index Eavt datoms in
   let aevt_index = build_index Aevt datoms in
@@ -152,8 +128,8 @@ let set_indexes_from_datoms db datoms =
   ; eavt_index
   ; aevt_index
   ; avet_index
-  ; aevt_by_attr = datoms_by_attr (PSet.to_list aevt_index)
-  ; avet_by_attr = datoms_by_attr (PSet.to_list avet_index)
+  ; aevt_by_attr = Hashtbl.create 0
+  ; avet_by_attr = Hashtbl.create 0
   ; eavt_entity_memo = Hashtbl.create 0
   ; avet_scan_memo = Hashtbl.create 0
   ; duplicate_datoms
@@ -171,34 +147,99 @@ let eavt_datoms db =
 let refresh_indexes db =
   set_indexes_from_datoms db (eavt_datoms db)
 
-let add_datoms_to_index include_datom datoms index_set =
-  List.fold_left
-    (fun index_set datom ->
-      if include_datom datom then PSet.add datom index_set else index_set)
-    index_set
-    datoms
+let compare_eavt_datom = Util.compare_datom Eavt
+let compare_aevt_datom = Util.compare_datom Aevt
+let compare_avet_datom = Util.compare_datom Avet
+
+let array_is_sorted cmp arr =
+  let n = Array.length arr in
+  let rec loop i =
+    if i >= n then true
+    else if cmp arr.(i - 1) arr.(i) <= 0 then loop (i + 1)
+    else false
+  in
+  loop 1
+
+let sort_array_if_needed cmp arr =
+  if Array.length arr > 1 && not (array_is_sorted cmp arr) then
+    Array.sort cmp arr
+
+(* Index mutations must not carry memoized scan results into the new db
+   value: entries captured before the mutation would be stale. The tables
+   themselves are shared with prior immutable db values, so the correct
+   move is to give the mutated db fresh empty tables and let scans refill
+   them — prior db values keep their own tables and stay correct. *)
+let with_fresh_scan_memos db =
+  { db with
+    aevt_by_attr = Hashtbl.create 0
+  ; avet_by_attr = Hashtbl.create 0
+  ; eavt_entity_memo = Hashtbl.create 0
+  ; avet_scan_memo = Hashtbl.create 0
+  }
+
+let add_datom_batch_to_indexes db datoms =
+  match datoms with
+  | [] -> db
+  | [ datom ] ->
+    let avet_index =
+      if Schema.schema_attr_is_avet_accessible db.schema datom.a then
+        PSet.add datom db.avet_index
+      else
+        db.avet_index
+    in
+    { (with_fresh_scan_memos db) with
+      eavt_index = PSet.add datom db.eavt_index
+    ; aevt_index = PSet.add datom db.aevt_index
+    ; avet_index
+    ; max_datom_e = max db.max_datom_e datom.e
+    }
+  | _ ->
+    let all_arr = Array.of_list datoms in
+    let n = Array.length all_arr in
+    let max_datom_e = ref db.max_datom_e in
+    let avet_count = ref 0 in
+    for i = 0 to n - 1 do
+      let d = all_arr.(i) in
+      if d.e > !max_datom_e then max_datom_e := d.e;
+      if Schema.schema_attr_is_avet_accessible db.schema d.a then incr avet_count
+    done;
+    let avet_index =
+      let m = !avet_count in
+      if m = 0 then db.avet_index
+      else if m = 1 then
+        let rec find_one i =
+          let d = all_arr.(i) in
+          if Schema.schema_attr_is_avet_accessible db.schema d.a then d
+          else find_one (i + 1)
+        in
+        PSet.add (find_one 0) db.avet_index
+      else (
+        let avet_arr = Array.make m all_arr.(0) in
+        let w = ref 0 in
+        for i = 0 to n - 1 do
+          let d = all_arr.(i) in
+          if Schema.schema_attr_is_avet_accessible db.schema d.a then (
+            avet_arr.(!w) <- d;
+            incr w)
+        done;
+        sort_array_if_needed compare_avet_datom avet_arr;
+        PSet.add_sorted_array avet_arr db.avet_index)
+    in
+    sort_array_if_needed compare_eavt_datom all_arr;
+    let eavt_index = PSet.add_sorted_array all_arr db.eavt_index in
+    sort_array_if_needed compare_aevt_datom all_arr;
+    let aevt_index = PSet.add_sorted_array all_arr db.aevt_index in
+    { (with_fresh_scan_memos db) with
+      eavt_index
+    ; aevt_index
+    ; avet_index
+    ; max_datom_e = !max_datom_e
+    }
 
 let refresh_indexes_with_added_datoms db added_datoms =
-  let max_datom_e = List.fold_left (fun max_e d -> max max_e d.e) db.max_datom_e added_datoms in
-  { db with
-    eavt_index = add_datoms_to_index (fun _ -> true) added_datoms db.eavt_index
-  ; aevt_index = add_datoms_to_index (fun _ -> true) added_datoms db.aevt_index
-  ; avet_index =
-      add_datoms_to_index
-        (fun d -> Schema.schema_attr_is_avet_accessible db.schema d.a)
-        added_datoms
-        db.avet_index
-  ; duplicate_datoms = db.duplicate_datoms
-  ; duplicate_aevt_datoms = db.duplicate_aevt_datoms
-  ; duplicate_avet_datoms = db.duplicate_avet_datoms
-  ; duplicate_eavt_by_entity = db.duplicate_eavt_by_entity
-  ; duplicate_aevt_by_attr = db.duplicate_aevt_by_attr
-  ; duplicate_avet_by_attr = db.duplicate_avet_by_attr
-  ; max_datom_e
-  }
-  |> invalidate_attr_tables
+  add_datom_batch_to_indexes db added_datoms
 
-let find_active_datom_by_fact db datom =
+let find_active_datom_by_fact_in db eavt_index datom =
   let bound = { datom with tx = tx0; added = true } in
   let compare_to_fact left right =
     let cmp = compare left.e right.e in
@@ -214,10 +255,12 @@ let find_active_datom_by_fact db datom =
       Util.compare_datom Eavt left right
   in
   let duplicate_matches =
-    Option.value (Hashtbl.find_opt db.duplicate_eavt_by_entity datom.e) ~default:[]
-    |> List.filter (fun active -> active.a = datom.a && value_equal active.v datom.v)
+    if db.duplicate_datoms = [] then []
+    else
+      Option.value (Hashtbl.find_opt db.duplicate_eavt_by_entity datom.e) ~default:[]
+      |> List.filter (fun active -> active.a = datom.a && value_equal active.v datom.v)
   in
-  match PSet.slice ~from_:bound ~to_:bound ~cmp db.eavt_index @ duplicate_matches with
+  match PSet.slice ~from_:bound ~to_:bound ~cmp eavt_index @ duplicate_matches with
   | [] -> None
   | first :: rest ->
     Some
@@ -225,31 +268,6 @@ let find_active_datom_by_fact db datom =
          (fun best d -> if Util.compare_datom Eavt d best < 0 then d else best)
          first
          rest)
-
-(* Index mutations must not carry memoized scan results into the new db
-   value: entries captured before the mutation would be stale. The tables
-   themselves are shared with prior immutable db values, so the correct
-   move is to give the mutated db fresh empty tables and let scans refill
-   them — prior db values keep their own tables and stay correct. *)
-let with_fresh_scan_memos db =
-  { db with
-    aevt_by_attr = Hashtbl.create 0
-  ; avet_by_attr = Hashtbl.create 0
-  ; eavt_entity_memo = Hashtbl.create 0
-  ; avet_scan_memo = Hashtbl.create 0
-  }
-
-let add_datom_to_indexes db datom =
-  { (with_fresh_scan_memos db) with
-    eavt_index = PSet.add datom db.eavt_index
-  ; aevt_index = PSet.add datom db.aevt_index
-  ; avet_index =
-      if Schema.schema_attr_is_avet_accessible db.schema datom.a then
-        PSet.add datom db.avet_index
-      else
-        db.avet_index
-  ; max_datom_e = max db.max_datom_e datom.e
-  }
 
 let remove_facts_from_duplicate_tables db actives =
   (* Retraction removes the fact entirely, so every stored copy — including
@@ -295,26 +313,43 @@ let remove_facts_from_duplicate_tables db actives =
       }
 
 let refresh_indexes_with_tx_data db tx_data =
-  let db, removed_actives =
-    List.fold_left
-      (fun (db, removed) datom ->
-        if datom.added then
-          add_datom_to_indexes db datom, removed
-        else
-          match find_active_datom_by_fact db datom with
-          | None -> db, removed
-          | Some active ->
-            ( { (with_fresh_scan_memos db) with
-                eavt_index = PSet.remove active db.eavt_index
-              ; aevt_index = PSet.remove active db.aevt_index
-              ; avet_index = PSet.remove active db.avet_index
-              }
-            , active :: removed ))
-      (db, [])
-      tx_data
-  in
-  let db = remove_facts_from_duplicate_tables db removed_actives in
-  invalidate_attr_tables db
+  match tx_data with
+  | [] -> db
+  | _ when List.for_all (fun d -> d.added) tx_data ->
+    add_datom_batch_to_indexes db tx_data
+  | _ ->
+    let eavt, aevt, avet, max_datom_e, removed_actives =
+      List.fold_left
+        (fun (eavt, aevt, avet, max_e, removed) datom ->
+          if datom.added then
+            let avet =
+              if Schema.schema_attr_is_avet_accessible db.schema datom.a then
+                PSet.add datom avet
+              else avet
+            in
+            PSet.add datom eavt, PSet.add datom aevt, avet, max max_e datom.e, removed
+          else
+            match find_active_datom_by_fact_in db eavt datom with
+            | None -> eavt, aevt, avet, max_e, removed
+            | Some active ->
+              let avet =
+                if Schema.schema_attr_is_avet_accessible db.schema active.a then
+                  PSet.remove active avet
+                else avet
+              in
+              PSet.remove active eavt, PSet.remove active aevt, avet, max_e, active :: removed)
+        (db.eavt_index, db.aevt_index, db.avet_index, db.max_datom_e, [])
+        tx_data
+    in
+    let db =
+      { (with_fresh_scan_memos db) with
+        eavt_index = eavt
+      ; aevt_index = aevt
+      ; avet_index = avet
+      ; max_datom_e
+      }
+    in
+    remove_facts_from_duplicate_tables db removed_actives
 
 let with_datoms db datoms =
   set_indexes_from_datoms db datoms
