@@ -423,6 +423,8 @@ let find_active_datom_by_fact_in db eavt_index datom =
   let cmp left right =
     if right == bound then
       compare_to_fact left right
+    else if left == bound then
+      -(compare_to_fact right left)
     else
       Util.compare_datom Eavt left right
   in

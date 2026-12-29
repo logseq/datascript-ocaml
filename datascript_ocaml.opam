@@ -27,5 +27,5 @@ build: [
   ]
 ]
 pin-depends: [
-  ["persistent_sorted_set_ocaml.dev" "git+https://github.com/logseq/persistent-sorted-set-ocaml.git#c59476d4d5ec982a51159f5a20e20ba54597100a"]
+  ["persistent_sorted_set_ocaml.dev" "git+https://github.com/logseq/persistent-sorted-set-ocaml.git#a2e20b94a4cbd4c7f0a66176c22ebbc296368523"]
 ]
