@@ -177,6 +177,77 @@ let with_fresh_scan_memos db =
   ; avet_scan_memo = Hashtbl.create 0
   }
 
+let compare_eavt_same_e left right =
+  let cmp = Util.compare_attr left.a right.a in
+  if cmp <> 0 then cmp
+  else
+    let cmp = Util.compare_value left.v right.v in
+    if cmp <> 0 then cmp else Int.compare left.tx right.tx
+
+let compare_aevt_same_a left right =
+  let cmp = Int.compare left.e right.e in
+  if cmp <> 0 then cmp
+  else
+    let cmp = Util.compare_value left.v right.v in
+    if cmp <> 0 then cmp else Int.compare left.tx right.tx
+
+let compare_avet_same_a left right =
+  let cmp = Util.compare_value left.v right.v in
+  if cmp <> 0 then cmp
+  else
+    let cmp = Int.compare left.e right.e in
+    if cmp <> 0 then cmp else Int.compare left.tx right.tx
+
+let array_range_is_sorted cmp arr start len =
+  let stop = start + len in
+  let rec loop i =
+    if i >= stop then true
+    else if cmp (Array.unsafe_get arr (i - 1)) (Array.unsafe_get arr i) <= 0 then loop (i + 1)
+    else false
+  in
+  len <= 1 || loop (start + 1)
+
+let insertion_sort_range cmp arr start stop =
+  for i = start + 1 to stop - 1 do
+    let key = Array.unsafe_get arr i in
+    let j = ref (i - 1) in
+    while !j >= start && cmp (Array.unsafe_get arr !j) key > 0 do
+      Array.unsafe_set arr (!j + 1) (Array.unsafe_get arr !j);
+      decr j
+    done;
+    Array.unsafe_set arr (!j + 1) key
+  done
+
+let sort_eavt_array arr =
+  let n = Array.length arr in
+  if n <= 1 then ()
+  else
+    let rec e_nondecreasing i =
+      if i >= n then true
+      else if (Array.unsafe_get arr (i - 1)).e <= (Array.unsafe_get arr i).e then
+        e_nondecreasing (i + 1)
+      else false
+    in
+    if e_nondecreasing 1 then (
+      let i = ref 0 in
+      while !i < n do
+        let e = (Array.unsafe_get arr !i).e in
+        let j = ref (!i + 1) in
+        while !j < n && (Array.unsafe_get arr !j).e = e do
+          incr j
+        done;
+        let run_len = !j - !i in
+        if run_len > 1 then (
+          if run_len <= 32 then insertion_sort_range compare_eavt_same_e arr !i !j
+          else (
+            let sub = Array.sub arr !i run_len in
+            Array.sort compare_eavt_same_e sub;
+            Array.blit sub 0 arr !i run_len));
+        i := !j
+      done)
+    else
+      sort_array_if_needed compare_eavt_datom arr
+
 let add_datom_batch_to_indexes db datoms =
   match datoms with
   | [] -> db
@@ -187,54 +258,155 @@ let add_datom_batch_to_indexes db datoms =
       else
         db.avet_index
     in
-    { (with_fresh_scan_memos db) with
+    { db with
       eavt_index = PSet.add datom db.eavt_index
     ; aevt_index = PSet.add datom db.aevt_index
     ; avet_index
     ; max_datom_e = max db.max_datom_e datom.e
+    ; aevt_by_attr = Hashtbl.create 0
+    ; avet_by_attr = Hashtbl.create 0
+    ; eavt_entity_memo = Hashtbl.create 0
+    ; avet_scan_memo = Hashtbl.create 0
     }
   | _ ->
     let all_arr = Array.of_list datoms in
     let n = Array.length all_arr in
     let max_datom_e = ref db.max_datom_e in
-    let avet_count = ref 0 in
-    for i = 0 to n - 1 do
-      let d = all_arr.(i) in
-      if d.e > !max_datom_e then max_datom_e := d.e;
-      if Schema.schema_attr_is_avet_accessible db.schema d.a then incr avet_count
-    done;
-    let avet_index =
-      let m = !avet_count in
-      if m = 0 then db.avet_index
-      else if m = 1 then
-        let rec find_one i =
-          let d = all_arr.(i) in
-          if Schema.schema_attr_is_avet_accessible db.schema d.a then d
-          else find_one (i + 1)
-        in
-        PSet.add (find_one 0) db.avet_index
-      else (
-        let avet_arr = Array.make m all_arr.(0) in
-        let w = ref 0 in
-        for i = 0 to n - 1 do
-          let d = all_arr.(i) in
-          if Schema.schema_attr_is_avet_accessible db.schema d.a then (
-            avet_arr.(!w) <- d;
-            incr w)
-        done;
-        sort_array_if_needed compare_avet_datom avet_arr;
-        PSet.add_sorted_array avet_arr db.avet_index)
-    in
-    sort_array_if_needed compare_eavt_datom all_arr;
-    let eavt_index = PSet.add_sorted_array all_arr db.eavt_index in
-    sort_array_if_needed compare_aevt_datom all_arr;
-    let aevt_index = PSet.add_sorted_array all_arr db.aevt_index in
-    { (with_fresh_scan_memos db) with
-      eavt_index
-    ; aevt_index
-    ; avet_index
-    ; max_datom_e = !max_datom_e
-    }
+    if n < 256 then (
+      let avet_count = ref 0 in
+      for i = 0 to n - 1 do
+        let d = Array.unsafe_get all_arr i in
+        if d.e > !max_datom_e then max_datom_e := d.e;
+        if Schema.schema_attr_is_avet_accessible db.schema d.a then incr avet_count
+      done;
+      let avet_index =
+        let m = !avet_count in
+        if m = 0 then db.avet_index
+        else if m = 1 then
+          let rec find_one i =
+            let d = Array.unsafe_get all_arr i in
+            if Schema.schema_attr_is_avet_accessible db.schema d.a then d
+            else find_one (i + 1)
+          in
+          PSet.add (find_one 0) db.avet_index
+        else (
+          let avet_arr = Array.make m (Array.unsafe_get all_arr 0) in
+          let w = ref 0 in
+          for i = 0 to n - 1 do
+            let d = Array.unsafe_get all_arr i in
+            if Schema.schema_attr_is_avet_accessible db.schema d.a then (
+              Array.unsafe_set avet_arr !w d;
+              incr w)
+          done;
+          sort_array_if_needed compare_avet_datom avet_arr;
+          PSet.add_sorted_array avet_arr db.avet_index)
+      in
+      sort_eavt_array all_arr;
+      let eavt_index = PSet.add_sorted_array all_arr db.eavt_index in
+      sort_array_if_needed compare_aevt_datom all_arr;
+      let aevt_index = PSet.add_sorted_array all_arr db.aevt_index in
+      { db with
+        eavt_index
+      ; aevt_index
+      ; avet_index
+      ; max_datom_e = !max_datom_e
+      ; aevt_by_attr = Hashtbl.create 0
+      ; avet_by_attr = Hashtbl.create 0
+      ; eavt_entity_memo = Hashtbl.create 0
+      ; avet_scan_memo = Hashtbl.create 0
+      })
+    else (
+      (* Bucket by attribute name so AEVT/AVET sorting compares each distinct
+         attribute name only once and never re-compares attributes inside
+         per-bucket sorts. *)
+      let counts : (attr, int ref * bool) Hashtbl.t = Hashtbl.create 32 in
+      let attrs_rev = ref [] in
+      let avet_total = ref 0 in
+      for i = 0 to n - 1 do
+        let d = Array.unsafe_get all_arr i in
+        if d.e > !max_datom_e then max_datom_e := d.e;
+        match Hashtbl.find_opt counts d.a with
+        | Some (cnt, is_avet) ->
+          incr cnt;
+          if is_avet then incr avet_total
+        | None ->
+          let is_avet = Schema.schema_attr_is_avet_accessible db.schema d.a in
+          Hashtbl.add counts d.a (ref 1, is_avet);
+          attrs_rev := d.a :: !attrs_rev;
+          if is_avet then incr avet_total
+      done;
+      let sorted_attrs = Array.of_list !attrs_rev in
+      Array.sort Util.compare_attr sorted_attrs;
+      let n_attrs = Array.length sorted_attrs in
+      let aevt_starts = Array.make n_attrs 0 in
+      let aevt_lens = Array.make n_attrs 0 in
+      let aevt_cursors = Array.make n_attrs 0 in
+      let avet_buckets = Array.make n_attrs [||] in
+      let avet_cursors = Array.make n_attrs 0 in
+      let attr_slot : (attr, int) Hashtbl.t = Hashtbl.create (n_attrs * 2) in
+      let dummy = Array.unsafe_get all_arr 0 in
+      let offset = ref 0 in
+      for idx = 0 to n_attrs - 1 do
+        let attr = Array.unsafe_get sorted_attrs idx in
+        let cnt_ref, is_avet = Hashtbl.find counts attr in
+        let len = !cnt_ref in
+        Hashtbl.add attr_slot attr idx;
+        Array.unsafe_set aevt_starts idx !offset;
+        Array.unsafe_set aevt_lens idx len;
+        Array.unsafe_set aevt_cursors idx !offset;
+        offset := !offset + len;
+        if is_avet then Array.unsafe_set avet_buckets idx (Array.make len dummy)
+      done;
+      let aevt_arr = Array.make n dummy in
+      for i = 0 to n - 1 do
+        let d = Array.unsafe_get all_arr i in
+        let idx = Hashtbl.find attr_slot d.a in
+        let pos = Array.unsafe_get aevt_cursors idx in
+        Array.unsafe_set aevt_arr pos d;
+        Array.unsafe_set aevt_cursors idx (pos + 1);
+        let ab = Array.unsafe_get avet_buckets idx in
+        if Array.length ab > 0 then (
+          let apos = Array.unsafe_get avet_cursors idx in
+          Array.unsafe_set ab apos d;
+          Array.unsafe_set avet_cursors idx (apos + 1))
+      done;
+      for idx = 0 to n_attrs - 1 do
+        let start = Array.unsafe_get aevt_starts idx in
+        let len = Array.unsafe_get aevt_lens idx in
+        if not (array_range_is_sorted compare_aevt_same_a aevt_arr start len) then (
+          let sub = Array.sub aevt_arr start len in
+          Array.sort compare_aevt_same_a sub;
+          Array.blit sub 0 aevt_arr start len)
+      done;
+      let avet_index =
+        let m = !avet_total in
+        if m = 0 then db.avet_index
+        else (
+          let avet_arr = Array.make m dummy in
+          let w = ref 0 in
+          for idx = 0 to n_attrs - 1 do
+            let ab = Array.unsafe_get avet_buckets idx in
+            let len = Array.length ab in
+            if len > 0 then (
+              sort_array_if_needed compare_avet_same_a ab;
+              Array.blit ab 0 avet_arr !w len;
+              w := !w + len)
+          done;
+          PSet.add_sorted_array avet_arr db.avet_index)
+      in
+      let aevt_index = PSet.add_sorted_array aevt_arr db.aevt_index in
+      sort_eavt_array all_arr;
+      let eavt_index = PSet.add_sorted_array all_arr db.eavt_index in
+      { db with
+        eavt_index
+      ; aevt_index
+      ; avet_index
+      ; max_datom_e = !max_datom_e
+      ; aevt_by_attr = Hashtbl.create 0
+      ; avet_by_attr = Hashtbl.create 0
+      ; eavt_entity_memo = Hashtbl.create 0
+      ; avet_scan_memo = Hashtbl.create 0
+      })
 
 let refresh_indexes_with_added_datoms db added_datoms =
   add_datom_batch_to_indexes db added_datoms

@@ -556,8 +556,183 @@ let assign_auto_tempids context db tx_ops =
         | other -> other)
       tx_ops
 
+let plain_scalar_tx_value = function
+  | Int64 _ | Float _ | String _ | Symbol _ | Bool _ | Keyword _ | Uuid _ | Instant _ | Regex _ | Ref _ -> true
+  | Nil | List _ | Vector _ | Map _ | Set _ | Tuple _ | TxRef | Ref_to _ -> false
+
+let plain_explicit_attr_ok context db attr =
+  attr <> "db/id"
+  && not (String.starts_with ~prefix:"db/" attr)
+  && not (context.resolve_context.is_reverse_ref attr)
+  &&
+  (match List.assoc_opt attr db.schema with
+   | None -> true
+   | Some spec ->
+     spec.value_type = None
+     && spec.unique = None
+     && (not spec.is_component)
+     && spec.tuple_attrs = None)
+  && context.tuple_attrs_for_source db attr = []
+
+let try_single_explicit_op context tx_ops db =
+  if context.tx_memo.active then None
+  else
+    let tx = db.max_tx + 1 in
+    let emit_plain_fact entity_id d tx_data_rev =
+      if entity_id > db.max_datom_e then
+        d :: tx_data_rev
+      else
+        match context.existing_entity_attr_datoms db entity_id d.a with
+        | [] -> d :: tx_data_rev
+        | existing ->
+          if List.exists (context.same_fact d) existing then tx_data_rev
+          else
+            match context.resolve_context.cardinality db d.a with
+            | Many -> d :: tx_data_rev
+            | One ->
+              let retractions =
+                match existing with
+                | [ single ] -> [ { single with tx; added = false } ]
+                | _ ->
+                  existing
+                  |> List.sort (Util.compare_datom Eavt)
+                  |> List.map (fun old -> { old with tx; added = false })
+              in
+              d :: List.rev_append retractions tx_data_rev
+    in
+    match tx_ops with
+    | [ Add (Entity_id raw_eid, attr, value) ]
+      when plain_scalar_tx_value value && plain_explicit_attr_ok context db attr ->
+      let entity_id = context.resolve_context.validate_entity_id raw_eid in
+      let max_eid = context.resolve_context.max_eid_with_entity_id db.max_eid entity_id in
+      let d = context.datom ~tx ~e:entity_id ~a:attr ~v:value () in
+      let tx_data = List.rev (emit_plain_fact entity_id d []) in
+      let db_after =
+        { db with max_eid; max_tx = tx }
+        |> (fun db -> context.refresh_db_indexes_with_tx_data db tx_data)
+        |> context.refresh_db_identity
+      in
+      Some (db_after, tempid_map_order (ensure_current_tx_tempid empty_tempid_map tx), tx_data)
+    | [ Entity { db_id = Some (Temp_id tempid); attrs = (_ :: _) as attrs } ]
+      when not (is_current_tx_alias tempid) ->
+      let rec check_attrs n_left = function
+        | [] -> true
+        | _ when n_left < 0 -> false
+        | (attr, tx_value) :: rest ->
+          plain_explicit_attr_ok context db attr
+          &&
+          (match tx_value with
+           | One_value v -> plain_scalar_tx_value v
+           | Many_values vs -> List.for_all plain_scalar_tx_value vs
+           | One_entity _ | Many_entities _ -> false)
+          &&
+          (if context.resolve_context.cardinality db attr = One then
+             (match tx_value with
+              | Many_values (_ :: _ :: _) -> false
+              | _ -> not (List.exists (fun (a2, _) -> String.equal a2 attr) rest))
+           else true)
+          && check_attrs (n_left - 1) rest
+      in
+      if not (check_attrs 32 attrs) then None
+      else
+        let entity_id = context.resolve_context.allocate_entity_id db.max_eid in
+        let max_eid = context.resolve_context.max_eid_with_entity_id db.max_eid entity_id in
+        let add_fact acc d =
+          if List.exists (context.same_fact d) acc then acc else d :: acc
+        in
+        let rec collect_facts acc = function
+          | [] -> List.rev acc
+          | (attr, One_value v) :: rest ->
+            collect_facts (add_fact acc (context.datom ~tx ~e:entity_id ~a:attr ~v ())) rest
+          | (attr, Many_values vs) :: rest ->
+            let acc =
+              List.fold_left
+                (fun acc v -> add_fact acc (context.datom ~tx ~e:entity_id ~a:attr ~v ()))
+                acc
+                vs
+            in
+            collect_facts acc rest
+          | (_, (One_entity _ | Many_entities _)) :: rest -> collect_facts acc rest
+        in
+        let tx_data = collect_facts [] attrs in
+        let db_after =
+          { db with max_eid; max_tx = tx }
+          |> (fun db -> context.refresh_db_indexes_with_tx_data db tx_data)
+          |> context.refresh_db_identity
+        in
+        let tempids =
+          remember_tempid empty_tempid_map tempid entity_id
+          |> fun t -> ensure_current_tx_tempid t tx
+          |> tempid_map_order
+        in
+        Some (db_after, tempids, tx_data)
+    | [ Entity { db_id = Some (Entity_id raw_eid); attrs = (_ :: _) as attrs } ] ->
+      let rec check_attrs n_left = function
+        | [] -> true
+        | _ when n_left < 0 -> false
+        | (attr, tx_value) :: rest ->
+          plain_explicit_attr_ok context db attr
+          &&
+          (match tx_value with
+           | One_value v -> plain_scalar_tx_value v
+           | Many_values vs -> List.for_all plain_scalar_tx_value vs
+           | One_entity _ | Many_entities _ -> false)
+          &&
+          (if context.resolve_context.cardinality db attr = One then
+             (match tx_value with
+              | Many_values (_ :: _ :: _) -> false
+              | _ -> not (List.exists (fun (a2, _) -> String.equal a2 attr) rest))
+           else true)
+          && check_attrs (n_left - 1) rest
+      in
+      if not (check_attrs 32 attrs) then None
+      else
+        let entity_id = context.resolve_context.validate_entity_id raw_eid in
+        let rec collect_facts facts_rev = function
+          | [] -> Some (List.rev facts_rev)
+          | (attr, One_value v) :: rest ->
+            let d = context.datom ~tx ~e:entity_id ~a:attr ~v () in
+            if List.exists (fun d2 -> String.equal d2.a attr && d2.v = v) facts_rev then None
+            else collect_facts (d :: facts_rev) rest
+          | (attr, Many_values vs) :: rest ->
+            let rec add_vs acc = function
+              | [] -> Some acc
+              | v :: vrest ->
+                let d = context.datom ~tx ~e:entity_id ~a:attr ~v () in
+                if List.exists (fun d2 -> String.equal d2.a attr && d2.v = v) acc then None
+                else add_vs (d :: acc) vrest
+            in
+            (match add_vs facts_rev vs with
+             | None -> None
+             | Some acc -> collect_facts acc rest)
+          | (_, (One_entity _ | Many_entities _)) :: _ -> None
+        in
+        (match collect_facts [] attrs with
+         | None -> None
+         | Some facts ->
+           let tx_data =
+             if entity_id > db.max_datom_e then facts
+             else
+               List.fold_left
+                 (fun acc d -> emit_plain_fact entity_id d acc)
+                 []
+                 facts
+               |> List.rev
+           in
+           let max_eid = context.resolve_context.max_eid_with_entity_id db.max_eid entity_id in
+           let db_after =
+             { db with max_eid; max_tx = tx }
+             |> (fun db -> context.refresh_db_indexes_with_tx_data db tx_data)
+             |> context.refresh_db_identity
+           in
+           Some (db_after, tempid_map_order (ensure_current_tx_tempid empty_tempid_map tx), tx_data))
+    | _ -> None
+
 let apply_tx context tx_ops db =
   if context.is_filtered db then invalid_arg "filtered db is read-only";
+  match try_single_explicit_op context tx_ops db with
+  | Some result -> result
+  | None ->
   let tx_ops = assign_auto_tempids context db tx_ops in
   let tx_memo = context.tx_memo in
   (* The memo record is shared by every transaction, so a nested transaction
@@ -1805,6 +1980,17 @@ let apply_tx context tx_ops db =
         let add_entity_fact facts_rev fact =
           if List.exists (context.same_fact fact) facts_rev then facts_rev else fact :: facts_rev
         in
+        let all_plain_scalars attrs =
+          List.for_all
+            (fun (attr, tx_value) ->
+              (not (context.resolve_context.is_ref_attr db attr))
+              &&
+              match tx_value with
+              | One_value v -> plain_scalar_tx_value v
+              | Many_values vs -> List.for_all plain_scalar_tx_value vs
+              | One_entity _ | Many_entities _ -> false)
+            attrs
+        in
         let prepend_entity_facts entity_id resolved_attrs facts_rev =
           let entity_facts_rev =
             resolved_attrs
@@ -1845,8 +2031,11 @@ let apply_tx context tx_ops db =
                        , context.resolve_context.max_eid_with_entity_id max_eid entity_id
                        , remember_tempid tempids_rev tempid entity_id )
                    in
-                   let resolved_attrs, max_eid, tempids_rev = resolve_fast_attrs max_eid tempids_rev attrs in
-                   prepend_entity_facts entity_id resolved_attrs facts_rev, max_eid, tempids_rev
+                   if all_plain_scalars attrs then
+                     prepend_entity_facts entity_id attrs facts_rev, max_eid, tempids_rev
+                   else
+                     let resolved_attrs, max_eid, tempids_rev = resolve_fast_attrs max_eid tempids_rev attrs in
+                     prepend_entity_facts entity_id resolved_attrs facts_rev, max_eid, tempids_rev
                  | _ -> invalid_arg "new tempid entity fast path expects entity maps")
                ([], initial_max_eid, empty_tempid_map)
         in
