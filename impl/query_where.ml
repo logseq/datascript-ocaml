@@ -2268,13 +2268,373 @@ end) = struct
         |> List.exists (fun var -> List.exists (List.mem_assoc var) bindings)
       | _ -> false)
 
+  let is_reorderable_relation_clause = function
+    | Pattern _ | PatternTx _ | PatternTxOp _
+    | SourcePattern _ | SourcePatternTx _ | SourcePatternTxOp _
+    | ComparisonPredicate _ | EqualityPredicate _ -> true
+    | _ -> false
+
+  let take_reorderable_run clauses =
+    let rec loop acc = function
+      | clause :: rest when is_reorderable_relation_clause clause -> loop (clause :: acc) rest
+      | rest -> List.rev acc, rest
+    in
+    loop [] clauses
+
+  type planned_unit =
+    | Plan_star of
+        { vars : string list
+        ; has_avet_constant : bool
+        ; clauses : query_clause list
+        }
+    | Plan_clause of
+        { vars : string list
+        ; clause : query_clause
+        ; comparison : (comparison_predicate * query_term * query_term) option
+        }
+
+  let planned_unit_vars = function
+    | Plan_star { vars; _ } | Plan_clause { vars; _ } -> vars
+
+  let term_is_constant = function
+    | QValue _ | QEntity _ | QAttr _ | QIdent _ | QLookupRef _ -> true
+    | QVar _ | QWildcard | QSource _ -> false
+
+  let term_is_bound bound = function
+    | QVar var -> List.mem var bound
+    | term -> term_is_constant term
+
+  let pattern_parts db sources default_source = function
+    | Pattern (e, a, v) -> Some (default_source, [ e; a; v ])
+    | PatternTx (e, a, v, tx) -> Some (default_source, [ e; a; v; tx ])
+    | PatternTxOp (e, a, v, tx, op) -> Some (default_source, [ e; a; v; tx; op ])
+    | SourcePattern (s, e, a, v) -> Some (source db sources s, [ e; a; v ])
+    | SourcePatternTx (s, e, a, v, tx) -> Some (source db sources s, [ e; a; v; tx ])
+    | SourcePatternTxOp (s, e, a, v, tx, op) -> Some (source db sources s, [ e; a; v; tx; op ])
+    | _ -> None
+
+  let attr_uses_avet_in_source source attr =
+    match source with
+    | Db_source source_db ->
+      (not (query_evaluator_context.is_reverse_ref attr))
+      && Schema.schema_attr_is_avet_accessible source_db.schema attr
+    | Relation_source _ -> false
+
+  let planned_unit_score db sources default_source bound = function
+    | Plan_star { has_avet_constant; _ } ->
+      if has_avet_constant then 2 else 5
+    | Plan_clause { clause; comparison; _ } ->
+      (match pattern_parts db sources default_source clause with
+       | Some (src, e :: a :: v :: _) ->
+         let e_bound = term_is_bound bound e in
+         let a_bound =
+           match a with
+           | QAttr _ | QValue _ -> true
+           | _ -> term_is_bound bound a
+         in
+         let v_const = term_is_constant v in
+         let v_bound = term_is_bound bound v in
+         let avet =
+           match a with
+           | QAttr attr -> attr_uses_avet_in_source src attr
+           | _ -> false
+         in
+         if e_bound && a_bound && v_bound then 0
+         else if e_bound && a_bound then 1
+         else if a_bound && v_const && avet then 2
+         else if Option.is_some comparison && avet then 3
+         else if a_bound && v_bound && avet then 4
+         else if a_bound && v_const then 5
+         else if a_bound then 6
+         else 7
+       | _ -> 7)
+
   let eval_relation_from_empty db sources default_source clauses =
     let clauses = promote_attr_binding_clauses clauses in
+    let eval_single_pattern relation src terms =
+      match terms with
+      | [ _; _; _ ] when relation.attrs <> [] ->
+        (match stream_join_pattern db src relation terms with
+         | Some next -> Some next
+         | None ->
+           let* next = relation_of_pattern db src terms in
+           Some (hash_join relation next))
+      | _ ->
+        let* next = relation_of_pattern db src terms in
+        Some (hash_join relation next)
+    in
+    let eval_filter relation = function
+      | ComparisonPredicate (predicate, left_term, right_term) ->
+        filter_relation_comparison db relation predicate left_term right_term
+      | EqualityPredicate (predicate, terms) ->
+        filter_relation_equality db relation predicate terms
+      | _ -> relation
+    in
+    let eval_planned_run relation run =
+      let patterns, predicates =
+        List.partition
+          (function
+            | ComparisonPredicate _ | EqualityPredicate _ -> false
+            | _ -> true)
+          run
+      in
+      let star_groups : (string, query_clause list) Hashtbl.t = Hashtbl.create 8 in
+      let star_candidate_entity = function
+        | Pattern (QVar e_var, QAttr attr, (QVar _ | QValue _ | QWildcard))
+          when not (query_evaluator_context.is_reverse_ref attr) ->
+          Some e_var
+        | _ -> None
+      in
+      List.iter
+        (fun clause ->
+          match star_candidate_entity clause with
+          | Some e_var ->
+            let prev = Option.value (Hashtbl.find_opt star_groups e_var) ~default:[] in
+            Hashtbl.replace star_groups e_var (clause :: prev)
+          | None -> ())
+        patterns;
+      let valid_star e_var group_rev =
+        let group = List.rev group_rev in
+        match group with
+        | _ :: _ :: _ ->
+          let has_constant =
+            List.exists
+              (function
+                | Pattern (_, _, QValue _) -> true
+                | _ -> false)
+              group
+          in
+          if not has_constant then None
+          else
+            let seen_v = Hashtbl.create (List.length group) in
+            let ok =
+              List.for_all
+                (function
+                  | Pattern (_, _, QVar v) when v = e_var -> false
+                  | Pattern (_, _, QVar v) ->
+                    if Hashtbl.mem seen_v v then false
+                    else (Hashtbl.add seen_v v (); true)
+                  | _ -> true)
+                group
+            in
+            if ok then Some group else None
+        | _ -> None
+      in
+      let active_stars : (string, query_clause list) Hashtbl.t = Hashtbl.create 4 in
+      Hashtbl.iter
+        (fun e_var group_rev ->
+          match valid_star e_var group_rev with
+          | Some group -> Hashtbl.replace active_stars e_var group
+          | None -> ())
+        star_groups;
+      let standalone_patterns =
+        List.filter
+          (fun clause ->
+            match star_candidate_entity clause with
+            | Some e_var -> not (Hashtbl.mem active_stars e_var)
+            | None -> true)
+          patterns
+      in
+      let star_value_vars e_var group =
+        List.filter_map
+          (function
+            | Pattern (_, _, QVar v) when v <> e_var -> Some v
+            | _ -> None)
+          group
+      in
+      let star_attached : (string, query_clause list) Hashtbl.t = Hashtbl.create 4 in
+      let remaining_predicates =
+        List.filter
+          (fun pred ->
+            match pred with
+            | ComparisonPredicate (p, l, r) ->
+              let owner =
+                Hashtbl.fold
+                  (fun e_var group acc ->
+                    match acc with
+                    | Some _ -> acc
+                    | None ->
+                      let vvars = star_value_vars e_var group in
+                      if
+                        List.exists
+                          (fun v -> Option.is_some (range_predicate_for_var v p l r))
+                          vvars
+                      then Some e_var
+                      else None)
+                  active_stars
+                  None
+              in
+              (match owner with
+               | Some e_var ->
+                 let prev = Option.value (Hashtbl.find_opt star_attached e_var) ~default:[] in
+                 Hashtbl.replace star_attached e_var (pred :: prev);
+                 false
+               | None -> true)
+            | _ -> true)
+          predicates
+      in
+      let star_units =
+        let emitted = Hashtbl.create 4 in
+        List.filter_map
+          (fun clause ->
+            match star_candidate_entity clause with
+            | Some e_var when Hashtbl.mem active_stars e_var && not (Hashtbl.mem emitted e_var) ->
+              Hashtbl.add emitted e_var ();
+              let group = Hashtbl.find active_stars e_var in
+              let attached =
+                List.rev (Option.value (Hashtbl.find_opt star_attached e_var) ~default:[])
+              in
+              let star_clauses = group @ attached in
+              let vars =
+                star_clauses
+                |> List.concat_map Query.vars_of_clause
+                |> List.sort_uniq String.compare
+              in
+              let has_avet_constant =
+                List.exists
+                  (function
+                    | Pattern (_, QAttr attr, QValue _) -> attr_uses_avet_in_source default_source attr
+                    | _ -> false)
+                  group
+              in
+              Some (Plan_star { vars; has_avet_constant; clauses = star_clauses })
+            | _ -> None)
+          patterns
+      in
+      let pattern_units, pending_filters =
+        let preds = ref remaining_predicates in
+        let take_range_pred value_var =
+          let rec find acc = function
+            | [] -> None
+            | (ComparisonPredicate (p, l, r) as pred) :: rest ->
+              if
+                (not (List.mem value_var relation.attrs))
+                && Option.is_some (range_predicate_for_var value_var p l r)
+              then (
+                preds := List.rev_append acc rest;
+                Some (p, l, r))
+              else find (pred :: acc) rest
+            | pred :: rest -> find (pred :: acc) rest
+          in
+          find [] !preds
+        in
+        let units =
+          List.map
+            (fun clause ->
+              let comparison =
+                match clause with
+                | Pattern (_, QAttr _, QVar v)
+                | PatternTx (_, QAttr _, QVar v, _)
+                | SourcePattern (_, _, QAttr _, QVar v) ->
+                  take_range_pred v
+                | _ -> None
+              in
+              let vars = Query.vars_of_clause clause in
+              Plan_clause { vars; clause; comparison })
+            standalone_patterns
+        in
+        units, !preds
+      in
+      let rec step relation units filters =
+        Query_timeout.check ();
+        let bound = relation.attrs in
+        let ready, filters =
+          List.partition
+            (fun pred ->
+              let pvars = Query.vars_of_clause pred in
+              List.for_all (fun v -> List.mem v bound) pvars)
+            filters
+        in
+        let relation = List.fold_left eval_filter relation ready in
+        if relation.rows = [] then
+          Some { relation with rows = []; unique_rows = true }
+        else
+          match units with
+          | [] -> Some (List.fold_left eval_filter relation filters)
+          | _ ->
+            let connected =
+              if bound = [] then units
+              else
+                let conn =
+                  List.filter
+                    (fun u -> List.exists (fun v -> List.mem v bound) (planned_unit_vars u))
+                    units
+                in
+                if conn <> [] then conn else units
+            in
+            let best_unit =
+              match connected with
+              | first :: rest ->
+                let best_score = ref (planned_unit_score db sources default_source bound first) in
+                let best = ref first in
+                List.iter
+                  (fun candidate ->
+                    let s = planned_unit_score db sources default_source bound candidate in
+                    if s < !best_score then (
+                      best_score := s;
+                      best := candidate))
+                  rest;
+                !best
+              | [] -> invalid_arg "unreachable empty connected units"
+            in
+            let rest_units =
+              let rec remove_first acc = function
+                | [] -> List.rev acc
+                | u :: rest when u == best_unit -> List.rev_append acc rest
+                | u :: rest -> remove_first (u :: acc) rest
+              in
+              remove_first [] units
+            in
+            let* relation =
+              match best_unit with
+              | Plan_star { clauses = star_clauses; _ } ->
+                (match relation_of_same_entity_patterns db default_source star_clauses with
+                 | Some star_rel -> Some (hash_join relation star_rel)
+                 | None ->
+                   let rec eval_star rel = function
+                     | [] -> Some rel
+                     | ComparisonPredicate (p, l, r) :: rest ->
+                       eval_star (filter_relation_comparison db rel p l r) rest
+                     | clause :: rest ->
+                       (match pattern_parts db sources default_source clause with
+                        | Some (src, terms) ->
+                          let* rel = eval_single_pattern rel src terms in
+                          eval_star rel rest
+                        | None -> None)
+                   in
+                   eval_star relation star_clauses)
+              | Plan_clause { clause; comparison; _ } ->
+                (match pattern_parts db sources default_source clause, comparison with
+                 | Some (src, terms), Some (predicate, left_term, right_term) ->
+                   (match relation_of_pattern_with_comparison db src terms predicate left_term right_term with
+                    | Some next -> Some (hash_join relation next)
+                    | None ->
+                      let* rel = eval_single_pattern relation src terms in
+                      Some (filter_relation_comparison db rel predicate left_term right_term))
+                 | Some (src, terms), None ->
+                   eval_single_pattern relation src terms
+                 | None, _ -> None)
+            in
+            step relation rest_units filters
+      in
+      step relation (star_units @ pattern_units) pending_filters
+    in
     let rec apply relation clauses =
       Query_timeout.check ();
       match clauses with
       | [] -> Some relation
       | _ when relation.rows = [] -> Some { relation with rows = []; unique_rows = true }
+      | clause :: _ when is_reorderable_relation_clause clause ->
+        let run, rest = take_reorderable_run clauses in
+        (match run with
+         | _ :: _ :: _ ->
+           let* relation = eval_planned_run relation run in
+           apply relation rest
+         | _ -> apply_one relation clauses)
+      | _ -> apply_one relation clauses
+    and apply_one relation clauses =
+      match clauses with
+      | [] -> Some relation
       | Pattern (e_term, a_term, v_term) :: ComparisonPredicate (predicate, left_term, right_term) :: rest ->
         let terms = [ e_term; a_term; v_term ] in
         (match relation_of_pattern_with_comparison db default_source terms predicate left_term right_term with
