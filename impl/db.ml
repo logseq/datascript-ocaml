@@ -832,6 +832,32 @@ let eavt_attribute_slice context db bound =
   let by_attr = exact_prefix_slice_cmp context Eavt bound (fields ~e:true ~a:true ()) in
   PSet.slice_seq ~from_:bound ~to_:bound ~cmp:by_attr (stored_index db Eavt)
 
+let entity_attr_datoms db entity_id attr =
+  let bound = { e = entity_id; a = attr; v = Nil; tx = tx0; added = true } in
+  let cmp left right =
+    if right == bound then (
+      let c = compare left.e right.e in
+      if c <> 0 then c else Util.compare_attr left.a right.a)
+    else if left == bound then (
+      let c = compare right.e left.e in
+      if c <> 0 then -c else -Util.compare_attr right.a left.a)
+    else
+      Util.compare_datom Eavt left right
+  in
+  let primary = PSet.slice ~from_:bound ~to_:bound ~cmp db.eavt_index in
+  let merged =
+    if db.duplicate_datoms = [] then primary
+    else
+      let dups =
+        Option.value (Hashtbl.find_opt db.duplicate_eavt_by_entity entity_id) ~default:[]
+        |> List.filter (fun d -> d.a = attr)
+      in
+      if dups = [] then primary else merge_sorted_datoms Eavt primary dups
+  in
+  match db.filter_pred with
+  | None -> merged
+  | Some pred -> List.filter pred merged
+
 let exact_eavt_values context db bound cmp =
   eavt_attribute_slice context db bound
   |> PSet.to_seq

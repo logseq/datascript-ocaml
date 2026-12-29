@@ -805,8 +805,7 @@ let transact_apply_context : Transact_impl.apply_context =
         |> List.of_seq)
   ; existing_entity_attr_datoms =
       (fun db entity_id attr ->
-        Db_access_impl.datoms db Eavt ~e:entity_id ~a:attr ()
-        |> List.of_seq)
+        Db_impl.entity_attr_datoms db entity_id attr)
   ; datoms_referencing_entity =
       (fun db entity_id -> incoming_ref_datoms db [ entity_id ])
   ; value_equal
