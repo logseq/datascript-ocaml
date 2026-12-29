@@ -198,10 +198,45 @@ end) = struct
         20 entries
     | Nil | TxRef | Ref_to _ -> 0
 
+  let equal_query_result left right =
+    match left, right with
+    | Result_entity l, Result_entity r -> l = r
+    | Result_attr l, Result_attr r -> String.equal l r
+    | Result_value l, Result_value r ->
+      (match l, r with
+       | Int64 a, Int64 b -> Int64.equal a b
+       | String a, String b | Keyword a, Keyword b | Symbol a, Symbol b
+       | Uuid a, Uuid b | Regex a, Regex b -> String.equal a b
+       | Ref a, Ref b -> a = b
+       | Bool a, Bool b -> a = b
+       | Instant a, Instant b -> Int64.equal a b
+       | Nil, Nil | TxRef, TxRef -> true
+       | _ -> l = r)
+    | Result_pull l, Result_pull r -> l.pulled_id = r.pulled_id && l.pulled_attrs = r.pulled_attrs
+    | Result_db l, Result_db r -> l = r
+    | _ -> false
+
+  let equal_result_array (a : query_result array) (b : query_result array) =
+    let n = Array.length a in
+    if n <> Array.length b then false
+    else
+      let rec loop i =
+        if i >= n then true
+        else if equal_query_result (Array.unsafe_get a i) (Array.unsafe_get b i) then loop (i + 1)
+        else false
+      in
+      loop 0
+
+  let rec equal_result_list (a : query_result list) (b : query_result list) =
+    match a, b with
+    | [], [] -> true
+    | x :: xs, y :: ys -> equal_query_result x y && equal_result_list xs ys
+    | _ -> false
+
   module Array_row_table = Hashtbl.Make (struct
     type t = query_result array
 
-    let equal (a : t) (b : t) = a = b
+    let equal = equal_result_array
 
     let hash row = Array.fold_left (fun acc v -> acc * 31 + query_result_hash v) 0 row
   end)
@@ -209,7 +244,7 @@ end) = struct
   module List_row_table = Hashtbl.Make (struct
     type t = query_result list
 
-    let equal (a : t) (b : t) = a = b
+    let equal = equal_result_list
 
     let hash row = List.fold_left (fun acc v -> acc * 31 + query_result_hash v) 0 row
   end)
@@ -274,7 +309,16 @@ end) = struct
         match row.(0) with Result_entity id -> id | _ -> -1
       in
       let distinct = unique_rows || (attrs <> [] && increasing_entities first_entity rows) in
-      Some (List.map Array.to_list (if distinct then rows else dedup_rows_array rows))
+      let rows = if distinct then rows else dedup_rows_array rows in
+      match attrs with
+      | [ _ ] -> Some (List.map (fun r -> [ Array.unsafe_get r 0 ]) rows)
+      | [ _; _ ] -> Some (List.map (fun r -> [ Array.unsafe_get r 0; Array.unsafe_get r 1 ]) rows)
+      | [ _; _; _ ] ->
+        Some
+          (List.map
+             (fun r -> [ Array.unsafe_get r 0; Array.unsafe_get r 1; Array.unsafe_get r 2 ])
+             rows)
+      | _ -> Some (List.map Array.to_list rows)
     else
       let* indexes =
         find_vars
@@ -290,20 +334,51 @@ end) = struct
         |> Option.map List.rev
       in
       let index_array = Array.of_list indexes in
-      let project row = Array.map (Array.get row) index_array in
-      (* unique_rows covers only unprojected rows: projection collapses
-         columns, so distinct input rows can map onto the same output row —
-         dedup must run regardless of the flag. *)
-      let seen = Array_row_table.create (List.length rows) in
-      Some
-        (List.fold_left
-           (fun acc row ->
-             Query_timeout.poll ();
-             let projected = project row in
-             if Array_row_table.mem seen projected then acc
-             else (Array_row_table.add seen projected (); Array.to_list projected :: acc))
-           [] rows
-         |> List.rev)
+      let project_list =
+        match index_array with
+        | [| i0 |] -> fun row -> [ Array.unsafe_get row i0 ]
+        | [| i0; i1 |] -> fun row -> [ Array.unsafe_get row i0; Array.unsafe_get row i1 ]
+        | [| i0; i1; i2 |] ->
+          fun row -> [ Array.unsafe_get row i0; Array.unsafe_get row i1; Array.unsafe_get row i2 ]
+        | [| i0; i1; i2; i3 |] ->
+          fun row ->
+            [ Array.unsafe_get row i0
+            ; Array.unsafe_get row i1
+            ; Array.unsafe_get row i2
+            ; Array.unsafe_get row i3
+            ]
+        | _ ->
+          let k = Array.length index_array in
+          fun row ->
+            let acc = ref [] in
+            for j = k - 1 downto 0 do
+              acc := Array.unsafe_get row (Array.unsafe_get index_array j) :: !acc
+            done;
+            !acc
+      in
+      (* A pure permutation (every attr column appears in find_vars) drops
+         no columns, so unique_rows stays valid and dedup can be skipped. *)
+      let covers_all_attrs =
+        unique_rows
+        &&
+        let n = List.length attrs in
+        let seen_col = Array.make n false in
+        Array.iter (fun idx -> seen_col.(idx) <- true) index_array;
+        Array.for_all Fun.id seen_col
+      in
+      if covers_all_attrs then
+        Some (List.map project_list rows)
+      else
+        let seen = List_row_table.create (List.length rows) in
+        Some
+          (List.fold_left
+             (fun acc row ->
+               Query_timeout.poll ();
+               let projected = project_list row in
+               if List_row_table.mem seen projected then acc
+               else (List_row_table.add seen projected (); projected :: acc))
+             [] rows
+           |> List.rev)
 
   let find_spec_vars = function
     | Find_var var

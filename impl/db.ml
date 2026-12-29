@@ -915,16 +915,25 @@ let exact_prefix_datoms_list context db index e a v tx =
         | Eavt, Some _, Some _, Some _, _ ->
           Some (exact_eavt_values context db bound cmp |> List.of_seq)
         | Eavt, Some eid, None, _, _ ->
-          Some
-            (memoized_entity_scan context db eid
-             |> Seq.filter (fun datom -> cmp datom bound = 0)
-             |> List.of_seq)
+          (match Hashtbl.find_opt db.eavt_entity_memo eid with
+           | Some (Scan_cached datoms) ->
+             Some (List.filter (fun datom -> cmp datom bound = 0) datoms)
+           | Some Scan_large ->
+             Some (PSet.slice ~from_:bound ~to_:bound ~cmp (stored_index db Eavt))
+           | _ ->
+             Some
+               (memoized_entity_scan context db eid
+                |> Seq.filter (fun datom -> cmp datom bound = 0)
+                |> List.of_seq))
         | Avet, None, Some attr, Some value, None ->
-          Some (memoized_avet_scan context db attr value |> List.of_seq)
+          (match Hashtbl.find_opt db.avet_scan_memo (attr, value) with
+           | Some (Scan_cached datoms) -> Some datoms
+           | Some Scan_large ->
+             Some (PSet.slice ~from_:bound ~to_:bound ~cmp (stored_index db Avet))
+           | _ ->
+             Some (memoized_avet_scan context db attr value |> List.of_seq))
         | _ ->
-          Some
-            ((PSet.slice_seq ~from_:bound ~to_:bound ~cmp (stored_index db index))
-             |> PSet.seq_to_list))
+          Some (PSet.slice ~from_:bound ~to_:bound ~cmp (stored_index db index)))
      | _ ->
        exact_prefix_datoms context db index e a v tx
        |> Option.map List.of_seq)
