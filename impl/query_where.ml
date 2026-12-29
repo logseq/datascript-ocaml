@@ -1,5 +1,7 @@
 open Datascript_types
 
+module PSet = Persistent_sorted_set
+
 type bindings = (string * query_result) list
 
 module Make (Context : sig
@@ -195,7 +197,20 @@ end) = struct
         in
         find 0 terms)
     in
-    fun datom -> Array.of_list (List.map (result_of_pattern_position datom) positions)
+    match positions with
+    | [ p0 ] -> fun datom -> [| result_of_pattern_position datom p0 |]
+    | [ p0; p1 ] ->
+      fun datom ->
+        [| result_of_pattern_position datom p0; result_of_pattern_position datom p1 |]
+    | [ p0; p1; p2 ] ->
+      fun datom ->
+        [| result_of_pattern_position datom p0
+         ; result_of_pattern_position datom p1
+         ; result_of_pattern_position datom p2
+        |]
+    | _ ->
+      let pos_arr = Array.of_list positions in
+      fun datom -> Array.map (result_of_pattern_position datom) pos_arr
 
   let relation_lookup_vars source_db terms =
     let add_var vars = function
@@ -746,6 +761,104 @@ end) = struct
          let left_index = relation_attr_index left.attrs attr in
          let right_index = relation_attr_index pattern_attrs attr in
          let right_only_indexes = List.map (relation_attr_index pattern_attrs) right_only in
+         let append_one left_row v =
+           let n = Array.length left_row in
+           let out = Array.make (n + 1) v in
+           Array.blit left_row 0 out 0 n;
+           out
+         in
+         let probe_result =
+           if
+             source_db.duplicate_datoms = []
+             && Option.is_none source_db.filter_pred
+             && direct_pattern_terms terms
+           then
+             match e_term, a_term, v_term with
+             | QVar e_var, QAttr a, QVar v_var
+               when e_var <> v_var
+                    && attr = v_var
+                    && (not (query_evaluator_context.is_reverse_ref a))
+                    && Schema.schema_attr_is_avet_accessible source_db.schema a
+                    && is_ref_attr source_db a
+                    && List.length left.rows * 4 <= PSet.count source_db.avet_index ->
+               let rows_rev = ref [] in
+               let unique_per_left = ref true in
+               let bound_ref = ref { e = 0; a; v = Nil; tx = 0; added = true } in
+               let avet_cmp left_d right_d =
+                 let b = !bound_ref in
+                 if right_d == b then (
+                   let c = Util.compare_attr left_d.a right_d.a in
+                   if c <> 0 then c else query_evaluator_context.compare_value left_d.v right_d.v)
+                 else if left_d == b then (
+                   let c = Util.compare_attr right_d.a left_d.a in
+                   if c <> 0 then -c else -query_evaluator_context.compare_value right_d.v left_d.v)
+                 else
+                   Util.compare_datom Avet left_d right_d
+               in
+               List.iter
+                 (fun left_row ->
+                   Query_timeout.poll ();
+                   match key_value (row_value left_row left_index) with
+                   | Result_entity target_eid ->
+                     let b = { e = 0; a; v = Ref target_eid; tx = 0; added = true } in
+                     bound_ref := b;
+                     let prev_e = ref (-1) in
+                     PSet.iter_range ~from_:b ~to_:b ~cmp:avet_cmp
+                       (fun d ->
+                         if d.e = !prev_e then unique_per_left := false
+                         else prev_e := d.e;
+                         rows_rev := append_one left_row (Result_entity d.e) :: !rows_rev)
+                       source_db.avet_index
+                   | _ -> ())
+                 left.rows;
+               Some
+                 { attrs = left.attrs @ right_only
+                 ; rows = List.rev !rows_rev
+                 ; lookup_vars
+                 ; unique_rows = left.unique_rows && !unique_per_left
+                 }
+             | QVar e_var, QAttr a, QVar v_var
+               when e_var <> v_var
+                    && attr = e_var
+                    && (not (query_evaluator_context.is_reverse_ref a))
+                    && List.length left.rows * 4 <= PSet.count source_db.eavt_index ->
+               let rows_rev = ref [] in
+               let unique_per_left = ref true in
+               let ea_cmp left_d right_d =
+                 let c = Int.compare left_d.e right_d.e in
+                 if c <> 0 then c else Util.compare_attr left_d.a right_d.a
+               in
+               List.iter
+                 (fun left_row ->
+                   Query_timeout.poll ();
+                   match key_value (row_value left_row left_index) with
+                   | Result_entity eid ->
+                     let b = { e = eid; a; v = Nil; tx = 0; added = true } in
+                     let prev_v = ref None in
+                     PSet.iter_range ~from_:b ~to_:b ~cmp:ea_cmp
+                       (fun d ->
+                         (match !prev_v with
+                          | Some pv when query_evaluator_context.compare_value pv d.v = 0 ->
+                            unique_per_left := false
+                          | _ -> prev_v := Some d.v);
+                         rows_rev :=
+                           append_one left_row (Query.result_of_ref (Query.result_of_datom_v d))
+                           :: !rows_rev)
+                       source_db.eavt_index
+                   | _ -> ())
+                 left.rows;
+               Some
+                 { attrs = left.attrs @ right_only
+                 ; rows = List.rev !rows_rev
+                 ; lookup_vars
+                 ; unique_rows = left.unique_rows && !unique_per_left
+                 }
+             | _ -> None
+           else None
+         in
+         (match probe_result with
+         | Some relation -> Some relation
+         | None ->
          (* Entity join keys (the common case) hash on plain ints; the
             generic normalized-key table is only populated if a non-entity
             left key shows up. *)
@@ -851,7 +964,7 @@ end) = struct
            ; rows = List.rev !rows
            ; lookup_vars
            ; unique_rows = left.unique_rows && !all_right_keys_unique
-           }
+           })
        | _ -> None)
     | _ -> None
 
@@ -1102,6 +1215,85 @@ end) = struct
 
   let relation_of_pattern_with_comparison db source terms predicate left_term right_term =
     match source, terms with
+    | Db_source source_db, [ QVar e_var; QAttr attr; QVar value_var ]
+      when e_var <> value_var
+           && source_db.duplicate_datoms = []
+           && Option.is_none source_db.filter_pred
+           && (not (query_evaluator_context.is_reverse_ref attr))
+           && Schema.schema_attr_is_avet_accessible source_db.schema attr ->
+      let* range_predicate, threshold =
+        range_predicate_for_var value_var predicate left_term right_term
+      in
+      let attrs = [ e_var; value_var ] in
+      let lookup_vars = relation_lookup_vars source_db terms in
+      let rows_rev = ref [] in
+      let cmp_val = query_evaluator_context.compare_value in
+      (* AVET is ordered by (a, v, e, tx), so duplicate (a, v, e) facts from
+         different transactions are adjacent; skipping them guarantees unique
+         rows without a downstream hash table. *)
+      let prev_e = ref (-1) in
+      let prev_v = ref None in
+      let emit_datom d =
+        let dup =
+          d.e = !prev_e
+          &&
+          match !prev_v with
+          | Some pv -> cmp_val pv d.v = 0
+          | None -> false
+        in
+        if not dup then (
+          prev_e := d.e;
+          prev_v := Some d.v;
+          Query_timeout.poll ();
+          let v_res = Query.result_of_ref (Query.result_of_datom_v d) in
+          rows_rev := [| Result_entity d.e; v_res |] :: !rows_rev)
+      in
+      (match range_predicate with
+       | GreaterThan | GreaterOrEqual ->
+         let lo = { e = 0; a = attr; v = threshold; tx = 0; added = true } in
+         let hi = { e = max_int; a = attr; v = Nil; tx = max_int; added = true } in
+         let cmp left_d right_d =
+           if right_d == lo then (
+             let c = Util.compare_attr left_d.a right_d.a in
+             if c <> 0 then c else cmp_val left_d.v right_d.v)
+           else if left_d == lo then (
+             let c = Util.compare_attr right_d.a left_d.a in
+             if c <> 0 then -c else -cmp_val right_d.v left_d.v)
+           else if right_d == hi then
+             Util.compare_attr left_d.a right_d.a
+           else if left_d == hi then
+             -Util.compare_attr right_d.a left_d.a
+           else
+             Util.compare_datom Avet left_d right_d
+         in
+         let strict = range_predicate = GreaterThan in
+         PSet.iter_range ~from_:lo ~to_:hi ~cmp
+           (fun d ->
+             if (not strict) || cmp_val d.v threshold > 0 then emit_datom d)
+           source_db.avet_index
+       | LessThan | LessOrEqual ->
+         let lo = { e = 0; a = attr; v = Nil; tx = 0; added = true } in
+         let hi = { e = max_int; a = attr; v = threshold; tx = max_int; added = true } in
+         let cmp left_d right_d =
+           if right_d == lo then
+             Util.compare_attr left_d.a right_d.a
+           else if left_d == lo then
+             -Util.compare_attr right_d.a left_d.a
+           else if right_d == hi then (
+             let c = Util.compare_attr left_d.a right_d.a in
+             if c <> 0 then c else cmp_val left_d.v right_d.v)
+           else if left_d == hi then (
+             let c = Util.compare_attr right_d.a left_d.a in
+             if c <> 0 then -c else -cmp_val right_d.v left_d.v)
+           else
+             Util.compare_datom Avet left_d right_d
+         in
+         let strict = range_predicate = LessThan in
+         PSet.iter_range ~from_:lo ~to_:hi ~cmp
+           (fun d ->
+             if (not strict) || cmp_val d.v threshold < 0 then emit_datom d)
+           source_db.avet_index);
+      Some { attrs; rows = List.rev !rows_rev; lookup_vars; unique_rows = true }
     | Db_source source_db, ([ _; QAttr _; QVar value_var ] | [ _; QAttr _; QVar value_var; _ ] | [ _; QAttr _; QVar value_var; _; _ ]) ->
       let* range_predicate, threshold =
         range_predicate_for_var value_var predicate left_term right_term
@@ -1255,6 +1447,281 @@ end) = struct
                    relation_lookup_vars source_db [ QWildcard; QAttr attr; QVar var ])
                  value_var_patterns
           in
+          let plain_avet_scalar attr value =
+            direct_attr attr
+            && (not (is_ref_attr source_db attr))
+            && (not (Schema.schema_attr_is_tuple (Schema.schema_attr_by_name source_db.schema attr)))
+            &&
+            match value with
+            | String _ | Int64 _ | Float _ | Bool _ | Uuid _ | Instant _ | Regex _ -> true
+            | Keyword kw -> Option.is_none (source_context.match_context.ident_entity_id kw)
+            | _ -> false
+          in
+          let attr_is_card_one attr =
+            match Schema.schema_attr_by_name source_db.schema attr with
+            | Some { cardinality = Many; _ } -> false
+            | _ -> true
+          in
+          let direct_star_result =
+            match
+              source_db.duplicate_datoms = [] && Option.is_none source_db.filter_pred,
+              constant_patterns,
+              required_patterns
+            with
+            | true, [ (driver_attr, driver_val) ], []
+              when Schema.schema_attr_is_avet_accessible source_db.schema driver_attr
+                   && plain_avet_scalar driver_attr driver_val
+                   && List.for_all
+                        (fun (_, attr) -> direct_attr attr && attr_is_card_one attr)
+                        value_var_patterns
+                   && List.for_all
+                        (function
+                          | ex_e, ex_attr, QValue ex_val ->
+                            ex_e = e_var && plain_avet_scalar ex_attr ex_val
+                          | _ -> false)
+                        excluded_patterns ->
+              let ex_arr =
+                Array.of_list
+                  (List.map
+                     (function
+                       | _, ex_attr, QValue ex_val -> ex_attr, ex_val
+                       | _ -> assert false)
+                     excluded_patterns)
+              in
+              let val_specs =
+                Array.of_list
+                  (List.map
+                     (fun col ->
+                       if col = e_var then `Entity
+                       else `Attr (List.assoc col value_var_patterns))
+                     attrs)
+              in
+              let n_cols = Array.length val_specs in
+              let n_ex = Array.length ex_arr in
+              let cmp_val = query_evaluator_context.compare_value in
+              let ea_cmp left_d right_d =
+                let c = Int.compare left_d.e right_d.e in
+                if c <> 0 then c else Util.compare_attr left_d.a right_d.a
+              in
+              let eavt_has_value entity_id attr target_val =
+                let found = ref false in
+                let b = { e = entity_id; a = attr; v = Nil; tx = 0; added = true } in
+                PSet.iter_range ~from_:b ~to_:b ~cmp:ea_cmp
+                  (fun d ->
+                    if (not !found) && cmp_val d.v target_val = 0 then found := true)
+                  source_db.eavt_index;
+                !found
+              in
+              let eavt_one_val entity_id attr =
+                let found = ref None in
+                let b = { e = entity_id; a = attr; v = Nil; tx = 0; added = true } in
+                PSet.iter_range ~from_:b ~to_:b ~cmp:ea_cmp
+                  (fun d ->
+                    if !found = None then found := Some d)
+                  source_db.eavt_index;
+                !found
+              in
+              (* Inline single-variable range comparisons before allocating rows. *)
+              let col_preds = Array.make n_cols [] in
+              let remaining_comps =
+                List.filter
+                  (function
+                    | ComparisonPredicate (p, l, r) ->
+                      let attached = ref false in
+                      for i = 0 to n_cols - 1 do
+                        if not !attached then
+                          match val_specs.(i) with
+                          | `Attr _ ->
+                            let col_var = List.nth attrs i in
+                            (match range_predicate_for_var col_var p l r with
+                             | Some (rp, thresh) ->
+                               col_preds.(i) <- (rp, thresh) :: col_preds.(i);
+                               attached := true
+                             | None -> ())
+                          | `Entity -> ()
+                      done;
+                      not !attached
+                    | _ -> true)
+                  relation_comparisons
+              in
+              let col_vals = Array.make n_cols (Result_entity 0) in
+              let rows_rev = ref [] in
+              let prev_e = ref (-1) in
+              let driver_unique = ref true in
+              let driver_bound = { e = 0; a = driver_attr; v = driver_val; tx = 0; added = true } in
+              let driver_cmp left_d right_d =
+                if right_d == driver_bound then (
+                  let c = Util.compare_attr left_d.a right_d.a in
+                  if c <> 0 then c else cmp_val left_d.v right_d.v)
+                else if left_d == driver_bound then (
+                  let c = Util.compare_attr right_d.a left_d.a in
+                  if c <> 0 then -c else -cmp_val right_d.v left_d.v)
+                else
+                  Util.compare_datom Avet left_d right_d
+              in
+              let a_cmp left_d right_d = Util.compare_attr left_d.a right_d.a in
+              let driver_eids = ref [] in
+              let driver_count = ref 0 in
+              PSet.iter_range ~from_:driver_bound ~to_:driver_bound ~cmp:driver_cmp
+                (fun d ->
+                  let eid = d.e in
+                  if eid = !prev_e then driver_unique := false
+                  else (
+                    prev_e := eid;
+                    incr driver_count;
+                    driver_eids := eid :: !driver_eids))
+                source_db.avet_index;
+              let use_aevt_scan =
+                !driver_count >= 256
+                && source_db.max_datom_e <= 50_000
+                && !driver_unique
+              in
+              let preds_ok col_idx v =
+                match col_preds.(col_idx) with
+                | [] -> true
+                | [ (rp, thresh) ] ->
+                  Built_ins.matches_comparison_predicate rp (cmp_val v thresh)
+                | preds ->
+                  List.for_all
+                    (fun (rp, thresh) ->
+                      Built_ins.matches_comparison_predicate rp (cmp_val v thresh))
+                    preds
+              in
+              if use_aevt_scan then (
+                let max_e = source_db.max_datom_e in
+                let allowed = Bytes.make (max_e + 1) '\000' in
+                List.iter
+                  (fun eid ->
+                    if eid >= 0 && eid <= max_e then Bytes.unsafe_set allowed eid '\001')
+                  !driver_eids;
+                for i = 0 to n_ex - 1 do
+                  let ex_attr, ex_val = ex_arr.(i) in
+                  let b = { e = 0; a = ex_attr; v = Nil; tx = 0; added = true } in
+                  PSet.iter_range ~from_:b ~to_:b ~cmp:a_cmp
+                    (fun d ->
+                      let eid = d.e in
+                      if eid >= 0 && eid <= max_e
+                         && Bytes.unsafe_get allowed eid = '\001'
+                         && cmp_val d.v ex_val = 0
+                      then
+                        Bytes.unsafe_set allowed eid '\000')
+                    source_db.aevt_index
+                done;
+                let single_val_col =
+                  match val_specs with
+                  | [| `Entity; `Attr v_attr |] -> Some (1, v_attr, true)
+                  | [| `Attr v_attr; `Entity |] -> Some (0, v_attr, false)
+                  | _ -> None
+                in
+                match single_val_col with
+                | Some (val_col, v_attr, entity_first) ->
+                  let b = { e = 0; a = v_attr; v = Nil; tx = 0; added = true } in
+                  let last_e = ref (-1) in
+                  PSet.iter_range ~from_:b ~to_:b ~cmp:a_cmp
+                    (fun d ->
+                      let eid = d.e in
+                      if eid >= 0 && eid <= max_e
+                         && Bytes.unsafe_get allowed eid = '\001'
+                         && eid <> !last_e
+                      then (
+                        last_e := eid;
+                        if preds_ok val_col d.v then (
+                          let v_res = Query.result_of_ref (Query.result_of_datom_v d) in
+                          let row =
+                            if entity_first then [| Result_entity eid; v_res |]
+                            else [| v_res; Result_entity eid |]
+                          in
+                          rows_rev := row :: !rows_rev)))
+                    source_db.aevt_index
+                | None ->
+                  let tables =
+                    Array.init n_cols (fun j ->
+                      match val_specs.(j) with
+                      | `Entity -> None
+                      | `Attr v_attr ->
+                        let tbl = Array.make (max_e + 1) None in
+                        let b = { e = 0; a = v_attr; v = Nil; tx = 0; added = true } in
+                        PSet.iter_range ~from_:b ~to_:b ~cmp:a_cmp
+                          (fun d ->
+                            let eid = d.e in
+                            if eid >= 0 && eid <= max_e
+                               && Bytes.unsafe_get allowed eid = '\001'
+                               && Array.unsafe_get tbl eid = None
+                            then
+                              if preds_ok j d.v then
+                                Array.unsafe_set tbl eid
+                                  (Some (Query.result_of_ref (Query.result_of_datom_v d))))
+                          source_db.aevt_index;
+                        Some tbl)
+                  in
+                  List.iter
+                    (fun eid ->
+                      if eid >= 0 && eid <= max_e && Bytes.unsafe_get allowed eid = '\001' then (
+                        let ok = ref true in
+                        let j = ref 0 in
+                        while !j < n_cols && !ok do
+                          (match tables.(!j) with
+                           | None -> col_vals.(!j) <- Result_entity eid
+                           | Some tbl ->
+                             (match Array.unsafe_get tbl eid with
+                              | Some v -> col_vals.(!j) <- v
+                              | None -> ok := false));
+                          incr j
+                        done;
+                        if !ok then rows_rev := Array.copy col_vals :: !rows_rev))
+                    (List.rev !driver_eids))
+              else
+                PSet.iter_range ~from_:driver_bound ~to_:driver_bound ~cmp:driver_cmp
+                  (fun d ->
+                    Query_timeout.poll ();
+                    let eid = d.e in
+                    let excluded = ref false in
+                    let i = ref 0 in
+                    while !i < n_ex && not !excluded do
+                      let ex_attr, ex_val = ex_arr.(!i) in
+                      if eavt_has_value eid ex_attr ex_val then excluded := true;
+                      incr i
+                    done;
+                    if not !excluded then (
+                      let ok = ref true in
+                      let j = ref 0 in
+                      while !j < n_cols && !ok do
+                        (match val_specs.(!j) with
+                         | `Entity -> col_vals.(!j) <- Result_entity eid
+                         | `Attr attr ->
+                           (match eavt_one_val eid attr with
+                            | None -> ok := false
+                            | Some vd ->
+                              if preds_ok !j vd.v then
+                                col_vals.(!j) <- Query.result_of_ref (Query.result_of_datom_v vd)
+                              else
+                                ok := false));
+                        incr j
+                      done;
+                      if !ok then rows_rev := Array.copy col_vals :: !rows_rev))
+                  source_db.avet_index;
+              let rel =
+                { attrs
+                ; rows = List.rev !rows_rev
+                ; lookup_vars
+                ; unique_rows = !driver_unique
+                }
+              in
+              let rel =
+                List.fold_left
+                  (fun acc -> function
+                    | ComparisonPredicate (predicate, left_term, right_term) ->
+                      filter_relation_comparison db acc predicate left_term right_term
+                    | _ -> acc)
+                  rel
+                  remaining_comps
+              in
+              Some rel
+            | _ -> None
+          in
+          (match direct_star_result with
+          | Some rel -> Some rel
+          | None ->
           if List.exists (fun (_, _, datoms) -> Lazy.force datoms = []) constant_datoms then
             Some { attrs; rows = []; lookup_vars; unique_rows = true }
           else
@@ -1680,7 +2147,7 @@ end) = struct
                    filter_relation_comparison db relation predicate left_term right_term
                  | _ -> relation)
                relation
-               relation_comparisons)
+               relation_comparisons))
     | _ -> None
 
   let relation_bindings relation =
