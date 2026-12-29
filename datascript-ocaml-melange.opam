@@ -30,7 +30,7 @@ build: [
   ]
 ]
 pin-depends: [
-  ["persistent_sorted_set_ocaml.dev" "git+https://github.com/logseq/persistent-sorted-set-ocaml.git#82c3a28f9a330bd8417c6d10e5860b38b08ba099"]
+  ["persistent_sorted_set_ocaml.dev" "git+https://github.com/logseq/persistent-sorted-set-ocaml.git#c59476d4d5ec982a51159f5a20e20ba54597100a"]
   ["melange-edn-core.0.5.0" "git+https://github.com/logseq/melange-edn.git#main"]
   ["melange-edn-melange.0.5.0" "git+https://github.com/logseq/melange-edn.git#main"]
   ["melange-transit-core.0.1.2" "git+https://github.com/logseq/melange-transit.git#main"]
