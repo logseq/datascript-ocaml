@@ -2825,7 +2825,9 @@ end) = struct
     let same_role var role =
       match Hashtbl.find_opt roles var with
       | None -> Hashtbl.add roles var role; true
-      | Some previous -> previous = role
+      (* Even two value positions can bind different representations of
+         the same join key (e.g. an integer and an integral float). *)
+      | Some previous -> previous = role && role <> `Value
     in
     let compatible clause =
       match pattern_parts db sources default_source clause with

@@ -56,6 +56,30 @@ let test_implicit_tx_keeps_numeric_constructors () =
   assert_rows "indexed upper bound keeps both numeric constructors" expected
     (q_string db "[:find ?e ?n :where [?e :n ?n] [(<= ?n 7)]]")
 
+let test_indexed_negation_order () =
+  let schema = [ "x", indexed_attr; "y", indexed_attr ] in
+  let check n =
+    let db = init_db ~schema
+      (datom ~e:1 ~a:"x" ~v:(Int64 7L) () :: datom ~e:1 ~a:"y" ~v:(Instant 7L) ()
+       :: List.init n (fun i -> datom ~e:(i + 2) ~a:"x" ~v:(Int64 9L) ())) in
+    match q_return_string db "[:find [?e ...] :where [?e :x 7] (not [?e :y 7])]" with
+    | Query_collection [] -> ()
+    | _ -> failf "indexed exclusion changed with %d unrelated datoms" n
+  in
+  List.iter check [0; 2]
+
+let test_reordered_numeric_binding () =
+  let schema = [ "x", indexed_attr; "y", indexed_attr ] in
+  let db = init_db ~schema
+      [ datom ~e:1 ~a:"x" ~v:(Int64 7L) ()
+      ; datom ~e:2 ~a:"x" ~v:(Int64 9L) ()
+      ; datom ~e:3 ~a:"x" ~v:(Int64 9L) ()
+      ; datom ~e:2 ~a:"y" ~v:(Float 7.) ()
+      ; datom ~e:3 ~a:"y" ~v:(Int64 7L) () ] in
+  assert_rows "a selective star must not replace the first numeric binding"
+    [[Result_value (Int64 7L)]]
+    (q_string db "[:find ?v :where [?e :x ?v] [?b :y ?v] [?b :x 9]]")
+
 let test_join_keeps_first_binding () =
   let lookup = Vector [ Keyword "uid"; String "Ada" ] in
   let db =
@@ -1288,6 +1312,8 @@ let () =
     [ "implicit_tx_projects_distinct_facts", test_implicit_tx_projects_distinct_facts
     ; "implicit_tx_keeps_numeric_constructors", test_implicit_tx_keeps_numeric_constructors
     ; "join_keeps_first_binding", test_join_keeps_first_binding
+    ; "indexed_negation_order", test_indexed_negation_order
+    ; "reordered_numeric_binding", test_reordered_numeric_binding
     ; "repeated_lookup_positions", test_repeated_lookup_positions
     ; "integral_float_join_keys", test_integral_float_join_keys
     ; "join_filters_the_bound_entity", test_join_filters_the_bound_entity

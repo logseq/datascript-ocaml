@@ -3726,7 +3726,13 @@ module Query = struct
             in
             let exclude entity_ids neg_entry attr target =
               let count = List.length entity_ids in
-              let matches v = match target with None -> true | Some value -> value_equal v value in
+              let matches =
+                match target with
+                | None -> (fun _ -> true)
+                | Some value when query_attr_uses_avet db attr ->
+                  (fun v -> compare_value v value = 0)
+                | Some value -> (fun v -> value_equal v value)
+              in
               if count >= 256 && Query_where.can_use_dense_ids db entity_ids then (
                 let max_e = db.max_datom_e in
                 let keep = Bytes.make (max_e + 1) '\000' in

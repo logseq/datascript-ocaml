@@ -880,8 +880,8 @@ let test_indexed_negation_reads_only_matching_values () =
   reads := [];
   let query = parse_query_string "[:find ?e :where [?e :chosen true] (not [?e :score 1])]" in
   let rows = q db query |> List.sort compare in
-  if rows <> List.init 255 (fun i -> [Result_entity (i + 2)]) then
-    failwith "negation excluded a comparator tie with a different value";
+  if rows <> List.init 254 (fun i -> [Result_entity (i + 3)]) then
+    failwith "indexed negation must exclude both AVET matches";
   assert_int_at_most "indexed negation should skip unrelated scores" 32 (List.length !reads)
 
 let test_query_timeout_during_index_scan () =
