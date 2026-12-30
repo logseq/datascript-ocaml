@@ -257,8 +257,8 @@ end) = struct
   (* A scalar input can supply the same transaction id as a parsed integer
      literal. Match both against the entity-valued transaction column. *)
   let transaction_term = function
-    | QValue (Int64 tx) as term ->
-      (match Util.int64_to_int tx with Some id -> QEntity id | None -> term)
+    | QValue ((Int64 _ | Float _) as tx) as term ->
+      (match Query.numeric_key tx with Some id -> QEntity id | None -> term)
     | term -> term
 
   let relation_rows_of_pattern_datoms (source_context : Query.source_context) source_db attrs terms datoms =
@@ -424,12 +424,12 @@ end) = struct
     else
       None
 
-  (* DataScript uses the same numeric key for a ref and an integer even
-     when a dynamic attribute gives us no lookup-ref context. *)
+  (* DataScript uses one numeric join key for refs and integral numbers,
+     even when a dynamic attribute gives us no lookup-ref context. *)
   let relation_join_key_value = function
     | Result_value (Ref entity_id) -> Result_entity entity_id
-    | Result_value (Int64 entity_id) as result ->
-      (match Util.int64_to_int entity_id with
+    | Result_value ((Int64 _ | Float _) as n) as result ->
+      (match Query.numeric_key n with
        | Some entity_id -> Result_entity entity_id
        | None -> result)
     | Result_attr attr -> Result_value (Keyword attr)

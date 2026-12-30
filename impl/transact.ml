@@ -105,6 +105,10 @@ let is_current_tx_alias = function
   | ":db/current-tx" | "datomic.tx" | "datascript.tx" -> true
   | _ -> false
 
+let has_current_tx_alias = function
+  | Some (Temp_id alias) -> is_current_tx_alias alias
+  | _ -> false
+
 let remember_current_tx_alias tempids tx alias =
   let tempids = ensure_current_tx_tempid tempids tx in
   match tempid_map_find tempids alias with
@@ -574,12 +578,26 @@ let plain_explicit_attr_ok context db attr =
      && spec.tuple_attrs = None)
   && context.tuple_attrs_for_source db attr = []
 
+(* A storage snapshot restores max_datom_e from max_eid, which excludes
+   transaction IDs even when they appear as datom subjects. *)
+let entity_is_new db e =
+  e > db.max_datom_e && e <= Db.max_allocatable_entity_id
+
+let rec attrs_have_assertions context db = function
+  | [] -> false
+  | (_, (Many_values [] | Many_entities [])) :: rest ->
+    attrs_have_assertions context db rest
+  | (attr, One_value (List [] | Vector [] | Set [])) :: rest
+    when attr_expands_collection context db attr ->
+    attrs_have_assertions context db rest
+  | _ -> true
+
 let try_single_explicit_op context tx_ops db =
   if context.tx_memo.active then None
   else
     let tx = db.max_tx + 1 in
     let emit_plain_fact entity_id d tx_data_rev =
-      if entity_id > db.max_datom_e then
+      if entity_is_new db entity_id then
         d :: tx_data_rev
       else
         match context.existing_entity_attr_datoms db entity_id d.a with
@@ -622,6 +640,9 @@ let try_single_explicit_op context tx_ops db =
       | v :: vs ->
         remaining > 0 && plain_scalar_tx_value v && check_values (remaining - 1) vs rest
     in
+    let supported_attrs attrs =
+      check_attrs 32 attrs && attrs_have_assertions context.resolve_context db attrs
+    in
     match tx_ops with
     | [ Add (Entity_id raw_eid, attr, value) ]
       when plain_scalar_tx_value value && plain_explicit_attr_ok context db attr ->
@@ -637,7 +658,7 @@ let try_single_explicit_op context tx_ops db =
       Some (db_after, tempid_map_order (ensure_current_tx_tempid empty_tempid_map tx), tx_data)
     | [ Entity { db_id = Some (Temp_id tempid); attrs = (_ :: _) as attrs } ]
       when not (is_current_tx_alias tempid) ->
-      if not (check_attrs 32 attrs) then None
+      if not (supported_attrs attrs) then None
       else
         let entity_id = context.resolve_context.allocate_entity_id db.max_eid in
         let max_eid = context.resolve_context.max_eid_with_entity_id db.max_eid entity_id in
@@ -671,7 +692,7 @@ let try_single_explicit_op context tx_ops db =
         in
         Some (db_after, tempids, tx_data)
     | [ Entity { db_id = Some (Entity_id raw_eid); attrs = (_ :: _) as attrs } ] ->
-      if not (check_attrs 32 attrs) then None
+      if not (supported_attrs attrs) then None
       else
         let entity_id = context.resolve_context.validate_entity_id raw_eid in
         let rec collect_facts facts_rev = function
@@ -697,7 +718,7 @@ let try_single_explicit_op context tx_ops db =
          | None -> None
          | Some facts ->
            let tx_data =
-             if entity_id > db.max_datom_e then facts
+             if entity_is_new db entity_id then facts
              else
                List.fold_left
                  (fun acc d -> emit_plain_fact entity_id d acc)
@@ -971,14 +992,6 @@ let apply_tx context tx_ops db =
          ^ ")")
     end
   in
-  let rec tx_value_has_assertions attr = function
-    | One_value (List []) | One_value (Vector []) | One_value (Set []) when attr_expands_collection context.resolve_context db attr -> false
-    | Many_values [] | Many_entities [] -> false
-    | One_entity _ | Many_entities _ -> true
-    | One_value _ | Many_values _ -> true
-  and tx_entity_has_assertions (entity : tx_entity) =
-    List.exists (fun (attr, tx_value) -> tx_value_has_assertions attr tx_value) entity.attrs
-  in
   let remember_removed_schema_ident entity_id ident =
     if not (List.mem ident !removed_schema_attrs) then
       removed_schema_attrs := ident :: !removed_schema_attrs;
@@ -1210,7 +1223,9 @@ let apply_tx context tx_ops db =
          let db_for_call = { (db_with_current_metadata datoms) with max_eid } in
          apply_ops (datoms, max_eid, tempids, tx_data) (f db_for_call args)
        | None -> invalid_arg "Entity expected to have transaction function metadata")
-    | Entity entity when not (tx_entity_has_assertions entity) ->
+    | Entity entity
+      when not (attrs_have_assertions context.resolve_context db entity.attrs)
+           && not (has_current_tx_alias entity.db_id) ->
       datoms, max_eid, tempids, tx_data
     | Entity entity ->
       let datoms, max_eid, tempids, tx_data, _ =
@@ -1269,7 +1284,7 @@ let apply_tx context tx_ops db =
          like upstream's allocate-eid / entity-position handling. *)
       let prebound, pending_ref, datoms, max_eid, tempids, tx_data =
         match db_id_ref with
-        | Some (Temp_id tempid) ->
+        | Some (Temp_id tempid) when not (is_current_tx_alias tempid) ->
           (match context.entity_unique_identity db datoms probe_attrs with
            | Some target_e ->
              let datoms, tempids, tx_data =
@@ -1671,8 +1686,9 @@ let apply_tx context tx_ops db =
       | One_entity _ | Many_entities _ -> false
     in
     let supported_entity = function
-      | Entity { db_id = Some (Entity_id _ | Temp_id _); attrs } ->
-        attrs <> []
+      | Entity ({ db_id = Some (Entity_id _ | Temp_id _); attrs } as entity) ->
+        not (has_current_tx_alias entity.db_id)
+        && attrs <> []
         && List.for_all (fun (attr, tx_value) -> attr_is_supported attr && supported_tx_value attr tx_value) attrs
       | _ -> false
     in
@@ -1805,15 +1821,12 @@ let apply_tx context tx_ops db =
       { d with tx; added = false }
     in
     let compare_eavt_datom = Util.compare_datom Eavt in
-    let entity_is_new d =
-      d.e > db.max_datom_e
-    in
     let emit_tx_data_for_fact tx_data_rev d =
       let v' = context.resolve_context.normalize_value d.v in
       let d = if v' == d.v then d else { d with v = v' } in
       (* a fact on a brand-new entity cannot retract or duplicate an
          existing one — both cardinality branches reduce to [d] *)
-      if entity_is_new d then tx_data_rev := d :: !tx_data_rev
+      if entity_is_new db d.e then tx_data_rev := d :: !tx_data_rev
       else
         let existing = context.existing_entity_attr_datoms db d.e d.a in
         if existing = [] then tx_data_rev := d :: !tx_data_rev
@@ -2003,7 +2016,8 @@ let apply_tx context tx_ops db =
         let facts_rev, max_eid, tempids_rev =
           tx_ops
           |> List.fold_left
-               (fun (facts_rev, max_eid, tempids_rev) -> function
+               (fun ((facts_rev, max_eid, tempids_rev) as state) -> function
+                 | Entity { attrs; _ } when not (attrs_have_assertions context.resolve_context db attrs) -> state
                  | Entity { db_id = Some (Temp_id tempid); attrs } ->
                    (* a value-position mention may have bound the tempid
                       already (forward ref) — reuse it like upstream *)
@@ -2164,7 +2178,7 @@ let apply_tx context tx_ops db =
             | Some effective -> effective
             | None ->
               let effective =
-                if e > db.max_datom_e then []
+                if entity_is_new db e then []
                 else context.existing_entity_attr_datoms db e a
               in
               Hashtbl.add staged (e, a) effective;
@@ -2356,6 +2370,7 @@ let apply_tx context tx_ops db =
         | tx_op :: rest ->
           let state =
             match tx_op with
+            | Entity { attrs; _ } when not (attrs_have_assertions context.resolve_context db attrs) -> Some state
             | Entity _ -> build_entity state tx_op
             | Add _ -> build_add state tx_op
             | Retract _ -> build_retract state tx_op

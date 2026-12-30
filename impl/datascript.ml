@@ -1264,7 +1264,7 @@ let query_value_term = function
   | _ -> None
 
 let query_tx_term = function
-  | Some (QValue (Int64 tx)) -> Util.int64_to_int tx
+  | Some (QValue tx) -> Query.numeric_key tx
   | _ -> None
 
 let query_attr_uses_avet db attr =

@@ -83,6 +83,48 @@ let test_join_keeps_first_binding () =
     [ [ Result_entity 1 ]; [ Result_entity 3 ] ]
     (q_string db "[:find ?y :where [?x :saved ?e] [?x :prop ?p] [?e ?p _] [?y :saved ?e]]")
 
+let test_integral_float_join_keys () =
+  let name = String "Bob" in
+  let db =
+    init_db
+      [ datom ~e:0 ~a:"name" ~v:(String "Zero") ()
+      ; datom ~e:2 ~a:"name" ~v:name ()
+      ; datom ~e:1 ~a:"prop" ~v:(Keyword "name") ()
+      ; datom ~e:1 ~a:"saved" ~v:(Float 2.) ()
+      ; datom ~e:3 ~a:"saved" ~v:(Int64 2L) ()
+      ; datom ~e:4 ~a:"saved" ~v:(Float 2.5) ()
+      ; datom ~e:5 ~a:"saved" ~v:(Float (-2.)) ()
+      ; datom ~e:6 ~a:"saved" ~v:(Float Float.nan) ()
+      ; datom ~e:7 ~a:"saved" ~v:(Float Float.infinity) ()
+      ; datom ~e:8 ~a:"saved" ~v:(Float 0x1p63) ()
+      ; datom ~e:9 ~a:"saved" ~v:(Float 4_294_967_298.) ()
+      ]
+  in
+  let row e x = [Result_entity e; x; Result_value name] in
+  let expected = [row 1 (Result_value (Float 2.)); row 3 (Result_value (Int64 2L))] in
+  let scalar x pattern =
+    q_string ~inputs:[Arg_scalar (Result_value (Float x))] db
+      ("[:find ?x :in $ ?x :where " ^ pattern ^ "]")
+  in
+  assert_rows "a scalar integral float matches the entity position" [[Result_value (Float 2.)]]
+    (scalar 2. "[?x :name ?n]");
+  assert_rows "a scalar integral float matches the transaction position"
+    [[Result_value (Float (float_of_int tx0))]]
+    (scalar (float_of_int tx0) "[?e :name ?n ?x]");
+  List.iter
+    (fun n -> assert_rows "scalar entity inputs cannot truncate or wrap" [] (scalar n "[?x :name ?n]"))
+    [2.5; -2.; Float.nan; Float.infinity; 0x1p63; 4_294_967_298.];
+  assert_rows "only exact numeric entity keys match and retain their values" expected
+    (q_string db "[:find ?e ?x ?n :where [?e :saved ?x] [?x :name ?n]]");
+  assert_rows "transaction pattern joins retain numeric values" expected
+    (q_string db "[:find ?e ?x ?n :where [?e :saved ?x] [?x :name ?n ?tx]]");
+  assert_rows "entity-first joins retain entity ids"
+    [row 1 (Result_entity 2); row 3 (Result_entity 2)]
+    (q_string db "[:find ?e ?x ?n :where [?x :name ?n] [?e :saved ?x]]");
+  assert_rows "dynamic attribute joins retain the integral float"
+    [row 1 (Result_value (Float 2.))]
+    (q_string db "[:find ?e ?x ?n :where [?e :saved ?x] [?e :prop ?a] [?x ?a ?n]]")
+
 let test_join_filters_the_bound_entity () =
   let db =
     init_db
@@ -1214,6 +1256,7 @@ let () =
     [ "implicit_tx_projects_distinct_facts", test_implicit_tx_projects_distinct_facts
     ; "implicit_tx_keeps_numeric_constructors", test_implicit_tx_keeps_numeric_constructors
     ; "join_keeps_first_binding", test_join_keeps_first_binding
+    ; "integral_float_join_keys", test_integral_float_join_keys
     ; "join_filters_the_bound_entity", test_join_filters_the_bound_entity
     ; "recursive_rules_direction", test_recursive_rules_direction
     ; "rule_branches_positional_binding", test_rule_branches_positional_binding

@@ -188,6 +188,7 @@ val entity_id_of_resolved_query_result :
   validate_entity_id:(int -> entity_id) -> query_result option -> entity_id option
 val resolved_query_result : result_resolution_context -> query_result -> query_result option
 val lookup_ref_entity_id_of_value : result_resolution_context -> value -> entity_id option
+val numeric_key : value -> int option
 val query_result_entity_id : result_resolution_context -> query_result -> entity_id option
 val query_results_equivalent : result_resolution_context -> query_result -> query_result -> bool
 val bind_var :

@@ -434,10 +434,21 @@ let result_of_ref = function
   | Result_value (Ref eid) -> Result_entity eid
   | result -> result
 
+(* The exclusive upper bound is exact even when max_int rounds up. *)
+let numeric_key = function
+  | Int64 n -> Util.int64_to_int n
+  | Float n when n >= float_of_int min_int && n < -. (float_of_int min_int) && Float.is_integer n ->
+    Some (int_of_float n)
+  | _ -> None
+
 let entity_id_of_resolved_query_result ~validate_entity_id = function
   | Some (Result_entity entity_id) -> Some entity_id
   | Some (Result_value (Int64 entity_id)) ->
     Option.map validate_entity_id (Util.int64_to_int entity_id)
+  | Some (Result_value (Float _ as n)) ->
+    (match numeric_key n with
+     | Some id when id >= 0 && id <= Db.max_entity_id -> Some id
+     | _ -> None)
   | Some (Result_value (Ref entity_id)) -> Some entity_id
   | _ -> None
 

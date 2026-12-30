@@ -435,7 +435,90 @@ let test_large_many_values () =
     (fun index -> assert_int "indexed tags" 8000 (Seq.length (datoms report.db_after index ())))
     [ Eavt; Aevt; Avet ]
 
+let test_restored_tx_subjects () =
+  let e = tx0 + 1 in
+  let id = Entity_id e in
+  let old = String "old" and fresh = String "new" in
+  let initial = init_db [ datom ~e ~a:"one" ~v:old () ] in
+  let storage = memory_storage () in
+  ignore (store ~storage initial);
+  let restored = Option.get (restore storage) in
+  let add value = Add (id, "one", value) in
+  let entity value = Entity { db_id = Some id; attrs = [ "one", One_value value ] } in
+  let check db ops expected values =
+    let report = transact db ops in
+    let changes =
+      List.filter_map (fun d -> if d.e = e then Some (d.v, d.added) else None) report.tx_data
+    in
+    if changes <> expected then failf "unexpected transaction subject changes";
+    let stored = datoms report.db_after Eavt ~e ~a:"one" () |> Seq.map (fun d -> d.v) |> List.of_seq in
+    if stored <> values then failf "unexpected transaction subject facts"
+  in
+  List.iter
+    (fun db ->
+      List.iter
+        (fun op ->
+          List.iter
+            (fun rest ->
+              check db (op old :: rest) [] [ old ];
+              check db (op fresh :: rest) [ old, false; fresh, true ] [ fresh ])
+            [ []; [ Add (Entity_id 1, "one", old) ] ])
+        [ add; entity ];
+      check db [ Retract (id, "one", Some old) ] [ old, false ] [];
+      check db [ Retract (id, "one", None); add fresh ] [ old, false; fresh, true ] [ fresh ])
+    [ initial; restored ]
+
+let test_current_tx_maps () =
+  let db = empty_db ~schema () in
+  List.iter
+    (fun alias ->
+      let entity attrs = Entity { db_id = Some (Temp_id alias); attrs } in
+      let op = entity [ "one", One_value (String "x") ] in
+      List.iter
+        (fun ops ->
+          let report = transact db ops in
+          let tx = report.db_after.max_tx in
+          assert_int alias tx (tempid report alias);
+          assert_int "alias max-eid" 0 report.db_after.max_eid;
+          assert_facts alias [ tx, "one", String "x" ] (datom_facts report.db_after))
+        [ [ op ]; [ op; op ]; [ op; Add (CurrentTx, "one", String "x") ]; force_slow [ op ] ];
+      let empty = transact db [ entity [ "many", Many_values [] ] ] in
+      assert_int "empty alias" empty.db_after.max_tx (tempid empty alias);
+      let db = db_with [ Add (Entity_id 1, "ident", String "taken") ] db in
+      match transact db [ entity [ "ident", One_value (String "taken") ] ] with
+      | exception Invalid_argument _ -> ()
+      | _ -> failf "%s upserted onto a regular entity" alias)
+    [ "datomic.tx"; "datascript.tx"; ":db/current-tx" ]
+
+let test_empty_many_maps () =
+  let db = empty_db ~schema () in
+  let ordinary = Entity { db_id = Some (Temp_id "next"); attrs = [ "one", One_value (String "x") ] } in
+  List.iter
+    (fun id ->
+      let empty = Entity { db_id = id; attrs = [ "many", Many_values [] ] } in
+      let report = transact db [ empty ] in
+      assert_int "empty max-eid" 0 report.db_after.max_eid;
+      if List.mem_assoc "empty" report.tempids || report.tx_data <> [] then failf "empty map allocated";
+      List.iter
+        (fun ops ->
+          let report = transact db ops in
+          assert_int "next tempid" 1 (tempid report "next");
+          assert_int "bulk max-eid" 1 report.db_after.max_eid;
+          if List.mem_assoc "empty" report.tempids then failf "empty map allocated in batch";
+          assert_facts "bulk facts" [ 1, "one", String "x" ] (datom_facts report.db_after))
+        [ [ empty; ordinary ]; [ empty; Add (Temp_id "next", "one", String "x") ]
+        ; force_slow [ empty; ordinary ]
+        ])
+    [ Some (Temp_id "empty"); Some (Entity_id 77); None ];
+  let attrs = [ "many", Many_values []; "one", One_value (String "x") ] in
+  let mixed = transact db [ Entity { db_id = Some (Temp_id "mixed"); attrs } ] in
+  assert_int "mixed tempid" 1 (tempid mixed "mixed");
+  assert_facts "mixed facts" [ 1, "one", String "x" ] (datom_facts mixed.db_after)
+
 let () =
+  test_restored_tx_subjects ();
+  test_current_tx_maps ();
+  test_empty_many_maps ();
   test_tied_attr_buckets ();
   test_large_many_values ();
   test_index_ties_keep_first_value ();
