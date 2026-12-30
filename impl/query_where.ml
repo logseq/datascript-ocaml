@@ -959,12 +959,85 @@ end) = struct
                 | Some left_rows -> emit_match right_row left_rows
                 | None -> ())
              | None -> ()));
-         Some
-           { attrs = left.attrs @ right_only
-           ; rows = List.rev !rows
-           ; lookup_vars
-           ; unique_rows = left.unique_rows && !all_right_keys_unique
-           })
+        Some
+          { attrs = left.attrs @ right_only
+          ; rows = List.rev !rows
+          ; lookup_vars
+          ; unique_rows = left.unique_rows && !all_right_keys_unique
+          })
+       | [ _; _ ] ->
+         (* Dynamic-attr EAVT probe when both entity and attribute variables
+            are already bound in [left], avoiding a full database scan. *)
+         (match e_term, a_term, v_term with
+          | QVar e_var, QVar a_var, (QVar _ | QWildcard)
+            when source_db.duplicate_datoms = []
+                 && Option.is_none source_db.filter_pred
+                 && direct_pattern_terms terms
+                 && e_var <> a_var
+                 && List.mem e_var left.attrs
+                 && List.mem a_var left.attrs ->
+            let right_only =
+              match v_term with
+              | QVar v_var when not (List.mem v_var left.attrs) -> [ v_var ]
+              | _ -> []
+            in
+            let v_is_new_var = right_only <> [] in
+            if v_is_new_var || v_term = QWildcard then (
+              let e_index = relation_attr_index left.attrs e_var in
+              let a_index = relation_attr_index left.attrs a_var in
+              let e_lookup_db = List.assoc_opt e_var left.lookup_vars in
+              let e_key_value value =
+                match e_lookup_db with
+                | Some ctx_db -> relation_join_key_value_for_lookup ctx_db value
+                | None -> relation_join_key_value value
+              in
+              let append_one left_row v =
+                let n = Array.length left_row in
+                let out = Array.make (n + 1) v in
+                Array.blit left_row 0 out 0 n;
+                out
+              in
+              let ea_cmp left_d right_d =
+                let c = Int.compare left_d.e right_d.e in
+                if c <> 0 then c else Util.compare_attr left_d.a right_d.a
+              in
+              let rows_rev = ref [] in
+              let unique_per_left = ref true in
+              try
+                List.iter
+                  (fun left_row ->
+                    Query_timeout.poll ();
+                    match e_key_value (row_value left_row e_index), row_value left_row a_index with
+                    | Result_entity eid, (Result_attr a | Result_value (Keyword a)) ->
+                      if query_evaluator_context.is_reverse_ref a then raise Exit;
+                      let b = { e = eid; a; v = Nil; tx = 0; added = true } in
+                      let prev_v = ref None in
+                      let matched = ref false in
+                      PSet.iter_range ~from_:b ~to_:b ~cmp:ea_cmp
+                        (fun d ->
+                          if v_is_new_var then (
+                            (match !prev_v with
+                             | Some pv when query_evaluator_context.compare_value pv d.v = 0 ->
+                               unique_per_left := false
+                             | _ -> prev_v := Some d.v);
+                            rows_rev :=
+                              append_one left_row (Query.result_of_ref (Query.result_of_datom_v d))
+                              :: !rows_rev)
+                          else (
+                            if !matched then unique_per_left := false else matched := true;
+                            rows_rev := left_row :: !rows_rev))
+                        source_db.eavt_index
+                    | _ -> ())
+                  left.rows;
+                Some
+                  { attrs = left.attrs @ right_only
+                  ; rows = List.rev !rows_rev
+                  ; lookup_vars = left.lookup_vars
+                  ; unique_rows = left.unique_rows && !unique_per_left
+                  }
+              with Exit -> None)
+            else None
+          | _ -> None)
        | _ -> None)
     | _ -> None
 
@@ -3294,8 +3367,36 @@ end) = struct
         | [] -> Some (relation_bindings relation)
         | _ when relation.rows = [] -> Some []
         | Pattern (e_term, a_term, v_term) :: rest ->
-          let* next = pattern_relation relation default_source [ e_term; a_term; v_term ] in
-          apply (hash_join relation next) rest
+          let terms = [ e_term; a_term; v_term ] in
+          let prefer_eavt_probe =
+            match single_binding, e_term, v_term with
+            | None, QVar e_var, _ when List.mem e_var relation.attrs ->
+              (match v_term with
+               | QVar v_var -> not (List.mem v_var relation.attrs)
+               | _ -> true)
+            | _ -> false
+          in
+          let* joined =
+            if prefer_eavt_probe then
+              match stream_join_pattern db default_source relation terms with
+              | Some next -> Some next
+              | None ->
+                let* next = pattern_relation relation default_source terms in
+                Some (hash_join relation next)
+            else
+              match
+                relation_of_pattern_with_bindings
+                  db
+                  default_source
+                  (relation_bindings relation)
+                  (visible_positions terms)
+              with
+              | Some next when single_binding = None -> Some (hash_join relation next)
+              | _ ->
+                let* next = pattern_relation relation default_source terms in
+                Some (hash_join relation next)
+          in
+          apply joined rest
         | PatternTx (e_term, a_term, v_term, tx_term) :: rest ->
           let* next = pattern_relation relation default_source [ e_term; a_term; v_term; tx_term ] in
           apply (hash_join relation next) rest
@@ -3496,15 +3597,26 @@ end) = struct
   
   let closure_index_build (source_context : Query.source_context) source_db attr =
     let index = closure_index_empty () in
-    source_context.pattern_datoms source_db QWildcard (QAttr attr) QWildcard None
-    |> Seq.iter (fun datom ->
+    let record_datom datom =
       match closure_eid_of_value datom.v with
       | Some parent ->
         Hashtbl.replace index.up datom.e (datom.v :: table_get index.up datom.e);
         Hashtbl.replace index.down parent (datom.e :: table_get index.down parent)
       | None ->
         Hashtbl.replace index.leaf_up datom.e (datom.v :: table_get index.leaf_up datom.e);
-        Hashtbl.replace index.leaf_down datom.v (datom.e :: table_get index.leaf_down datom.v));
+        Hashtbl.replace index.leaf_down datom.v (datom.e :: table_get index.leaf_down datom.v)
+    in
+    if
+      source_db.duplicate_datoms = []
+      && Option.is_none source_db.filter_pred
+      && not (query_evaluator_context.is_reverse_ref attr)
+    then (
+      let b = { e = 0; a = attr; v = Nil; tx = 0; added = true } in
+      let a_cmp left_d right_d = Util.compare_attr left_d.a right_d.a in
+      PSet.iter_range ~from_:b ~to_:b ~cmp:a_cmp record_datom source_db.aevt_index)
+    else
+      source_context.pattern_datoms source_db QWildcard (QAttr attr) QWildcard None
+      |> Seq.iter record_datom;
     index
   
   let closure_index callables source_name source_context source_db attr =
@@ -3718,7 +3830,30 @@ end) = struct
     | [], _ -> []
     | _, [] -> bindings
     | _ ->
+    let suffix_relation_is_selective_for_binding seed suffix_clauses =
+      suffix_clauses
+      |> List.exists (function
+        | Pattern (e_term, QAttr _, v_term)
+        | SourcePattern (_, e_term, QAttr _, v_term)
+        | PatternTx (e_term, QAttr _, v_term, _)
+        | SourcePatternTx (_, e_term, QAttr _, v_term, _)
+        | PatternTxOp (e_term, QAttr _, v_term, _, _)
+        | SourcePatternTxOp (_, e_term, QAttr _, v_term, _, _) ->
+          query_term_is_ground (bound_pattern_term seed e_term)
+          || query_term_is_ground (bound_pattern_term seed v_term)
+        | _ -> false)
+    in
+    let suffix_relation_binds_unbound_invocation seed terms suffix_clauses =
+      let unbound_vars =
+        Query.vars_of_query_terms terms
+        |> List.filter (fun var -> not (List.mem_assoc var seed))
+      in
+      let bound_vars = suffix_relation_bound_vars suffix_clauses in
+      List.exists (fun var -> List.mem var bound_vars) unbound_vars
+    in
     let eval_rule_with_suffix_relation_context
+        ~closure_only
+        seed
         rule_db
         rule_sources
         rule_default_source
@@ -3728,17 +3863,34 @@ end) = struct
         rest =
       let suffix_prefix, suffix_rest = split_suffix_relation_prefix rest in
       let candidates = Query.matching_rules rules name (List.length terms) in
-      let suffix_safe = List.for_all rule_safe_for_suffix_relation_context candidates in
+      let is_closure = Option.is_some (transitive_closure_attr candidates) in
+      let key_active =
+        is_closure
+        && List.mem (rule_call_key rule_db source_name name seed terms) active_rules
+      in
+      let suffix_safe =
+        is_closure || List.for_all rule_safe_for_suffix_relation_context candidates
+      in
       if suffix_prefix = []
          || candidates = []
-         || List.exists rule_is_recursive candidates
+         || key_active
+         || (closure_only && not is_closure)
+         || ((not is_closure) && List.exists rule_is_recursive candidates)
          || List.exists clause_has_lookup_ref suffix_prefix
-         || not (suffix_relation_is_selective suffix_prefix)
-         || not (suffix_relation_binds_invocation terms suffix_prefix)
+         || not (suffix_relation_is_selective_for_binding seed suffix_prefix)
+         || not (suffix_relation_binds_unbound_invocation seed terms suffix_prefix)
       then
         None
       else
-        match eval_relation_clauses db sources default_source bindings suffix_prefix with
+        match
+          eval_relation_clauses
+            ~allow_initial_bindings:(seed <> [])
+            db
+            sources
+            default_source
+            bindings
+            suffix_prefix
+        with
         | None -> None
         | Some [] ->
           if suffix_safe then
@@ -3779,6 +3931,200 @@ end) = struct
                   rule_bindings
                   suffix_rest))
     in
+    let term_is_ground_with ground_vars = function
+      | QVar var -> List.mem var ground_vars
+      | QWildcard -> false
+      | _ -> true
+    in
+    let rec clause_simple_positive_info visited ground_vars = function
+      | Pattern (e_term, a_term, v_term) as clause ->
+        if clause_has_lookup_ref clause then
+          None
+        else
+          let selective =
+            match a_term with
+            | QAttr _ ->
+              term_is_ground_with ground_vars e_term
+              || term_is_ground_with ground_vars v_term
+            | _ -> false
+          in
+          Some (selective, Query.vars_of_query_terms [ e_term; a_term; v_term ])
+      | Rule (rname, rterms) ->
+        if List.exists (function QLookupRef _ -> true | _ -> false) rterms then
+          None
+        else
+          let arity = List.length rterms in
+          let candidates = Query.matching_rules rules rname arity in
+          if candidates = [] then
+            None
+          else if Option.is_some (transitive_closure_attr candidates) then
+            let selective = List.exists (term_is_ground_with ground_vars) rterms in
+            Some (selective, Query.vars_of_query_terms rterms)
+          else if List.exists rule_is_recursive candidates || List.mem (rname, arity) visited then
+            None
+          else
+            let visited' = (rname, arity) :: visited in
+            let candidate_info rule =
+              if List.length rule.rule_params <> arity then
+                None
+              else
+                let param_ground =
+                  List.fold_left2
+                    (fun acc param term ->
+                      if term_is_ground_with ground_vars term then param :: acc else acc)
+                    []
+                    rule.rule_params
+                    rterms
+                in
+                match body_simple_positive_info visited' param_ground rule.rule_body with
+                | None -> None
+                | Some (body_sel, body_vars) ->
+                  let bound_invocation_vars =
+                    List.fold_left2
+                      (fun acc param term ->
+                        match term with
+                        | QVar var
+                          when List.mem param body_vars || List.mem param param_ground ->
+                          var :: acc
+                        | _ -> acc)
+                      []
+                      rule.rule_params
+                      rterms
+                    |> List.sort_uniq compare
+                  in
+                  Some (body_sel, bound_invocation_vars)
+            in
+            let rec collect_candidates acc = function
+              | [] ->
+                (match acc with
+                 | [] -> None
+                 | (first_sel, first_vars) :: rest ->
+                   let all_sel = first_sel && List.for_all fst rest in
+                   let common_vars =
+                     List.filter
+                       (fun v -> List.for_all (fun (_, vs) -> List.mem v vs) rest)
+                       first_vars
+                   in
+                   Some (all_sel, common_vars))
+              | rule :: rest ->
+                (match candidate_info rule with
+                 | None -> None
+                 | Some info -> collect_candidates (info :: acc) rest)
+            in
+            collect_candidates [] candidates
+      | Or branches ->
+        (match branches with
+         | [] -> None
+         | _ ->
+           let rec collect_branches acc = function
+             | [] ->
+               (match acc with
+                | [] -> None
+                | (first_sel, first_free) :: rest ->
+                  if List.for_all (fun (_, free) -> free = first_free) rest then
+                    Some (first_sel && List.for_all fst rest, first_free)
+                  else
+                    None)
+             | [] :: _ -> None
+             | branch :: rest ->
+               (match body_simple_positive_info visited ground_vars branch with
+                | None -> None
+                | Some (b_sel, b_vars) ->
+                  let free_vars =
+                    List.filter (fun v -> not (List.mem v ground_vars)) b_vars
+                    |> List.sort_uniq compare
+                  in
+                  collect_branches ((b_sel, free_vars) :: acc) rest)
+           in
+           collect_branches [] branches)
+      | _ -> None
+    and body_simple_positive_info visited ground_vars body =
+      let rec walk sel vars = function
+        | [] -> Some (sel, List.sort_uniq compare vars)
+        | clause :: rest ->
+          (match clause_simple_positive_info visited ground_vars clause with
+           | None -> None
+           | Some (c_sel, c_vars) -> walk (sel || c_sel) (c_vars @ vars) rest)
+      in
+      walk false [] body
+    in
+    let eval_rule_with_selective_clause_context seed leading_clause name terms rest =
+      let ground_vars = List.map fst seed in
+      let candidates = Query.matching_rules rules name (List.length terms) in
+      let unbound_leading_vars =
+        Query.vars_of_query_terms terms
+        |> List.filter (fun v -> not (List.mem v ground_vars))
+      in
+      let leading_already_simple_selective =
+        match clause_simple_positive_info [] ground_vars leading_clause with
+        | Some (true, _) -> true
+        | _ -> false
+      in
+      if candidates = []
+         || List.exists rule_is_recursive candidates
+         || unbound_leading_vars = []
+         || leading_already_simple_selective
+      then
+        None
+      else
+        let rec find_selective before = function
+          | [] -> None
+          | clause :: after ->
+            (match clause_simple_positive_info [] ground_vars clause with
+             | Some (true, c_vars)
+               when List.exists (fun v -> List.mem v c_vars) unbound_leading_vars ->
+               Some (List.rev before, clause, after)
+             | _ ->
+               (match clause with
+                | Rule _ | Pattern _ | Or _ -> find_selective (clause :: before) after
+                | _ -> None))
+        in
+        match find_selective [] rest with
+        | None -> None
+        | Some (before_sel, sel_clause, after_sel) ->
+          let skipped_rules =
+            leading_clause :: before_sel
+            |> List.concat_map (function
+              | Rule (rname, rterms) -> Query.matching_rules rules rname (List.length rterms)
+              | _ -> [])
+          in
+          let suffix_safe = List.for_all rule_safe_for_suffix_relation_context skipped_rules in
+          let context_bindings =
+            eval_clauses
+              ~active_rules
+              ~callables
+              ~default_source
+              db
+              sources
+              rules
+              bindings
+              [ sel_clause ]
+          in
+          (match context_bindings with
+           | [] ->
+             if suffix_safe then
+               Some []
+             else
+               (match first_malformed_lookup_ref_value_for_rules db default_source skipped_rules with
+                | Some value -> invalid_arg (malformed_lookup_ref_message value)
+                | None -> Some [])
+           | _ when (not suffix_safe)
+                    && source_has_malformed_lookup_ref_value_for_rules db default_source skipped_rules ->
+             (match first_malformed_lookup_ref_value_for_rules db default_source skipped_rules with
+              | Some value -> invalid_arg (malformed_lookup_ref_message value)
+              | None -> None)
+           | context_bindings ->
+             Some
+               (eval_clauses
+                  ~active_rules
+                  ~callables
+                  ~default_source
+                  db
+                  sources
+                  rules
+                  context_bindings
+                  (leading_clause :: before_sel @ after_sel)))
+    in
     match active_rules, query_callables_empty callables, rules, bindings with
     | [], true, _ :: _, [ binding ] when clauses_have_impossible_rule db sources default_source rules binding clauses ->
       []
@@ -3808,15 +4154,34 @@ end) = struct
       (match
          query_callables_empty callables, bindings, clauses, relation_prefix, rest
        with
-       | true, [ [] ], (Rule (name, terms) :: rule_rest), [], _ when active_rules = [] ->
-         (match eval_rule_with_suffix_relation_context db sources default_source "" name terms rule_rest with
+       | true, [ seed ], ((Rule (name, terms) as leading_clause) :: rule_rest), [], _ ->
+         (match
+            eval_rule_with_suffix_relation_context
+              ~closure_only:(active_rules <> [])
+              seed
+              db
+              sources
+              default_source
+              ""
+              name
+              terms
+              rule_rest
+          with
           | Some bindings -> bindings
-          | None -> eval_sequential bindings clauses)
-       | true, [ [] ], (SourceRule (source_name, name, terms) :: rule_rest), [], _ when active_rules = [] ->
+          | None ->
+            if active_rules = [] then
+              (match eval_rule_with_selective_clause_context seed leading_clause name terms rule_rest with
+               | Some bindings -> bindings
+               | None -> eval_sequential bindings clauses)
+            else
+              eval_sequential bindings clauses)
+       | true, [ seed ], (SourceRule (source_name, name, terms) :: rule_rest), [], _ ->
          let rule_db = source_db db sources source_name in
          let source_sources = sources_with_root_default db sources in
          (match
             eval_rule_with_suffix_relation_context
+              ~closure_only:(active_rules <> [])
+              seed
               rule_db
               source_sources
               (Db_source rule_db)
@@ -4281,40 +4646,95 @@ end) = struct
 
   and grouped_bindings_by_join_key db vars bindings =
     let grouped = Hashtbl.create (List.length bindings) in
+    let unkeyed = ref [] in
     bindings
     |> List.iter (fun binding ->
       match binding_join_key db vars binding with
-      | None -> ()
+      | None -> unkeyed := binding :: !unkeyed
       | Some key ->
         let existing = Option.value (Hashtbl.find_opt grouped key) ~default:[] in
         Hashtbl.replace grouped key (binding :: existing));
-    grouped
+    grouped, List.rev !unkeyed
 
-  and bindings_for_projected_join_key db vars grouped all_bindings binding =
-    match binding_join_key db vars binding with
-    | None -> all_bindings
-    | Some key ->
-      (match Hashtbl.find_opt grouped key with
-       | Some bindings -> List.rev bindings
-       | None -> [])
+  and bound_join_vars vars outer_bindings =
+    match outer_bindings with
+    | [] -> []
+    | first :: rest ->
+      List.filter
+        (fun var ->
+          List.mem_assoc var first
+          && List.for_all (fun binding -> List.mem_assoc var binding) rest)
+        vars
+
+  and bindings_for_projected_join_key db join_vars grouped unkeyed all_bindings binding =
+    if join_vars = [] then
+      all_bindings
+    else
+      match binding_join_key db join_vars binding with
+      | None -> all_bindings
+      | Some key ->
+        (match Hashtbl.find_opt grouped key with
+         | Some bindings ->
+           if unkeyed = [] then List.rev bindings else List.rev_append bindings unkeyed
+         | None -> unkeyed)
 
   and merge_projected_bindings db vars outer_bindings inner_bindings =
-    let grouped_inner_bindings = grouped_bindings_by_join_key db vars inner_bindings in
-    outer_bindings
-    |> List.concat_map (fun outer_binding ->
-      bindings_for_projected_join_key db vars grouped_inner_bindings inner_bindings outer_binding
-      |> List.filter_map (merge_projected_binding db vars outer_binding))
+    let join_vars = bound_join_vars vars outer_bindings in
+    if join_vars = [] then
+      outer_bindings
+      |> List.concat_map (fun outer_binding ->
+        inner_bindings |> List.filter_map (merge_projected_binding db vars outer_binding))
+    else
+      let grouped_inner_bindings, unkeyed =
+        grouped_bindings_by_join_key db join_vars inner_bindings
+      in
+      outer_bindings
+      |> List.concat_map (fun outer_binding ->
+        bindings_for_projected_join_key
+          db
+          join_vars
+          grouped_inner_bindings
+          unkeyed
+          inner_bindings
+          outer_binding
+        |> List.filter_map (merge_projected_binding db vars outer_binding))
 
-  and binding_has_projected_match db vars grouped_projected_bindings projected_bindings binding =
-    bindings_for_projected_join_key db vars grouped_projected_bindings projected_bindings binding
+  and binding_has_projected_match db vars join_vars grouped_projected_bindings unkeyed projected_bindings binding =
+    bindings_for_projected_join_key
+      db
+      join_vars
+      grouped_projected_bindings
+      unkeyed
+      projected_bindings
+      binding
     |> List.exists (fun projected_binding ->
       Option.is_some (merge_projected_binding db vars binding projected_binding))
 
   and exclude_projected_bindings db vars outer_bindings projected_bindings =
-    let grouped_projected_bindings = grouped_bindings_by_join_key db vars projected_bindings in
-    outer_bindings
-    |> List.filter (fun outer_binding ->
-      not (binding_has_projected_match db vars grouped_projected_bindings projected_bindings outer_binding))
+    let join_vars = bound_join_vars vars outer_bindings in
+    if join_vars = [] then
+      outer_bindings
+      |> List.filter (fun outer_binding ->
+        not
+          (List.exists
+             (fun projected_binding ->
+               Option.is_some (merge_projected_binding db vars outer_binding projected_binding))
+             projected_bindings))
+    else
+      let grouped_projected_bindings, unkeyed =
+        grouped_bindings_by_join_key db join_vars projected_bindings
+      in
+      outer_bindings
+      |> List.filter (fun outer_binding ->
+        not
+          (binding_has_projected_match
+             db
+             vars
+             join_vars
+             grouped_projected_bindings
+             unkeyed
+             projected_bindings
+             outer_binding))
 
   and eval_or_join_branches_for_bindings
       ~active_rules
@@ -4535,31 +4955,47 @@ end) = struct
           | [] -> []
           | _ ->
             let rule_bindings = pairs |> List.map snd |> unique_projected_bindings in
-            let grouped_vars, grouped_pairs = grouped_rule_pairs pairs in
-            let active_rules =
-              if List.exists Query.has_rule_clause rule.rule_body then
-                Lazy.force active_rule_keys @ active_rules
-              else
-                active_rules
+            let batch_has_no_match =
+              match rule_bindings with
+              | first :: (_ :: _ as rest) ->
+                let common_binding =
+                  List.filter
+                    (fun (var, value) ->
+                      List.for_all (fun b -> List.assoc_opt var b = Some value) rest)
+                    first
+                in
+                common_binding <> []
+                && rule_body_has_no_match db sources default_source common_binding rule
+              | _ -> false
             in
-            eval_projected_clauses_for_bindings
-              ~active_rules
-              ~callables
-              ~default_source
-              db
-              sources
-              rules
-              rule_bindings
-              rule.rule_body
-            |> fun rule_results ->
-            rule_results
-            |> List.concat_map (fun rule_binding ->
-              matching_rule_pairs grouped_vars grouped_pairs pairs rule_binding
-              |> List.filter_map (fun (outer_binding, initial_rule_binding) ->
-                if rule_binding_extends db initial_rule_binding rule_binding then
-                  propagate_rule_binding db outer_binding rule_binding rule terms
+            if batch_has_no_match then
+              []
+            else
+              let grouped_vars, grouped_pairs = grouped_rule_pairs pairs in
+              let active_rules =
+                if List.exists Query.has_rule_clause rule.rule_body then
+                  Lazy.force active_rule_keys @ active_rules
                 else
-                  None)))
+                  active_rules
+              in
+              eval_projected_clauses_for_bindings
+                ~active_rules
+                ~callables
+                ~default_source
+                db
+                sources
+                rules
+                rule_bindings
+                rule.rule_body
+              |> fun rule_results ->
+              rule_results
+              |> List.concat_map (fun rule_binding ->
+                matching_rule_pairs grouped_vars grouped_pairs pairs rule_binding
+                |> List.filter_map (fun (outer_binding, initial_rule_binding) ->
+                  if rule_binding_extends db initial_rule_binding rule_binding then
+                    propagate_rule_binding db outer_binding rule_binding rule terms
+                  else
+                    None)))
       in
       Some results
   
