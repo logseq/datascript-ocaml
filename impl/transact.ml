@@ -640,10 +640,8 @@ let try_single_explicit_op context tx_ops db =
       | v :: vs ->
         remaining > 0 && plain_scalar_tx_value v && check_values (remaining - 1) vs rest
     in
-    let supported_attrs attrs =
-      check_attrs 32 attrs && attrs_have_assertions context.resolve_context db attrs
-    in
     match tx_ops with
+    | [ Entity { attrs; _ } ] when not (attrs_have_assertions context.resolve_context db attrs) -> None
     | [ Add (Entity_id raw_eid, attr, value) ]
       when plain_scalar_tx_value value && plain_explicit_attr_ok context db attr ->
       let entity_id = context.resolve_context.validate_entity_id raw_eid in
@@ -658,7 +656,7 @@ let try_single_explicit_op context tx_ops db =
       Some (db_after, tempid_map_order (ensure_current_tx_tempid empty_tempid_map tx), tx_data)
     | [ Entity { db_id = Some (Temp_id tempid); attrs = (_ :: _) as attrs } ]
       when not (is_current_tx_alias tempid) ->
-      if not (supported_attrs attrs) then None
+      if not (check_attrs 32 attrs) then None
       else
         let entity_id = context.resolve_context.allocate_entity_id db.max_eid in
         let max_eid = context.resolve_context.max_eid_with_entity_id db.max_eid entity_id in
@@ -692,7 +690,7 @@ let try_single_explicit_op context tx_ops db =
         in
         Some (db_after, tempids, tx_data)
     | [ Entity { db_id = Some (Entity_id raw_eid); attrs = (_ :: _) as attrs } ] ->
-      if not (supported_attrs attrs) then None
+      if not (check_attrs 32 attrs) then None
       else
         let entity_id = context.resolve_context.validate_entity_id raw_eid in
         let rec collect_facts facts_rev = function
@@ -1529,6 +1527,8 @@ let apply_tx context tx_ops db =
             apply_nested_entity attr state nested
           else
             emit attr (Map (map_entries_of_tx_entity nested)) state
+        | Many_entities [] when attr_expands_collection context.resolve_context db attr ->
+          datoms, max_eid, tempids, tx_data, tuple_sources, direct_tuple_writes
         | Many_entities nested_entities ->
           let state = datoms, max_eid, tempids, tx_data, tuple_sources, direct_tuple_writes in
           if context.resolve_context.is_reverse_ref attr || context.resolve_context.is_ref_attr db attr then

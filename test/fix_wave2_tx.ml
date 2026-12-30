@@ -482,8 +482,12 @@ let test_current_tx_maps () =
           assert_int "alias max-eid" 0 report.db_after.max_eid;
           assert_facts alias [ tx, "one", String "x" ] (datom_facts report.db_after))
         [ [ op ]; [ op; op ]; [ op; Add (CurrentTx, "one", String "x") ]; force_slow [ op ] ];
-      let empty = transact db [ entity [ "many", Many_values [] ] ] in
-      assert_int "empty alias" empty.db_after.max_tx (tempid empty alias);
+      List.iter
+        (fun value ->
+          let empty = transact db [ entity [ "many", value ] ] in
+          assert_int "empty alias" empty.db_after.max_tx (tempid empty alias);
+          if empty.tx_data <> [] then failf "empty alias emitted a fact")
+        [ Many_values []; Many_entities []; One_value (Set []) ];
       let db = db_with [ Add (Entity_id 1, "ident", String "taken") ] db in
       match transact db [ entity [ "ident", One_value (String "taken") ] ] with
       | exception Invalid_argument _ -> ()
@@ -492,6 +496,9 @@ let test_current_tx_maps () =
 
 let test_empty_many_maps () =
   let db = empty_db ~schema () in
+  let scalar = Entity { db_id = Some (Temp_id "scalar"); attrs = [ "one", One_value (Set []) ] } in
+  let report = transact db [ scalar ] in
+  assert_facts "empty set on a scalar attribute" [ 1, "one", Set [] ] (datom_facts report.db_after);
   let ordinary = Entity { db_id = Some (Temp_id "next"); attrs = [ "one", One_value (String "x") ] } in
   List.iter
     (fun id ->
@@ -510,10 +517,13 @@ let test_empty_many_maps () =
         ; force_slow [ empty; ordinary ]
         ])
     [ Some (Temp_id "empty"); Some (Entity_id 77); None ];
-  let attrs = [ "many", Many_values []; "one", One_value (String "x") ] in
-  let mixed = transact db [ Entity { db_id = Some (Temp_id "mixed"); attrs } ] in
-  assert_int "mixed tempid" 1 (tempid mixed "mixed");
-  assert_facts "mixed facts" [ 1, "one", String "x" ] (datom_facts mixed.db_after)
+  List.iter
+    (fun value ->
+      let attrs = [ "many", value; "one", One_value (String "x") ] in
+      let mixed = transact db [ Entity { db_id = Some (Temp_id "mixed"); attrs } ] in
+      assert_int "mixed tempid" 1 (tempid mixed "mixed");
+      assert_facts "mixed facts" [ 1, "one", String "x" ] (datom_facts mixed.db_after))
+    [ Many_values []; Many_entities []; One_value (Set []) ]
 
 let () =
   test_restored_tx_subjects ();
