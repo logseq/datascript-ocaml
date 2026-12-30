@@ -1919,20 +1919,21 @@ module Query = struct
         | _ -> false)
       inputs
 
-  let iter_exact_avet_entities db attr value f =
+  let iter_exact_avet db attr value f =
     let bound = datom ~e:0 ~a:attr ~v:value () in
     let cmp left right =
       let c = Util.compare_attr left.a right.a in
       if c <> 0 then c else compare_value left.v right.v
     in
+    Query_timeout.iter_range ~from_:bound ~to_:bound ~cmp f db.avet_index
+
+  let iter_exact_avet_entities db attr value f =
     (* Equal (attribute, value, entity) facts with distinct transactions are adjacent. *)
     let previous = ref (-1) in
-    Query_timeout.iter_range ~from_:bound ~to_:bound ~cmp
-      (fun d ->
-        if d.e <> !previous then (
-          previous := d.e;
-          f d.e))
-      db.avet_index
+    iter_exact_avet db attr value (fun d ->
+      if d.e <> !previous then (
+        previous := d.e;
+        f d.e))
 
   let simple_same_entity_constant_rows ?inputs db query =
     let ( let* ) = Option.bind in
@@ -2143,8 +2144,8 @@ module Query = struct
               if
                 need_eavt
                 && !driver_count >= 256
-                && db.max_datom_e <= 50_000
                 && n_ver < 200
+                && Query_where.can_use_dense_ids db !driver_eids
               then (
                 let max_e = db.max_datom_e in
                 let allowed = Bytes.make (max_e + 1) '\000' in
@@ -3723,19 +3724,25 @@ module Query = struct
                 (function `Neg _ | `NegMissing _ | `NegValue _ -> true | _ -> false)
                 entries
             in
-            let exclude entity_ids neg_entry attr matches =
+            let exclude entity_ids neg_entry attr target =
               let count = List.length entity_ids in
-              if count >= 256 && db.max_datom_e <= 50_000 then (
-                (* A reference can target an ID beyond the largest subject.
-                   Mark only subjects with an excluded fact. *)
-                let excluded = Bytes.make (db.max_datom_e + 1) '\000' in
-                let b = datom ~e:0 ~a:attr ~v:Nil () in
-                Query_timeout.iter_range ~from_:b ~to_:b ~cmp:a_cmp
-                  (fun d -> if matches d.v then Bytes.set excluded d.e '\001')
-                  db.aevt_index;
-                List.filter
-                  (fun eid -> eid > db.max_datom_e || Bytes.get excluded eid = '\000')
-                  entity_ids)
+              let matches v = match target with None -> true | Some value -> value_equal v value in
+              if count >= 256 && Query_where.can_use_dense_ids db entity_ids then (
+                let max_e = db.max_datom_e in
+                let keep = Bytes.make (max_e + 1) '\000' in
+                List.iter (fun eid -> Bytes.unsafe_set keep eid '\001') entity_ids;
+                let mark d =
+                  let eid = d.e in
+                  if eid >= 0 && eid <= max_e && Bytes.unsafe_get keep eid = '\001' && matches d.v then
+                    Bytes.unsafe_set keep eid '\000'
+                in
+                (match target with
+                 | Some value when query_attr_uses_avet db attr && query_value_uses_avet value ->
+                   iter_exact_avet db attr value mark
+                 | _ ->
+                   let b = datom ~e:0 ~a:attr ~v:Nil () in
+                   Query_timeout.iter_range ~from_:b ~to_:b ~cmp:a_cmp mark db.aevt_index);
+                List.filter (fun eid -> Bytes.unsafe_get keep eid = '\001') entity_ids)
               else if Query_where.prefer_index_probes ~factor:4 count db.eavt_index then
                 List.filter
                   (fun eid ->
@@ -3757,9 +3764,9 @@ module Query = struct
                   | `NegValue (attr, raw_value) when direct_eavt_ok && not (is_reverse_ref attr) ->
                     (match resolve_query_value_for_attr db attr raw_value with
                      | None -> entity_ids
-                     | Some target -> exclude entity_ids neg_entry attr (fun v -> value_equal v target))
+                     | Some target -> exclude entity_ids neg_entry attr (Some target))
                   | `Neg attr when direct_eavt_ok && not (is_reverse_ref attr) ->
-                    exclude entity_ids neg_entry attr (fun _ -> true)
+                    exclude entity_ids neg_entry attr None
                   | _ -> subtract_sorted [] entity_ids (entity_ids_for_pattern neg_entry))
               base
               neg_entries)
@@ -4019,7 +4026,7 @@ module Query = struct
       in
       let k = Array.length sorted_specs in
       let n_entities = List.length entity_ids in
-      if n_entities >= 256 && db.max_datom_e <= 50_000 then (
+      if n_entities >= 256 && Query_where.can_use_dense_ids db entity_ids then (
         let eids = Array.of_list entity_ids in
         let max_e = db.max_datom_e in
         let eid_to_idx = Array.make (max_e + 1) (-1) in

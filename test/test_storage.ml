@@ -849,6 +849,41 @@ let test_selective_join_without_counts () =
     failwith "selective join lost the reference target";
   assert_int_at_most "planning a selective join must not count the entire index" 32 (List.length !reads)
 
+let test_dense_queries_after_restoring_tx_subject () =
+  let storage = memory_storage () in
+  let ids = tx0 + 1 :: List.init 255 (fun i -> i + 1) in
+  let facts =
+    datom ~e:(tx0 + 1) ~a:"hidden" ~v:(Bool true) ()
+    :: List.concat_map (fun e ->
+         [datom ~e ~a:"seed" ~v:(Bool true) (); datom ~e ~a:"n" ~v:(Int64 1L) ()]) ids
+  in
+  ignore (store ~storage (init_db ~schema:["seed", indexed] facts));
+  let db = Option.get (restore storage) in
+  List.iter (fun (expected, query) ->
+    assert_equal_int query expected (List.length (q db (parse_query_string query))))
+    [255, "[:find ?e :where [?e :seed true] (not [?e :hidden _])]"
+    ;256, "[:find ?e ?n :where [?e :seed true] [?e :n ?n]]"
+    ;256, "[:find ?e ?n :where [?e :seed true] [?e :n ?n] [(> ?n 0)]]"]
+
+let test_indexed_negation_reads_only_matching_values () =
+  let storage = memory_storage () in
+  let facts =
+    List.init 4096 (fun i ->
+      let e = i + 1 in
+      let score = datom ~e ~a:"score" ~v:(if e = 2 then Instant 1L else Int64 (Int64.of_int e)) () in
+      if e <= 256 then [score; datom ~e ~a:"chosen" ~v:(Bool true) ()] else [score])
+    |> List.concat
+  in
+  ignore (store ~storage (init_db ~schema:["chosen", indexed; "score", indexed] facts));
+  let measured, reads = restore_counting_storage storage in
+  let db = Option.get (restore measured) in
+  reads := [];
+  let query = parse_query_string "[:find ?e :where [?e :chosen true] (not [?e :score 1])]" in
+  let rows = q db query |> List.sort compare in
+  if rows <> List.init 255 (fun i -> [Result_entity (i + 2)]) then
+    failwith "negation excluded a comparator tie with a different value";
+  assert_int_at_most "indexed negation should skip unrelated scores" 32 (List.length !reads)
+
 let test_query_timeout_during_index_scan () =
   let storage = memory_storage () in
   let facts =
@@ -903,6 +938,8 @@ let test_storage__test_restore_preserves_node_reference_policy () =
     [ Persistent_sorted_set.Weak, "weak"; Persistent_sorted_set.Strong, "strong" ]
 
 let () =
+  test_dense_queries_after_restoring_tx_subject ();
+  test_indexed_negation_reads_only_matching_values ();
   test_query_timeout_during_index_scan ();
   test_selective_join_without_counts ();
   test_storage__test_restore_preserves_node_reference_policy ();

@@ -83,6 +83,22 @@ let test_join_keeps_first_binding () =
     [ [ Result_entity 1 ]; [ Result_entity 3 ] ]
     (q_string db "[:find ?y :where [?x :saved ?e] [?x :prop ?p] [?e ?p _] [?y :saved ?e]]")
 
+let test_join_filters_the_bound_entity () =
+  let db =
+    init_db
+      ~schema:[ "uid", { indexed_attr with unique = Some Identity }
+              ; "friend", { indexed_attr with value_type = Some RefType }
+              ; "val", indexed_attr ]
+      [ datom ~e:1 ~a:"friend" ~v:(Ref 2) ()
+      ; datom ~e:1 ~a:"saved" ~v:(Vector [ Keyword "uid"; String "Ada" ]) ()
+      ; datom ~e:2 ~a:"uid" ~v:(String "Ada") ()
+      ; datom ~e:1 ~a:"val" ~v:(Int64 3L) ()
+      ]
+  in
+  assert_rows "range predicate uses the bound entity, not its lookup vector"
+    [[Result_entity 1; Result_entity 2]]
+    (q_string db "[:find ?e ?x :where [?e :friend ?x] [?e :saved ?x] [?e :val 3] [(> ?x 0)]]")
+
 let rules_of_string s = Parser.parse_rules (Parser.read_edn s)
 
 (* Bug 1: recursive rules should walk the graph in the direction the body says.
@@ -1198,6 +1214,7 @@ let () =
     [ "implicit_tx_projects_distinct_facts", test_implicit_tx_projects_distinct_facts
     ; "implicit_tx_keeps_numeric_constructors", test_implicit_tx_keeps_numeric_constructors
     ; "join_keeps_first_binding", test_join_keeps_first_binding
+    ; "join_filters_the_bound_entity", test_join_filters_the_bound_entity
     ; "recursive_rules_direction", test_recursive_rules_direction
     ; "rule_branches_positional_binding", test_rule_branches_positional_binding
     ; "recursive_rule_swapped_args", test_recursive_rule_swapped_args

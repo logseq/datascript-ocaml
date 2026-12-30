@@ -5,6 +5,12 @@ let prefer_index_probes ~factor probes index =
   | Some size -> probes <= size / factor
   | None -> true (* Counting a restored index would itself require a full scan. *)
 
+(* A stored max_eid excludes transaction IDs. References can also point
+   beyond the largest subject, so check the actual candidates before indexing. *)
+let can_use_dense_ids db ids =
+  let max_e = db.max_datom_e in
+  max_e <= 50_000 && List.for_all (fun eid -> eid >= 0 && eid <= max_e) ids
+
 type bindings = (string * query_result) list
 
 module Make (Context : sig
@@ -1634,8 +1640,8 @@ end) = struct
                 source_db.avet_index;
               let use_aevt_scan =
                 !driver_count >= 256
-                && source_db.max_datom_e <= 50_000
                 && !driver_unique
+                && can_use_dense_ids source_db !driver_eids
               in
               let preds_ok col_idx v =
                 match col_preds.(col_idx) with
@@ -2991,7 +2997,7 @@ end) = struct
       let star_value_vars e_var group =
         List.filter_map
           (function
-            | Pattern (_, _, QVar v) when v <> e_var -> Some v
+            | Pattern (_, _, QVar v) when v <> e_var && not (List.mem v relation.attrs) -> Some v
             | _ -> None)
           group
       in
