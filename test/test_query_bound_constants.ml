@@ -379,6 +379,23 @@ let closure_suffix_waits_for_parent () =
   run ~rule_set db "[:find ?p ?c :in $ % :where (inherits ?p ?c) [?c :keep true] [(< ?p 10)]]"
   |> assert_rows [[Result_entity 1; Result_entity 2]]
 
+let selective_clause_preserves_first_binding () =
+  let schema = ["uid", {indexed with unique = Some Identity}] in
+  let rule_set = rules {|[[(broad ?v) [?e :saved ?v]]
+                           [(wrapper ?y) (broad ?y)]
+                           [(keep ?id) [?id :uid "Ada"]]
+                           [(alias ?n) (keep ?n)]]|} in
+  List.iter (fun value ->
+    let db = init_db ~schema
+      [datom ~e:1 ~a:"saved" ~v:value (); datom ~e:2 ~a:"uid" ~v:(String "Ada") ()] in
+    List.iter (fun query ->
+      run ~rule_set db query |> assert_rows [[Result_value value]])
+      ["[:find ?x :in $ % :where (broad ?x) (keep ?x)]"
+      ;"[:find ?x :in $ % :where (wrapper ?x) (alias ?x)]"
+      ;"[:find ?x :in $ % :where (broad ?x) (or (keep ?x) (alias ?x))]"
+      ;{|[:find ?x :in $ % :where (broad ?x) [?x :uid "Ada"]]|}])
+    [Vector [Keyword "uid"; String "Ada"]; Int64 2L]
+
 let selective_clause_preserves_negation () =
   let db = init_db
     [datom ~e:1 ~a:"name" ~v:(String "A") ();
@@ -563,6 +580,7 @@ let () =
     try test (); Printf.printf "PASS %s\n%!" name
     with exn -> failed := true; Printf.eprintf "FAIL %s: %s\n%!" name (Printexc.to_string exn))
     ["closure waits for parent", closure_suffix_waits_for_parent;
+     "selective clauses preserve first bindings", selective_clause_preserves_first_binding;
      "selective clauses preserve negation", selective_clause_preserves_negation;
      "selective clauses preserve errors", selective_clause_preserves_errors;
      "selective clauses ignore unrelated vectors", selective_clause_ignores_unrelated_vectors;

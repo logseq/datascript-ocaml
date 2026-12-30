@@ -3890,6 +3890,39 @@ end) = struct
                  List.for_all (reorderable (key :: visited)) rule.rule_body) candidates)
       | clause -> Option.is_some (hoistable_clause_io clause)
     in
+    (* A join may resolve a stored value to an entity ID but must still
+       project the first binding. Only move shared, unbound variables
+       across a rule when both sides produce entity IDs in every branch. *)
+    let rec binds_entity visited src var clauses =
+      match List.find_opt (fun clause -> List.mem var (Query.vars_of_clause clause)) clauses with
+      | Some (Or branches) -> List.for_all (binds_entity visited src var) branches
+      | Some (Rule (name, terms)) ->
+        let arity = List.length terms in
+        let key = name, arity in
+        let candidates = Query.matching_rules rules name arity in
+        (match transitive_closure_attr candidates, terms, src with
+         | Some attr, [_; child], Db_source source_db ->
+           child = QVar var || is_ref_attr source_db attr
+         | _ ->
+           not (List.mem key visited)
+           && candidates <> []
+           && List.for_all (fun rule ->
+                List.for_all2 (fun param term ->
+                  term <> QVar var || binds_entity (key :: visited) src param rule.rule_body)
+                  rule.rule_params terms) candidates)
+      | Some clause ->
+        (match pattern_parts db sources src clause with
+         | Some (source, terms) -> List.mem_assoc var (relation_lookup_vars_of_source source terms)
+         | None -> false)
+      | None -> false
+    in
+    let can_move_before seed src earlier later =
+      let earlier_vars = List.concat_map Query.vars_of_clause earlier in
+      List.concat_map Query.vars_of_clause later
+      |> List.for_all (fun var ->
+        List.mem_assoc var seed || not (List.mem var earlier_vars)
+        || (binds_entity [] src var earlier && binds_entity [] default_source var later))
+    in
     let split_bound_suffix seed rest =
       let prefix, suffix = split_suffix_relation_prefix rest in
       let rec walk bound count = function
@@ -3933,6 +3966,7 @@ end) = struct
          || not (suffix_relation_is_selective_for_binding seed suffix_prefix)
          || not (suffix_relation_binds_unbound_invocation seed terms suffix_prefix)
          || not (reorderable [] (Rule (name, terms)))
+         || not (can_move_before seed rule_default_source [Rule (name, terms)] suffix_prefix)
       then
         None
       else
@@ -4129,6 +4163,9 @@ end) = struct
         in
         match find_selective [] rest with
         | None -> None
+        | Some (before_sel, sel_clause, _)
+          when not (can_move_before seed default_source (leading_clause :: before_sel) [sel_clause]) ->
+          None
         | Some (before_sel, sel_clause, after_sel) ->
           let skipped_rules =
             leading_clause :: before_sel
