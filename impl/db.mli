@@ -33,6 +33,7 @@ val unfiltered : core_context -> db -> db
 val filter : core_context -> db -> (db -> datom -> bool) -> db
 
 val value_equal : value -> value -> bool
+val values_compare_equal : (value -> value -> int) -> value -> value -> bool
 val same_fact : datom -> datom -> bool
 
 type index_context =

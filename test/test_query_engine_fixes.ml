@@ -41,6 +41,62 @@ let indexed_attr =
   ; no_history = false; doc = None; value_type = None; tuple_attrs = None
   ; tuple_types = None }
 
+let test_exact_attribute_update () =
+  let db = init_db
+      [datom ~e:1 ~a:"/k" ~v:(Int64 2L) (); datom ~e:1 ~a:"k" ~v:(Int64 3L) ()]
+    |> db_with [Add (Entity_id 1, "k", Int64 4L)] in
+  let facts = datoms db Eavt () |> Seq.map (fun d -> d.a, d.v) |> List.of_seq in
+  if facts <> ["/k", Int64 2L; "k", Int64 4L] then failf "update changed a different attribute"
+
+let test_retract_while_unindexed () =
+  let index enabled =
+    Entity { db_id = Some (Entity_id 520)
+           ; attrs = ["db/ident", One_value (Keyword "k"); "db/index", One_value (Bool enabled)] }
+  in
+  let db = empty_db () |> db_with [index true; Add (Entity_id 1, "k", Int64 2L)]
+    |> db_with [index false] |> db_with [Retract (Entity_id 1, "k", Some (Int64 2L))]
+    |> db_with [index true] in
+  if not (List.assoc "k" (schema db)).indexed
+     || not (Seq.is_empty (datoms db Eavt ~e:1 ()))
+     || not (Seq.is_empty (datoms db Avet ~a:"k" ())) then
+    failf "re-enabling the index restored a retracted fact"
+
+let test_sparse_star () =
+  let d e a v = datom ~e ~a ~v:(Int64 v) () in
+  let db = init_db [d 1 "k" 1L; d 1 "n" 2L; d 1 "m" 3L; d 2 "p" 2L; d 1_000_000 "meta" 0L] in
+  let query = parse_query_string "[:find ?e ?o ?m :where [?e :m ?m] [?e :k 1] [?e :n ?n] [?o :p ?n]]" in
+  let before = Gc.allocated_bytes () in
+  assert_rows "sparse join" [[Result_entity 1; Result_entity 2; Result_value (Int64 3L)]] (q db query);
+  if Gc.allocated_bytes () -. before > 1_000_000. then failf "join allocated a dense entity table"
+
+let test_star_stored_values () =
+  let d a n = datom ~e:1 ~a ~v:(Int64 n) () in
+  let db = init_db ~schema:["k", indexed_attr] [d "k" 1L; d "n" 2L; d "n" 3L] in
+  let row n = [Result_entity 1; Result_value (Int64 n)] in
+  assert_rows "star lost a stored value" [row 2L; row 3L]
+    (q_string ~inputs:[] db "[:find ?e ?n :where [?e :k 1] [?e :n ?n]]");
+  assert_rows "star filtered before expanding values" [row 3L]
+    (q_string ~inputs:[] db "[:find ?e ?n :where [?e :k 1] [?e :n ?n] [(> ?n 2)]]")
+
+let test_repeated_tx_predicate () =
+  let d = datom ~e:1 ~a:"k" ~v:(Int64 2L) () in
+  let db = init_db ~schema:["k", indexed_attr] [d; datom ~e:1 ~a:"n" ~v:(Int64 1L) ()] in
+  assert_rows "adjacent predicate uses the existing range path" []
+    (q_string db "[:find ?e ?x :where [?e :k ?x ?x] [(> ?x 100)]]");
+  assert_rows "predicate must use projected tx binding" [[Result_entity 1; Result_entity d.tx]]
+    (q_string db "[:find ?e ?x :where [?e :k ?x ?x] [?e :n ?z] [(> ?x 100)]]")
+
+let test_repeated_rule_precheck () =
+  let d e a = datom ~e ~a ~v:(Int64 9L) () in
+  let db = init_db [d 1 "n"; d 2 "n"; d 4 "p"] in
+  let rules = Parser.parse_rules (Parser.read_edn "[[(r ?e ?x) [?x :p ?x] [?e :n ?x]]]") in
+  assert_rows "batch precheck rejected valid rule rows" [[Result_entity 1]; [Result_entity 2]]
+    (q_string ~inputs:[Arg_rules rules] db "[:find ?e :in $ % :where [?e :n ?x] (r ?e ?x)]")
+
+let test_exact_keyword () =
+  let db = init_db ~schema:["k", indexed_attr] [datom ~e:1 ~a:"k" ~v:(Keyword "/foo") ()] in
+  assert_rows "keyword spelling must match" [] (q_string db "[:find ?e :where [?e :k :foo]]")
+
 let test_implicit_tx_keeps_numeric_constructors () =
   let n = datom ~e:1 ~a:"n" ~v:(Int64 7L) () in
   let facts = [ n; { n with tx = n.tx + 1; v = Float 7. }; { n with tx = n.tx + 2 } ] in
@@ -1312,6 +1368,13 @@ let () =
     [ "implicit_tx_projects_distinct_facts", test_implicit_tx_projects_distinct_facts
     ; "implicit_tx_keeps_numeric_constructors", test_implicit_tx_keeps_numeric_constructors
     ; "join_keeps_first_binding", test_join_keeps_first_binding
+    ; "exact_attribute_update", test_exact_attribute_update
+    ; "retract_while_unindexed", test_retract_while_unindexed
+    ; "sparse_star", test_sparse_star
+    ; "star_stored_values", test_star_stored_values
+    ; "repeated_tx_predicate", test_repeated_tx_predicate
+    ; "repeated_rule_precheck", test_repeated_rule_precheck
+    ; "exact_keyword", test_exact_keyword
     ; "indexed_negation_order", test_indexed_negation_order
     ; "reordered_numeric_binding", test_reordered_numeric_binding
     ; "repeated_lookup_positions", test_repeated_lookup_positions

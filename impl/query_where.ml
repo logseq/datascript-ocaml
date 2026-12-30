@@ -1357,7 +1357,9 @@ end) = struct
       Some { attrs; rows; lookup_vars; unique_rows }
     | _ -> None
 
-  let relation_of_same_entity_patterns db source clauses =
+  exception Multiple_star_values
+
+  let build_same_entity_relation db source clauses =
     let validate_not_order clauses =
       let rec loop bound_vars = function
         | [] -> ()
@@ -1560,7 +1562,9 @@ end) = struct
                 let b = { e = entity_id; a = attr; v = Nil; tx = 0; added = true } in
                 Query_timeout.iter_range ~from_:b ~to_:b ~cmp:ea_cmp
                   (fun d ->
-                    if !found = None then found := Some d)
+                    if d.a = attr then (
+                      if Option.is_some !found then raise Multiple_star_values;
+                      found := Some d))
                   source_db.eavt_index;
                 !found
               in
@@ -1605,15 +1609,20 @@ end) = struct
               let a_cmp left_d right_d = Util.compare_attr left_d.a right_d.a in
               let driver_eids = ref [] in
               let driver_count = ref 0 in
-              Query_timeout.iter_range ~from_:driver_bound ~to_:driver_bound ~cmp:driver_cmp
+              let iter_driver f =
+                Query_timeout.iter_range ~from_:driver_bound ~to_:driver_bound ~cmp:driver_cmp
+                  (fun d ->
+                    if d.a = driver_attr && Db.values_compare_equal cmp_val d.v driver_val then f d)
+                  source_db.avet_index
+              in
+              iter_driver
                 (fun d ->
                   let eid = d.e in
                   if eid = !prev_e then driver_unique := false
                   else (
                     prev_e := eid;
                     incr driver_count;
-                    driver_eids := eid :: !driver_eids))
-                source_db.avet_index;
+                    driver_eids := eid :: !driver_eids));
               let use_aevt_scan =
                 !driver_count >= 256
                 && !driver_unique
@@ -1665,8 +1674,9 @@ end) = struct
                       let eid = d.e in
                       if eid >= 0 && eid <= max_e
                          && Bytes.unsafe_get allowed eid = '\001'
-                         && eid <> !last_e
+                         && d.a = v_attr
                       then (
+                        if eid = !last_e then raise Multiple_star_values;
                         last_e := eid;
                         if preds_ok val_col d.v then (
                           let v_res = Query.result_of_ref (Query.result_of_datom_v d) in
@@ -1683,17 +1693,20 @@ end) = struct
                       | `Entity -> None
                       | `Attr v_attr ->
                         let tbl = Array.make (max_e + 1) None in
+                        let last_e = ref (-1) in
                         let b = { e = 0; a = v_attr; v = Nil; tx = 0; added = true } in
                         Query_timeout.iter_range ~from_:b ~to_:b ~cmp:a_cmp
                           (fun d ->
                             let eid = d.e in
                             if eid >= 0 && eid <= max_e
                                && Bytes.unsafe_get allowed eid = '\001'
-                               && Array.unsafe_get tbl eid = None
-                            then
+                               && d.a = v_attr
+                            then (
+                              if eid = !last_e then raise Multiple_star_values;
+                              last_e := eid;
                               if preds_ok j d.v then
                                 Array.unsafe_set tbl eid
-                                  (Some (Query.result_of_ref (Query.result_of_datom_v d))))
+                                  (Some (Query.result_of_ref (Query.result_of_datom_v d)))))
                           source_db.aevt_index;
                         Some tbl)
                   in
@@ -1714,7 +1727,7 @@ end) = struct
                         if !ok then rows_rev := Array.copy col_vals :: !rows_rev))
                     (List.rev !driver_eids))
               else
-                Query_timeout.iter_range ~from_:driver_bound ~to_:driver_bound ~cmp:driver_cmp
+                iter_driver
                   (fun d ->
                     let eid = d.e in
                     let excluded = ref false in
@@ -1740,8 +1753,7 @@ end) = struct
                                 ok := false));
                         incr j
                       done;
-                      if !ok then rows_rev := Array.copy col_vals :: !rows_rev))
-                  source_db.avet_index;
+                      if !ok then rows_rev := Array.copy col_vals :: !rows_rev));
               let rel =
                 { attrs
                 ; rows = List.rev !rows_rev
@@ -1763,6 +1775,7 @@ end) = struct
           in
           (match direct_star_result with
           | Some rel -> Some rel
+          | None when source_db.max_datom_e > 50_000 -> None
           | None ->
           if List.exists (fun (_, _, datoms) -> Lazy.force datoms = []) constant_datoms then
             Some { attrs; rows = []; lookup_vars; unique_rows = true }
@@ -2191,6 +2204,11 @@ end) = struct
                relation
                relation_comparisons))
     | _ -> None
+
+  (* init_db and schema changes can leave multiple stored values even
+     for a cardinality-one attribute. Let the ordinary join expand them. *)
+  let relation_of_same_entity_patterns db source clauses =
+    try build_same_entity_relation db source clauses with Multiple_star_values -> None
 
   let relation_bindings relation =
     List.map (row_binding relation.attrs) relation.rows
@@ -2831,6 +2849,9 @@ end) = struct
     in
     let compatible clause =
       match pattern_parts db sources default_source clause with
+      (* A repeated variable may be projected from a different position
+         than the one used for range pushdown. Preserve clause adjacency. *)
+      | Some (_, terms) when not (pattern_vars_unique terms) -> false
       | Some (src, (_ :: attr :: _ as terms)) ->
         let lookups = relation_lookup_vars_of_source src terms in
         List.for_all
@@ -4545,6 +4566,11 @@ end) = struct
     | _ -> false
 
   and bound_rule_clause_has_no_match db sources default_source binding = function
+    (* Substituting a shared value into every occurrence can constrain
+       a column that does not supply the projected binding. *)
+    | clause when (match pattern_parts db sources default_source clause with
+                   | Some (_, terms) -> not (pattern_vars_unique terms)
+                   | None -> false) -> false
     | Pattern (e_term, a_term, v_term) ->
       db_pattern_has_no_match
         db

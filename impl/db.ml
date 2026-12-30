@@ -446,7 +446,11 @@ let find_active_datom_by_fact_in db eavt_index datom =
       Option.value (Hashtbl.find_opt db.duplicate_eavt_by_entity datom.e) ~default:[]
       |> List.filter (fun active -> active.a = datom.a && value_equal active.v datom.v)
   in
-  match PSet.slice ~from_:bound ~to_:bound ~cmp eavt_index @ duplicate_matches with
+  let primary =
+    PSet.slice ~from_:bound ~to_:bound ~cmp eavt_index
+    |> List.filter (fun d -> d.a = datom.a)
+  in
+  match primary @ duplicate_matches with
   | [] -> None
   | first :: rest ->
     Some
@@ -518,11 +522,8 @@ let refresh_indexes_with_tx_data db tx_data =
             match find_active_datom_by_fact_in db eavt datom with
             | None -> eavt, aevt, avet, max_e, removed
             | Some active ->
-              let avet =
-                if Schema.schema_attr_is_avet_accessible db.schema active.a then
-                  PSet.remove active avet
-                else avet
-              in
+              (* The fact may have been indexed under a previous schema. *)
+              let avet = PSet.remove active avet in
               PSet.remove active eavt, PSet.remove active aevt, avet, max_e, active :: removed)
         (db.eavt_index, db.aevt_index, db.avet_index, db.max_datom_e, [])
         tx_data
@@ -773,7 +774,7 @@ let matches maybe expected =
   | None -> true
   | Some actual -> actual = expected
 
-let values_compare_equal context actual expected =
+let values_compare_equal compare_value actual expected =
   match actual, expected with
   | Nil, Nil -> true
   | Int64 actual, Int64 expected ->
@@ -793,12 +794,12 @@ let values_compare_equal context actual expected =
   | Bool actual, Bool expected -> actual = expected
   | Instant actual, Instant expected -> actual = expected
   | TxRef, TxRef -> true
-  | _ -> context.compare_value actual expected = 0
+  | _ -> compare_value actual expected = 0
 
 let matches_value context maybe expected =
   match maybe with
   | None -> true
-  | Some actual -> values_compare_equal context actual expected
+  | Some actual -> values_compare_equal context.compare_value actual expected
 
 type bound_fields =
   { bound_e : bool
@@ -1030,7 +1031,10 @@ let entity_attr_datoms db entity_id attr =
     else
       Util.compare_datom Eavt left right
   in
-  let primary = PSet.slice ~from_:bound ~to_:bound ~cmp db.eavt_index in
+  let primary =
+    PSet.slice ~from_:bound ~to_:bound ~cmp db.eavt_index
+    |> List.filter (fun d -> d.a = attr)
+  in
   let merged =
     if db.duplicate_datoms = [] then primary
     else

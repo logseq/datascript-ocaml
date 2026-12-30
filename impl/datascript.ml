@@ -1925,7 +1925,9 @@ module Query = struct
       let c = Util.compare_attr left.a right.a in
       if c <> 0 then c else compare_value left.v right.v
     in
-    Query_timeout.iter_range ~from_:bound ~to_:bound ~cmp f db.avet_index
+    Query_timeout.iter_range ~from_:bound ~to_:bound ~cmp
+      (fun d -> if d.a = attr && Db_impl.values_compare_equal compare_value d.v value then f d)
+      db.avet_index
 
   let iter_exact_avet_entities db attr value f =
     (* Equal (attribute, value, entity) facts with distinct transactions are adjacent. *)
@@ -3730,7 +3732,7 @@ module Query = struct
                 match target with
                 | None -> (fun _ -> true)
                 | Some value when query_attr_uses_avet db attr ->
-                  (fun v -> compare_value v value = 0)
+                  (fun v -> Db_impl.values_compare_equal compare_value v value)
                 | Some value -> (fun v -> value_equal v value)
               in
               if count >= 256 && Query_where.can_use_dense_ids db entity_ids then (
@@ -3739,7 +3741,7 @@ module Query = struct
                 List.iter (fun eid -> Bytes.unsafe_set keep eid '\001') entity_ids;
                 let mark d =
                   let eid = d.e in
-                  if eid >= 0 && eid <= max_e && Bytes.unsafe_get keep eid = '\001' && matches d.v then
+                  if eid >= 0 && eid <= max_e && Bytes.unsafe_get keep eid = '\001' && d.a = attr && matches d.v then
                     Bytes.unsafe_set keep eid '\000'
                 in
                 (match target with
@@ -3755,7 +3757,7 @@ module Query = struct
                     let matched = ref false in
                     let b = datom ~e:eid ~a:attr ~v:Nil () in
                     Query_timeout.iter_range ~from_:b ~to_:b ~cmp:ea_cmp
-                      (fun d -> if not !matched && matches d.v then matched := true)
+                      (fun d -> if not !matched && d.a = attr && matches d.v then matched := true)
                       db.eavt_index;
                     not !matched)
                   entity_ids
