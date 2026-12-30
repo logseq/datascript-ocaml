@@ -156,9 +156,7 @@ let split_keyword keyword =
    key: replace the last '/' by '\x00' (or prepend '\x00' when the attr
    has no '/').  '\x00' sorts below every byte in an attr and below '/',
    so a shorter ns that is a prefix of the other always loses to it, and
-   a missing ns sorts first — exactly the pairwise order.  Keys are
-   memoized by attr content since index comparators see the same small
-   set of attrs over and over. *)
+   a missing ns sorts first — exactly the pairwise order. *)
 let rec last_slash_from s i =
   if i < 0 || String.unsafe_get s i = '/' then i
   else last_slash_from s (i - 1)

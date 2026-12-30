@@ -370,6 +370,56 @@ let attribute_bindings_remain_keyword_values () =
     "[:find ?scope :in $ % [[?scope ?prop]] :where (identified ?scope ?prop)]"
   |> assert_rows []
 
+let closure_suffix_waits_for_parent () =
+  let db = init_db ~schema:["extends", {indexed with value_type = Some RefType}]
+    [datom ~e:2 ~a:"extends" ~v:(Ref 1) ();
+     datom ~e:2 ~a:"keep" ~v:(Bool true) ()] in
+  let rule_set = rules "[[(inherits ?p ?c) [?c :extends ?p]]
+    [(inherits ?p ?c) [?t :extends ?p] (inherits ?t ?c)]]" in
+  run ~rule_set db "[:find ?p ?c :in $ % :where (inherits ?p ?c) [?c :keep true] [(< ?p 10)]]"
+  |> assert_rows [[Result_entity 1; Result_entity 2]]
+
+let selective_clause_preserves_negation () =
+  let db = init_db
+    [datom ~e:1 ~a:"name" ~v:(String "A") ();
+     datom ~e:1 ~a:"ban" ~v:(String "red") ();
+     datom ~e:1 ~a:"color" ~v:(String "blue") ();
+     datom ~e:100 ~a:"chosen" ~v:(String "blue") ()] in
+  let rule_set = rules "[[(broad ?e ?v) [?e :name ?s] (not [?e :ban ?v]) [?e :color ?v]]
+    [(wrapper ?e ?v) (broad ?e ?v)] [(keep ?v) [100 :chosen ?v]]]" in
+  List.iter (fun query -> run ~rule_set db query |> assert_rows [])
+    ["[:find ?e ?v :in $ % :where (broad ?e ?v) (keep ?v)]";
+     "[:find ?e ?v :in $ % :where (wrapper ?e ?v) [100 :chosen ?v]]"]
+
+let selective_clause_preserves_errors () =
+  let db = init_db
+    [datom ~e:1 ~a:"n" ~v:(Int64 0L) ();
+     datom ~e:2 ~a:"n" ~v:(Int64 1L) ();
+     datom ~e:2 ~a:"keep" ~v:(Bool true) ()] in
+  List.iter (fun (expr, expected) ->
+    let rule_set = rules ("[[(broad ?e ?r) [?e :n ?n] [(" ^ expr ^ ") ?r]]
+      [(wrapper ?e ?r) (broad ?e ?r)] [(keep ?e) [?e :keep true]]
+      [(none ?e) [?e :keep false]]]") in
+    List.iter (fun query ->
+      match run ~rule_set db query with
+      | exception exn when exn = expected -> ()
+      | _ -> failf "%s skipped %s" query expr)
+      ["[:find ?e ?r :in $ % :where (broad ?e ?r) (keep ?e)]";
+       "[:find ?e ?r :in $ % :where (wrapper ?e ?r) [?e :keep true]]";
+       "[:find ?e ?r :in $ % :where (wrapper ?e ?r) (none ?e)]"])
+    ["rand-int ?n", Invalid_argument "rand-int bound must be positive";
+     "quot 1 ?n", Division_by_zero]
+
+let selective_clause_ignores_unrelated_vectors () =
+  let db = init_db
+    [datom ~e:1 ~a:"n" ~v:(Int64 1L) ();
+     datom ~e:1 ~a:"keep" ~v:(Bool true) ();
+     datom ~e:2 ~a:"unrelated" ~v:(Vector [Keyword "a"; Keyword "b"; Keyword "c"]) ()] in
+  let rule_set = rules "[[(broad ?e) (all ?e)] [(all ?e) [?e :n ?v]] [(keep ?e) [?e :keep true]]]" in
+  List.iter (fun query -> run ~rule_set db query |> assert_rows [[Result_entity 1]])
+    ["[:find ?e :in $ % :where (broad ?e) (keep ?e)]";
+     "[:find ?e :in $ % :where (broad ?e) [?e :keep true]]"]
+
 let selective_rule_and_or_reorder_before_broad_rule () =
   let ref_many = { indexed with cardinality = Many; value_type = Some RefType } in
   let ref_one = { indexed with cardinality = One; value_type = Some RefType } in
@@ -512,7 +562,11 @@ let () =
   List.iter (fun (name, test) ->
     try test (); Printf.printf "PASS %s\n%!" name
     with exn -> failed := true; Printf.eprintf "FAIL %s: %s\n%!" name (Printexc.to_string exn))
-    ["selective rule/or reorders before broad rule", selective_rule_and_or_reorder_before_broad_rule;
+    ["closure waits for parent", closure_suffix_waits_for_parent;
+     "selective clauses preserve negation", selective_clause_preserves_negation;
+     "selective clauses preserve errors", selective_clause_preserves_errors;
+     "selective clauses ignore unrelated vectors", selective_clause_ignores_unrelated_vectors;
+     "selective rule/or reorders before broad rule", selective_rule_and_or_reorder_before_broad_rule;
      "dynamic attribute bound entity probes EAVT", dynamic_attribute_bound_entity_probes_eavt;
      "attribute bindings remain keyword values", attribute_bindings_remain_keyword_values;
      "bound value prefixes keep bulk context", bound_value_prefix_keeps_bulk_context;

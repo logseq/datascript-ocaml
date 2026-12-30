@@ -36,14 +36,52 @@ let test_implicit_tx_projects_distinct_facts () =
   check "[:find ?e ?n :with ?t :where [?e :n ?n ?t]]"
     [[one; value]; [one; value]; [two; value]]
 
+let indexed_attr =
+  { cardinality = One; unique = None; indexed = true; is_component = false
+  ; no_history = false; doc = None; value_type = None; tuple_attrs = None
+  ; tuple_types = None }
+
 let test_implicit_tx_keeps_numeric_constructors () =
   let n = datom ~e:1 ~a:"n" ~v:(Int64 7L) () in
-  let db = init_db [n; { n with tx = n.tx + 1; v = Float 7. }; { n with tx = n.tx + 2 }] in
+  let facts = [ n; { n with tx = n.tx + 1; v = Float 7. }; { n with tx = n.tx + 2 } ] in
+  let db = init_db facts in
   let entity = Result_entity 1 in
   let expected = [[entity; Result_value (Int64 7L)]; [entity; Result_value (Float 7.)]] in
   let query = "[:find ?e ?n :where [?e :n ?n]]" in
   assert_rows "hidden tx keeps both numeric constructors" expected (q_string db query);
-  assert_rows "parsed query keeps both numeric constructors" expected (q db (parse_query_string query))
+  assert_rows "parsed query keeps both numeric constructors" expected (q db (parse_query_string query));
+  let db = init_db ~schema:[ "n", indexed_attr ] facts in
+  assert_rows "indexed lower bound keeps both numeric constructors" expected
+    (q_string db "[:find ?e ?n :where [?e :n ?n] [(> ?n 0)]]");
+  assert_rows "indexed upper bound keeps both numeric constructors" expected
+    (q_string db "[:find ?e ?n :where [?e :n ?n] [(<= ?n 7)]]")
+
+let test_join_keeps_first_binding () =
+  let lookup = Vector [ Keyword "uid"; String "Ada" ] in
+  let db =
+    init_db ~schema:[ "uid", { indexed_attr with unique = Some Identity } ]
+      [ datom ~e:1 ~a:"saved" ~v:lookup ()
+      ; datom ~e:1 ~a:"prop" ~v:(Keyword "name") ()
+      ; datom ~e:2 ~a:"uid" ~v:(String "Ada") ()
+      ; datom ~e:2 ~a:"name" ~v:(String "Ada Lovelace") ()
+      ; datom ~e:3 ~a:"saved" ~v:(Int64 2L) ()
+      ]
+  in
+  let numeric = [ Result_entity 3; Result_value (Int64 2L) ] in
+  assert_rows "project the raw value that first bound the entity"
+    [ [ Result_entity 1; Result_value lookup ]; numeric ]
+    (q_string db {|[:find ?e ?x :where [?e :saved ?x] [?x :uid "Ada"]]|});
+  assert_rows "filter the original value before projection" [ numeric ]
+    (q_string db {|[:find ?e ?x :where [?e :saved ?x] [?x :uid "Ada"] [(= ?x 2)]]|});
+  assert_rows "entity-first join keeps entity ids"
+    [ [ Result_entity 1; Result_entity 2 ]; [ Result_entity 3; Result_entity 2 ] ]
+    (q_string db {|[:find ?e ?x :where [?x :uid "Ada"] [?e :saved ?x]]|});
+  assert_rows "dynamic attribute resolves a stored lookup ref"
+    [ [ Result_value (String "Ada Lovelace") ] ]
+    (q_string db "[:find ?v :where [?x :saved ?e] [?x :prop ?p] [?e ?p ?v]]");
+  assert_rows "dynamic wildcard retains lookup context for later joins"
+    [ [ Result_entity 1 ]; [ Result_entity 3 ] ]
+    (q_string db "[:find ?y :where [?x :saved ?e] [?x :prop ?p] [?e ?p _] [?y :saved ?e]]")
 
 let rules_of_string s = Parser.parse_rules (Parser.read_edn s)
 
@@ -1159,6 +1197,7 @@ let () =
       Printf.printf "%s ok\n" name)
     [ "implicit_tx_projects_distinct_facts", test_implicit_tx_projects_distinct_facts
     ; "implicit_tx_keeps_numeric_constructors", test_implicit_tx_keeps_numeric_constructors
+    ; "join_keeps_first_binding", test_join_keeps_first_binding
     ; "recursive_rules_direction", test_recursive_rules_direction
     ; "rule_branches_positional_binding", test_rule_branches_positional_binding
     ; "recursive_rule_swapped_args", test_recursive_rule_swapped_args

@@ -353,7 +353,93 @@ let test_numeric_equality_crosses_type_tags () =
   if Util.value_equal (Float 2.5) (Int64 2L) then
     failf "Float 2.5 must not equal Int64 2"
 
+let test_index_ties_keep_first_value () =
+  let schema = [ "z", { many with indexed = true }; "a", many ] in
+  let db = empty_db ~schema () in
+  let check first second padding =
+    let ops = Add (Entity_id 1, "z", first) :: Add (Entity_id 1, "z", second) :: padding in
+    let updated = db_with ops db in
+    let storage = memory_storage () in
+    ignore (store ~storage updated);
+    List.iter
+      (fun (stage, db) ->
+        List.iter
+          (fun (name, index) ->
+            match List.of_seq (datoms db index ~a:"z" ~e:1 ()) with
+            | [ d ] when d.v = first -> ()
+            | _ -> failf "%s %s lost first value in batch of %d" stage name (List.length ops))
+          [ "EAVT", Eavt; "AEVT", Aevt; "AVET", Avet ])
+      [ "updated", updated; "restored", Option.get (restore storage) ]
+  in
+  List.iter
+    (fun (first, second) ->
+      let tied v = datom ~e:1 ~a:"z" ~v () in
+      let initial = init_db ~schema [ tied first; tied second; datom ~e:2 ~a:"a" ~v:(String "t") () ] in
+      List.iter
+        (fun index ->
+          let values = datoms initial index ~a:"z" () |> Seq.map (fun d -> d.v) |> List.of_seq in
+          if values <> [ first; second ] then failf "init_db lost a tied value")
+        [ Eavt; Aevt; Avet ];
+      check first second [ Add (Entity_id 2, "a", String "t") ];
+      List.iter
+        (fun n ->
+          check first second
+            (List.init n (fun i -> Add (Entity_id (n + 1 - i), "z", Int64 0L)));
+          check first second
+            (List.init n (fun i -> Add (Entity_id 1, "a", Int64 (Int64.of_int i)))))
+        [ 40; 256 ])
+    [ Instant 1L, Int64 1L; Int64 1L, Instant 1L ]
+
+let test_tied_attr_buckets () =
+  let indexed = { many with indexed = true } in
+  let db = empty_db ~schema:[ "a", indexed; "/a", indexed ] () in
+  let ops =
+    List.init 130 (fun i ->
+      let e = Entity_id (i + 1) in
+      let first, second = if i mod 2 = 0 then "a", "/a" else "/a", "a" in
+      [ Add (e, first, Int64 1L); Add (e, second, Int64 1L) ])
+    |> List.concat
+  in
+  let db = db_with ops db in
+  List.iter
+    (fun index ->
+      let attrs = datoms db index () |> Seq.map (fun d -> d.a) |> List.of_seq in
+      if attrs <> List.init 130 (fun i -> if i mod 2 = 0 then "a" else "/a") then
+        failf "equal attribute keys changed batch order")
+    [ Eavt; Aevt; Avet ]
+
+let test_ref_validation_on_untyped_attrs () =
+  let db = empty_db ~schema () in
+  let entity id value = Entity { db_id = Some id; attrs = [ "many", Many_values [ value ] ] } in
+  List.iter
+    (fun (label, ops) ->
+      (match transact db (ops (Ref (-1))) with
+       | exception Invalid_argument _ -> ()
+       | _ -> failf "%s accepted an invalid ref" label);
+      let report = transact db (ops (Ref 2)) in
+      if not (List.exists (fun d -> d.v = Ref 2) report.tx_data) then
+        failf "%s dropped a valid ref" label)
+    [ "add", (fun value -> [ Add (Entity_id 1, "one", value) ])
+    ; "explicit", (fun value -> [ entity (Entity_id 1) value ])
+    ; "tempid", (fun value -> [ entity (Temp_id "first") value ])
+    ; "bulk", (fun value -> [ entity (Temp_id "first") value; entity (Temp_id "second") (Int64 3L) ])
+    ]
+
+let test_large_many_values () =
+  let db = empty_db ~schema:[ "tags", { many with indexed = true } ] () in
+  let values = List.init 8000 (fun i -> Int64 (Int64.of_int i)) in
+  let ops = [ Entity { db_id = Some (Entity_id 1); attrs = [ "tags", Many_values values ] } ] in
+  let report = transact db ops in
+  if List.map (fun d -> d.v) report.tx_data <> values then failf "many values changed order";
+  List.iter
+    (fun index -> assert_int "indexed tags" 8000 (Seq.length (datoms report.db_after index ())))
+    [ Eavt; Aevt; Avet ]
+
 let () =
+  test_tied_attr_buckets ();
+  test_large_many_values ();
+  test_index_ties_keep_first_value ();
+  test_ref_validation_on_untyped_attrs ();
   test_t7_explicit_id_is_not_preallocated ();
   test_t8_noop_retractions_do_not_advance_max_eid ();
   test_materialized_explicit_ids_advance_in_mention_order ();

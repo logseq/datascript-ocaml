@@ -68,7 +68,7 @@ let empty_index index =
 let build_index index datoms =
   let cmp = Util.compare_datom index in
   let items = Array.of_list datoms in
-  Array.sort cmp items;
+  Array.stable_sort cmp items;
   PSet.of_sorted_array_by ~cmp items
 
 let duplicate_datoms datoms =
@@ -160,9 +160,11 @@ let array_is_sorted cmp arr =
   in
   loop 1
 
+(* The set keeps the first datom on a comparator tie. Stable batch sorts
+   keep that representative consistent across all three indexes. *)
 let sort_array_if_needed cmp arr =
   if Array.length arr > 1 && not (array_is_sorted cmp arr) then
-    Array.sort cmp arr
+    Array.stable_sort cmp arr
 
 (* Index mutations must not carry memoized scan results into the new db
    value: entries captured before the mutation would be stale. The tables
@@ -241,7 +243,7 @@ let sort_eavt_array arr =
           if run_len <= 32 then insertion_sort_range compare_eavt_same_e arr !i !j
           else (
             let sub = Array.sub arr !i run_len in
-            Array.sort compare_eavt_same_e sub;
+            Array.stable_sort compare_eavt_same_e sub;
             Array.blit sub 0 arr !i run_len));
         i := !j
       done)
@@ -272,7 +274,7 @@ let add_datom_batch_to_indexes db datoms =
     let all_arr = Array.of_list datoms in
     let n = Array.length all_arr in
     let max_datom_e = ref db.max_datom_e in
-    if n < 256 then (
+    let sort_directly () =
       let avet_count = ref 0 in
       for i = 0 to n - 1 do
         let d = Array.unsafe_get all_arr i in
@@ -314,7 +316,9 @@ let add_datom_batch_to_indexes db datoms =
       ; avet_by_attr = Hashtbl.create 0
       ; eavt_entity_memo = Hashtbl.create 0
       ; avet_scan_memo = Hashtbl.create 0
-      })
+      }
+    in
+    if n < 256 then sort_directly ()
     else (
       (* Bucket by attribute name so AEVT/AVET sorting compares each distinct
          attribute name only once and never re-compares attributes inside
@@ -338,6 +342,14 @@ let add_datom_batch_to_indexes db datoms =
       let sorted_attrs = Array.of_list !attrs_rev in
       Array.sort Util.compare_attr sorted_attrs;
       let n_attrs = Array.length sorted_attrs in
+      (* Distinct strings such as "a" and "/a" can compare equal. Their
+         datoms must interleave by entity and value, even on a bucket sort. *)
+      let rec tied_attrs i =
+        i < n_attrs
+        && (Util.compare_attr sorted_attrs.(i - 1) sorted_attrs.(i) = 0 || tied_attrs (i + 1))
+      in
+      if tied_attrs 1 then sort_directly ()
+      else
       let aevt_starts = Array.make n_attrs 0 in
       let aevt_lens = Array.make n_attrs 0 in
       let aevt_cursors = Array.make n_attrs 0 in
@@ -375,7 +387,7 @@ let add_datom_batch_to_indexes db datoms =
         let len = Array.unsafe_get aevt_lens idx in
         if not (array_range_is_sorted compare_aevt_same_a aevt_arr start len) then (
           let sub = Array.sub aevt_arr start len in
-          Array.sort compare_aevt_same_a sub;
+          Array.stable_sort compare_aevt_same_a sub;
           Array.blit sub 0 aevt_arr start len)
       done;
       let avet_index =

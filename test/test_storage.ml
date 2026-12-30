@@ -830,6 +830,53 @@ let test_storage__test_empty_and_missing_count_metadata () =
    | exception Invalid_argument _ -> ()
    | _ -> failwith "negative current snapshot count must be rejected")
 
+let test_selective_join_without_counts () =
+  let storage = memory_storage () in
+  let facts =
+    datom ~e:1 ~a:"friend" ~v:(Ref 2) ()
+    :: datom ~e:2 ~a:"rare" ~v:(String "yes") ()
+    :: List.init 4096 (fun i -> datom ~e:(100 + i) ~a:"other" ~v:(Int64 7L) ())
+  in
+  let schema = ["friend", { indexed with value_type = Some RefType }] in
+  ignore (store ~storage (init_db ~schema facts));
+  map_storage_root storage (fun root ->
+    { root with storage_eavt_metadata = None; storage_aevt_metadata = None; storage_avet_metadata = None });
+  let measured, reads = restore_counting_storage storage in
+  let db = Option.get (restore measured) in
+  reads := [];
+  let rows = q_string db "[:find ?friend ?v :where [1 :friend ?friend] [?friend :rare ?v]]" in
+  if rows <> [[Result_entity 2; Result_value (String "yes")]] then
+    failwith "selective join lost the reference target";
+  assert_int_at_most "planning a selective join must not count the entire index" 32 (List.length !reads)
+
+let test_query_timeout_during_index_scan () =
+  let storage = memory_storage () in
+  let facts =
+    List.init 4096 (fun i ->
+      [ datom ~e:(i + 1) ~a:"indexed" ~v:(Bool true) ()
+      ; datom ~e:(i + 1) ~a:"n" ~v:(Int64 7L) () ])
+    |> List.concat
+  in
+  ignore (store ~storage (init_db ~schema:["indexed", indexed] facts));
+  List.iter (fun where ->
+    let reads = ref 0 and querying = ref false in
+    let storage_restore addr =
+      if !querying then (
+        incr reads;
+        if !reads = 1 then Unix.sleepf 0.05);
+      storage.storage_restore addr
+    in
+    let db = Option.get (restore { storage with storage_restore }) in
+    let query = "[:find ?e ?n :where [?e :indexed true] [?e :n ?n]" ^ where in
+    querying := true;
+    (match q_string db (query ^ " :timeout 10]") with
+     | exception Query_timeout _ -> ()
+     | _ -> failwith "expected the delayed index scan to time out");
+    assert_int_at_most "an expired query should stop before reading all leaves" 32 !reads;
+    querying := false;
+    assert_equal_int "next query has no deadline" 4096 (List.length (q_string db (query ^ "]"))))
+    [""; " [(> ?n 0)]"]
+
 let test_storage__test_restore_preserves_node_reference_policy () =
   List.iter
     (fun (ref_type, keyword) ->
@@ -856,6 +903,8 @@ let test_storage__test_restore_preserves_node_reference_policy () =
     [ Persistent_sorted_set.Weak, "weak"; Persistent_sorted_set.Strong, "strong" ]
 
 let () =
+  test_query_timeout_during_index_scan ();
+  test_selective_join_without_counts ();
   test_storage__test_restore_preserves_node_reference_policy ();
   test_storage__test_restore_keeps_snapshot_counts ();
   test_storage__test_restore_counts_after_tail ();

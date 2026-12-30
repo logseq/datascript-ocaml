@@ -557,8 +557,8 @@ let assign_auto_tempids context db tx_ops =
       tx_ops
 
 let plain_scalar_tx_value = function
-  | Int64 _ | Float _ | String _ | Symbol _ | Bool _ | Keyword _ | Uuid _ | Instant _ | Regex _ | Ref _ -> true
-  | Nil | List _ | Vector _ | Map _ | Set _ | Tuple _ | TxRef | Ref_to _ -> false
+  | Int64 _ | Float _ | String _ | Symbol _ | Bool _ | Keyword _ | Uuid _ | Instant _ | Regex _ -> true
+  | Ref _ | Nil | List _ | Vector _ | Map _ | Set _ | Tuple _ | TxRef | Ref_to _ -> false
 
 let plain_explicit_attr_ok context db attr =
   attr <> "db/id"
@@ -600,6 +600,28 @@ let try_single_explicit_op context tx_ops db =
               in
               d :: List.rev_append retractions tx_data_rev
     in
+    (* Both collectors scan prior facts for duplicates. Bound the number
+       of facts, counting even empty collections against the attr budget. *)
+    let rec check_attrs remaining = function
+      | [] -> true
+      | _ when remaining = 0 -> false
+      | (attr, tx_value) :: rest ->
+        plain_explicit_attr_ok context db attr
+        && (context.resolve_context.cardinality db attr = Many
+            || (match tx_value with
+                | Many_values (_ :: _ :: _) -> false
+                | _ -> not (List.exists (fun (a2, _) -> String.equal a2 attr) rest)))
+        && (match tx_value with
+            | One_value v -> plain_scalar_tx_value v && check_attrs (remaining - 1) rest
+            | Many_values [] -> check_attrs (remaining - 1) rest
+            | Many_values vs -> check_values remaining vs rest
+            | One_entity _ | Many_entities _ -> false)
+    and check_values remaining values rest =
+      match values with
+      | [] -> check_attrs remaining rest
+      | v :: vs ->
+        remaining > 0 && plain_scalar_tx_value v && check_values (remaining - 1) vs rest
+    in
     match tx_ops with
     | [ Add (Entity_id raw_eid, attr, value) ]
       when plain_scalar_tx_value value && plain_explicit_attr_ok context db attr ->
@@ -615,24 +637,6 @@ let try_single_explicit_op context tx_ops db =
       Some (db_after, tempid_map_order (ensure_current_tx_tempid empty_tempid_map tx), tx_data)
     | [ Entity { db_id = Some (Temp_id tempid); attrs = (_ :: _) as attrs } ]
       when not (is_current_tx_alias tempid) ->
-      let rec check_attrs n_left = function
-        | [] -> true
-        | _ when n_left < 0 -> false
-        | (attr, tx_value) :: rest ->
-          plain_explicit_attr_ok context db attr
-          &&
-          (match tx_value with
-           | One_value v -> plain_scalar_tx_value v
-           | Many_values vs -> List.for_all plain_scalar_tx_value vs
-           | One_entity _ | Many_entities _ -> false)
-          &&
-          (if context.resolve_context.cardinality db attr = One then
-             (match tx_value with
-              | Many_values (_ :: _ :: _) -> false
-              | _ -> not (List.exists (fun (a2, _) -> String.equal a2 attr) rest))
-           else true)
-          && check_attrs (n_left - 1) rest
-      in
       if not (check_attrs 32 attrs) then None
       else
         let entity_id = context.resolve_context.allocate_entity_id db.max_eid in
@@ -667,24 +671,6 @@ let try_single_explicit_op context tx_ops db =
         in
         Some (db_after, tempids, tx_data)
     | [ Entity { db_id = Some (Entity_id raw_eid); attrs = (_ :: _) as attrs } ] ->
-      let rec check_attrs n_left = function
-        | [] -> true
-        | _ when n_left < 0 -> false
-        | (attr, tx_value) :: rest ->
-          plain_explicit_attr_ok context db attr
-          &&
-          (match tx_value with
-           | One_value v -> plain_scalar_tx_value v
-           | Many_values vs -> List.for_all plain_scalar_tx_value vs
-           | One_entity _ | Many_entities _ -> false)
-          &&
-          (if context.resolve_context.cardinality db attr = One then
-             (match tx_value with
-              | Many_values (_ :: _ :: _) -> false
-              | _ -> not (List.exists (fun (a2, _) -> String.equal a2 attr) rest))
-           else true)
-          && check_attrs (n_left - 1) rest
-      in
       if not (check_attrs 32 attrs) then None
       else
         let entity_id = context.resolve_context.validate_entity_id raw_eid in

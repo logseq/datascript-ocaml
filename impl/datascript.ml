@@ -1912,11 +1912,34 @@ module Query = struct
     | Simple_value_slot of attr
     | Simple_value_table of query_result option array
 
+  let only_source_inputs inputs =
+    List.for_all
+      (function
+        | Input_source_decl _ -> true
+        | _ -> false)
+      inputs
+
+  let iter_exact_avet_entities db attr value f =
+    let bound = datom ~e:0 ~a:attr ~v:value () in
+    let cmp left right =
+      let c = Util.compare_attr left.a right.a in
+      if c <> 0 then c else compare_value left.v right.v
+    in
+    (* Equal (attribute, value, entity) facts with distinct transactions are adjacent. *)
+    let previous = ref (-1) in
+    Query_timeout.iter_range ~from_:bound ~to_:bound ~cmp
+      (fun d ->
+        if d.e <> !previous then (
+          previous := d.e;
+          f d.e))
+      db.avet_index
+
   let simple_same_entity_constant_rows ?inputs db query =
     let ( let* ) = Option.bind in
     match db.max_datom_e > 50_000, inputs, query.rules, query.with_vars with
     | true, _, _, _ -> None
     | false, Some _, _, _ | false, _, _ :: _, _ | false, _, _, _ :: _ -> None
+    | false, None, [], [] when not (only_source_inputs query.inputs) -> None
     | false, None, [], [] ->
       let* find_vars =
         query.find
@@ -1996,20 +2019,6 @@ module Query = struct
             Some []
           else
             let direct_index_ok = db.duplicate_datoms = [] && Option.is_none db.filter_pred in
-            let iter_avet_exact attr value f =
-              let bound = datom ~e:0 ~a:attr ~v:value () in
-              let cmp left right =
-                if right == bound then (
-                  let c = Util.compare_attr left.a right.a in
-                  if c <> 0 then c else compare_value left.v right.v)
-                else if left == bound then (
-                  let c = Util.compare_attr right.a left.a in
-                  if c <> 0 then -c else -compare_value right.v left.v)
-                else
-                  Util.compare_datom Avet left right
-              in
-              PSet.iter_range ~from_:bound ~to_:bound ~cmp f db.avet_index
-            in
             let e_cmp left right = Int.compare left.e right.e in
             let ea_cmp left right =
               let c = Int.compare left.e right.e in
@@ -2017,11 +2026,11 @@ module Query = struct
             in
             let iter_entity_eavt entity_id f =
               let bound = datom ~e:entity_id ~a:"" ~v:Nil () in
-              PSet.iter_range ~from_:bound ~to_:bound ~cmp:e_cmp f db.eavt_index
+              Query_timeout.iter_range ~from_:bound ~to_:bound ~cmp:e_cmp f db.eavt_index
             in
             let iter_entity_attr_eavt entity_id attr f =
               let bound = datom ~e:entity_id ~a:attr ~v:Nil () in
-              PSet.iter_range ~from_:bound ~to_:bound ~cmp:ea_cmp f db.eavt_index
+              Query_timeout.iter_range ~from_:bound ~to_:bound ~cmp:ea_cmp f db.eavt_index
             in
             let avet_specs =
               List.filter_map (function `Avet (a, v) -> Some (a, v) | _ -> None) constants
@@ -2037,9 +2046,8 @@ module Query = struct
             | [ (driver_attr, driver_val) ], [], [], [ fv ]
               when direct_index_ok && fv = e_var ->
               let rows_rev = ref [] in
-              iter_avet_exact driver_attr driver_val (fun d ->
-                Query_timeout.poll ();
-                rows_rev := [ Result_entity d.e ] :: !rows_rev);
+              iter_exact_avet_entities db driver_attr driver_val (fun eid ->
+                rows_rev := [ Result_entity eid ] :: !rows_rev);
               Some (List.rev !rows_rev)
             | [ (driver_attr, driver_val) ], verifiers, value_var_attrs, find_vars
               when direct_index_ok ->
@@ -2128,20 +2136,13 @@ module Query = struct
               let a_cmp left right = Util.compare_attr left.a right.a in
               let driver_eids = ref [] in
               let driver_count = ref 0 in
-              let driver_prev = ref (-1) in
-              let driver_unique = ref true in
-              iter_avet_exact driver_attr driver_val (fun d ->
-                let eid = d.e in
-                if eid = !driver_prev then driver_unique := false
-                else (
-                  driver_prev := eid;
-                  incr driver_count;
-                  driver_eids := eid :: !driver_eids));
+              iter_exact_avet_entities db driver_attr driver_val (fun eid ->
+                incr driver_count;
+                driver_eids := eid :: !driver_eids);
               let rows_rev = ref [] in
               if
                 need_eavt
                 && !driver_count >= 256
-                && !driver_unique
                 && db.max_datom_e <= 50_000
                 && n_ver < 200
               then (
@@ -2157,7 +2158,7 @@ module Query = struct
                   let w = !want in
                   let next_w = Char.chr (i + 2) in
                   let b = datom ~e:0 ~a:attr ~v:Nil () in
-                  PSet.iter_range ~from_:b ~to_:b ~cmp:a_cmp
+                  Query_timeout.iter_range ~from_:b ~to_:b ~cmp:a_cmp
                     (fun d ->
                       let eid = d.e in
                       if eid >= 0 && eid <= max_e
@@ -2179,7 +2180,7 @@ module Query = struct
                 | Some (target_attr, entity_first) ->
                   let b = datom ~e:0 ~a:target_attr ~v:Nil () in
                   let last_e = ref (-1) in
-                  PSet.iter_range ~from_:b ~to_:b ~cmp:a_cmp
+                  Query_timeout.iter_range ~from_:b ~to_:b ~cmp:a_cmp
                     (fun d ->
                       let eid = d.e in
                       if eid >= 0 && eid <= max_e
@@ -2205,7 +2206,7 @@ module Query = struct
                       | `Attr target_attr ->
                         let tbl = Array.make (max_e + 1) None in
                         let b = datom ~e:0 ~a:target_attr ~v:Nil () in
-                        PSet.iter_range ~from_:b ~to_:b ~cmp:a_cmp
+                        Query_timeout.iter_range ~from_:b ~to_:b ~cmp:a_cmp
                           (fun d ->
                             let eid = d.e in
                             if eid >= 0 && eid <= max_e
@@ -2317,7 +2318,7 @@ module Query = struct
                     let ok =
                       match Hashtbl.find_opt db.aevt_by_attr attr with
                       | Some datoms -> driver_count * 4 <= List.length datoms
-                      | None -> driver_count * 4 <= PSet.count db.eavt_index / 4
+                      | None -> Query_where.prefer_index_probes ~factor:16 driver_count db.eavt_index
                     in
                     Hashtbl.replace memo attr ok;
                     ok
@@ -2471,13 +2472,6 @@ module Query = struct
   let q_sources = Query_impl.q_sources query_context
   let q_sources_string = Query_impl.q_sources_string query_context
 
-  let only_source_inputs inputs =
-    List.for_all
-      (function
-        | Input_source_decl _ -> true
-        | _ -> false)
-      inputs
-
   (* reverse attr spelling: _a means the source side — an entity
      "has" _a when another entity references it through a. The set of
      such entities is the ref targets of a's datoms. *)
@@ -2515,25 +2509,8 @@ module Query = struct
     | Some value ->
       if query_attr_uses_avet db attr then
         if db.duplicate_datoms = [] && Option.is_none db.filter_pred && query_value_uses_avet value then (
-          let bound = datom ~e:0 ~a:attr ~v:value () in
-          let cmp left right =
-            if right == bound then (
-              let c = Util.compare_attr left.a right.a in
-              if c <> 0 then c else compare_value left.v right.v)
-            else if left == bound then (
-              let c = Util.compare_attr right.a left.a in
-              if c <> 0 then -c else -compare_value right.v left.v)
-            else
-              Util.compare_datom Avet left right
-          in
           let acc = ref [] in
-          let prev = ref (-1) in
-          PSet.iter_range ~from_:bound ~to_:bound ~cmp
-            (fun d ->
-              if d.e <> !prev then (
-                prev := d.e;
-                acc := d.e :: !acc))
-            db.avet_index;
+          iter_exact_avet_entities db attr value (fun eid -> acc := eid :: !acc);
           List.rev !acc)
         else
           datoms db Avet ~a:attr ~v:value ()
@@ -3746,84 +3723,44 @@ module Query = struct
                 (function `Neg _ | `NegMissing _ | `NegValue _ -> true | _ -> false)
                 entries
             in
+            let exclude entity_ids neg_entry attr matches =
+              let count = List.length entity_ids in
+              if count >= 256 && db.max_datom_e <= 50_000 then (
+                (* A reference can target an ID beyond the largest subject.
+                   Mark only subjects with an excluded fact. *)
+                let excluded = Bytes.make (db.max_datom_e + 1) '\000' in
+                let b = datom ~e:0 ~a:attr ~v:Nil () in
+                Query_timeout.iter_range ~from_:b ~to_:b ~cmp:a_cmp
+                  (fun d -> if matches d.v then Bytes.set excluded d.e '\001')
+                  db.aevt_index;
+                List.filter
+                  (fun eid -> eid > db.max_datom_e || Bytes.get excluded eid = '\000')
+                  entity_ids)
+              else if Query_where.prefer_index_probes ~factor:4 count db.eavt_index then
+                List.filter
+                  (fun eid ->
+                    let matched = ref false in
+                    let b = datom ~e:eid ~a:attr ~v:Nil () in
+                    Query_timeout.iter_range ~from_:b ~to_:b ~cmp:ea_cmp
+                      (fun d -> if not !matched && matches d.v then matched := true)
+                      db.eavt_index;
+                    not !matched)
+                  entity_ids
+              else
+                subtract_sorted [] entity_ids (entity_ids_for_pattern neg_entry)
+            in
             List.fold_left
               (fun entity_ids neg_entry ->
                 if entity_ids = [] then []
                 else
-                  let count = List.length entity_ids in
                   match neg_entry with
-                  | `NegValue (attr, raw_value)
-                    when direct_eavt_ok && not (is_reverse_ref attr) ->
+                  | `NegValue (attr, raw_value) when direct_eavt_ok && not (is_reverse_ref attr) ->
                     (match resolve_query_value_for_attr db attr raw_value with
                      | None -> entity_ids
-                     | Some target_val ->
-                       if count >= 256 && db.max_datom_e <= 50_000 then (
-                         let max_e = db.max_datom_e in
-                         let keep = Bytes.make (max_e + 1) '\000' in
-                         List.iter
-                           (fun eid ->
-                             if eid >= 0 && eid <= max_e then Bytes.unsafe_set keep eid '\001')
-                           entity_ids;
-                         let b = datom ~e:0 ~a:attr ~v:Nil () in
-                         PSet.iter_range ~from_:b ~to_:b ~cmp:a_cmp
-                           (fun d ->
-                             let eid = d.e in
-                             if eid >= 0 && eid <= max_e
-                                && Bytes.unsafe_get keep eid = '\001'
-                                && value_equal d.v target_val
-                             then
-                               Bytes.unsafe_set keep eid '\000')
-                           db.aevt_index;
-                         List.filter
-                           (fun eid ->
-                             eid >= 0 && eid <= max_e && Bytes.unsafe_get keep eid = '\001')
-                           entity_ids)
-                       else if count * 4 <= PSet.count db.eavt_index then
-                         List.filter
-                           (fun eid ->
-                             let matched = ref false in
-                             let b = datom ~e:eid ~a:attr ~v:Nil () in
-                             PSet.iter_range ~from_:b ~to_:b ~cmp:ea_cmp
-                               (fun d ->
-                                 if (not !matched) && value_equal d.v target_val then matched := true)
-                               db.eavt_index;
-                             not !matched)
-                           entity_ids
-                       else
-                         subtract_sorted [] entity_ids (entity_ids_for_pattern neg_entry))
-                  | `Neg attr
-                    when direct_eavt_ok && not (is_reverse_ref attr) ->
-                    if count >= 256 && db.max_datom_e <= 50_000 then (
-                      let max_e = db.max_datom_e in
-                      let keep = Bytes.make (max_e + 1) '\000' in
-                      List.iter
-                        (fun eid ->
-                          if eid >= 0 && eid <= max_e then Bytes.unsafe_set keep eid '\001')
-                        entity_ids;
-                      let b = datom ~e:0 ~a:attr ~v:Nil () in
-                      PSet.iter_range ~from_:b ~to_:b ~cmp:a_cmp
-                        (fun d ->
-                          let eid = d.e in
-                          if eid >= 0 && eid <= max_e then Bytes.unsafe_set keep eid '\000')
-                        db.aevt_index;
-                      List.filter
-                        (fun eid ->
-                          eid >= 0 && eid <= max_e && Bytes.unsafe_get keep eid = '\001')
-                        entity_ids)
-                    else if count * 4 <= PSet.count db.eavt_index then
-                      List.filter
-                        (fun eid ->
-                          let matched = ref false in
-                          let b = datom ~e:eid ~a:attr ~v:Nil () in
-                          PSet.iter_range ~from_:b ~to_:b ~cmp:ea_cmp
-                            (fun _ -> matched := true)
-                            db.eavt_index;
-                          not !matched)
-                        entity_ids
-                    else
-                      subtract_sorted [] entity_ids (entity_ids_for_pattern neg_entry)
-                  | _ ->
-                    subtract_sorted [] entity_ids (entity_ids_for_pattern neg_entry))
+                     | Some target -> exclude entity_ids neg_entry attr (fun v -> value_equal v target))
+                  | `Neg attr when direct_eavt_ok && not (is_reverse_ref attr) ->
+                    exclude entity_ids neg_entry attr (fun _ -> true)
+                  | _ -> subtract_sorted [] entity_ids (entity_ids_for_pattern neg_entry))
               base
               neg_entries)
           base
@@ -4098,7 +4035,7 @@ module Query = struct
             else
               let col = Array.make n_entities None in
               let b = datom ~e:0 ~a:attr ~v:Nil () in
-              PSet.iter_range ~from_:b ~to_:b ~cmp:a_cmp
+              Query_timeout.iter_range ~from_:b ~to_:b ~cmp:a_cmp
                 (fun d ->
                   let eid = d.e in
                   if eid >= 0 && eid <= max_e then
@@ -4119,7 +4056,7 @@ module Query = struct
             else
               let col = Array.make n_entities [] in
               let b = datom ~e:0 ~a:attr ~v:Nil () in
-              PSet.iter_range ~from_:b ~to_:b ~cmp:a_cmp
+              Query_timeout.iter_range ~from_:b ~to_:b ~cmp:a_cmp
                 (fun d ->
                   let eid = d.e in
                   if eid >= 0 && eid <= max_e then
@@ -4167,7 +4104,7 @@ module Query = struct
           slot_many.(i) <- []
         done;
         let bound = datom ~e:entity_id ~a:"" ~v:Nil () in
-        PSet.iter_range ~from_:bound ~to_:bound ~cmp:e_cmp
+        Query_timeout.iter_range ~from_:bound ~to_:bound ~cmp:e_cmp
           (fun d ->
             for i = 0 to k - 1 do
               let attr, _, card = sorted_specs.(i) in
@@ -4222,7 +4159,7 @@ module Query = struct
     in
     let simple_pull_values attrs entity_ids =
       if db.duplicate_datoms = [] && Option.is_none db.filter_pred
-         && List.length entity_ids * 4 <= PSet.count db.eavt_index
+         && Query_where.prefer_index_probes ~factor:4 (List.length entity_ids) db.eavt_index
       then
         direct_fold_simple_pull ~drop_empty:false attrs entity_ids
       else
