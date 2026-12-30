@@ -370,12 +370,223 @@ let attribute_bindings_remain_keyword_values () =
     "[:find ?scope :in $ % [[?scope ?prop]] :where (identified ?scope ?prop)]"
   |> assert_rows []
 
+let closure_suffix_waits_for_parent () =
+  let db = init_db ~schema:["extends", {indexed with value_type = Some RefType}]
+    [datom ~e:2 ~a:"extends" ~v:(Ref 1) ();
+     datom ~e:2 ~a:"keep" ~v:(Bool true) ()] in
+  let rule_set = rules "[[(inherits ?p ?c) [?c :extends ?p]]
+    [(inherits ?p ?c) [?t :extends ?p] (inherits ?t ?c)]]" in
+  run ~rule_set db "[:find ?p ?c :in $ % :where (inherits ?p ?c) [?c :keep true] [(< ?p 10)]]"
+  |> assert_rows [[Result_entity 1; Result_entity 2]]
+
+let selective_clause_preserves_first_binding () =
+  let schema = ["uid", {indexed with unique = Some Identity}] in
+  let rule_set = rules {|[[(broad ?v) [?e :saved ?v]]
+                           [(wrapper ?y) (broad ?y)]
+                           [(keep ?id) [?id :uid "Ada"]]
+                           [(alias ?n) (keep ?n)]]|} in
+  List.iter (fun value ->
+    let db = init_db ~schema
+      [datom ~e:1 ~a:"saved" ~v:value (); datom ~e:2 ~a:"uid" ~v:(String "Ada") ()] in
+    List.iter (fun query ->
+      run ~rule_set db query |> assert_rows [[Result_value value]])
+      ["[:find ?x :in $ % :where (broad ?x) (keep ?x)]"
+      ;"[:find ?x :in $ % :where (wrapper ?x) (alias ?x)]"
+      ;"[:find ?x :in $ % :where (broad ?x) (or (keep ?x) (alias ?x))]"
+      ;{|[:find ?x :in $ % :where (broad ?x) [?x :uid "Ada"]]|}])
+    [Vector [Keyword "uid"; String "Ada"]; Int64 2L]
+
+let selective_clause_preserves_negation () =
+  let db = init_db
+    [datom ~e:1 ~a:"name" ~v:(String "A") ();
+     datom ~e:1 ~a:"ban" ~v:(String "red") ();
+     datom ~e:1 ~a:"color" ~v:(String "blue") ();
+     datom ~e:100 ~a:"chosen" ~v:(String "blue") ()] in
+  let rule_set = rules "[[(broad ?e ?v) [?e :name ?s] (not [?e :ban ?v]) [?e :color ?v]]
+    [(wrapper ?e ?v) (broad ?e ?v)] [(keep ?v) [100 :chosen ?v]]]" in
+  List.iter (fun query -> run ~rule_set db query |> assert_rows [])
+    ["[:find ?e ?v :in $ % :where (broad ?e ?v) (keep ?v)]";
+     "[:find ?e ?v :in $ % :where (wrapper ?e ?v) [100 :chosen ?v]]"]
+
+let selective_clause_preserves_errors () =
+  let db = init_db
+    [datom ~e:1 ~a:"n" ~v:(Int64 0L) ();
+     datom ~e:2 ~a:"n" ~v:(Int64 1L) ();
+     datom ~e:2 ~a:"keep" ~v:(Bool true) ()] in
+  List.iter (fun (expr, expected) ->
+    let rule_set = rules ("[[(broad ?e ?r) [?e :n ?n] [(" ^ expr ^ ") ?r]]
+      [(wrapper ?e ?r) (broad ?e ?r)] [(keep ?e) [?e :keep true]]
+      [(none ?e) [?e :keep false]]]") in
+    List.iter (fun query ->
+      match run ~rule_set db query with
+      | exception exn when exn = expected -> ()
+      | _ -> failf "%s skipped %s" query expr)
+      ["[:find ?e ?r :in $ % :where (broad ?e ?r) (keep ?e)]";
+       "[:find ?e ?r :in $ % :where (wrapper ?e ?r) [?e :keep true]]";
+       "[:find ?e ?r :in $ % :where (wrapper ?e ?r) (none ?e)]"])
+    ["rand-int ?n", Invalid_argument "rand-int bound must be positive";
+     "quot 1 ?n", Division_by_zero]
+
+let selective_clause_ignores_unrelated_vectors () =
+  let db = init_db
+    [datom ~e:1 ~a:"n" ~v:(Int64 1L) ();
+     datom ~e:1 ~a:"keep" ~v:(Bool true) ();
+     datom ~e:2 ~a:"unrelated" ~v:(Vector [Keyword "a"; Keyword "b"; Keyword "c"]) ()] in
+  let rule_set = rules "[[(broad ?e) (all ?e)] [(all ?e) [?e :n ?v]] [(keep ?e) [?e :keep true]]]" in
+  List.iter (fun query -> run ~rule_set db query |> assert_rows [[Result_entity 1]])
+    ["[:find ?e :in $ % :where (broad ?e) (keep ?e)]";
+     "[:find ?e :in $ % :where (broad ?e) [?e :keep true]]"]
+
+let selective_rule_and_or_reorder_before_broad_rule () =
+  let ref_many = { indexed with cardinality = Many; value_type = Some RefType } in
+  let ref_one = { indexed with cardinality = One; value_type = Some RefType } in
+  let ident = { indexed with unique = Some Identity } in
+  let schema =
+    [ "db/ident", ident
+    ; "block/tags", ref_many
+    ; "block/refs", ref_many
+    ; "block/parent", ref_one
+    ; "block/status", indexed
+    ]
+  in
+  let task_class = 10 in
+  let page0 = 10001 in
+  let page1 = 10002 in
+  let datoms = ref [ datom ~e:task_class ~a:"db/ident" ~v:(Keyword "class/Task") () ] in
+  let add d = datoms := d :: !datoms in
+  for i = 0 to 599 do
+    let parent_e = 1000 + (i * 2) in
+    let child_e = parent_e + 1 in
+    let status = match i mod 3 with 0 -> "TODO" | 1 -> "DOING" | _ -> "DONE" in
+    add (datom ~e:parent_e ~a:"block/tags" ~v:(Ref task_class) ());
+    add (datom ~e:parent_e ~a:"block/status" ~v:(String status) ());
+    add (datom ~e:child_e ~a:"block/tags" ~v:(Ref task_class) ());
+    add (datom ~e:child_e ~a:"block/status" ~v:(String status) ());
+    add (datom ~e:child_e ~a:"block/parent" ~v:(Ref parent_e) ());
+    if i < 6 then add (datom ~e:parent_e ~a:"block/refs" ~v:(Ref page0) ());
+    if i >= 6 && i < 12 then add (datom ~e:parent_e ~a:"block/refs" ~v:(Ref page1) ())
+  done;
+  let db = init_db ~schema !datoms in
+  let rule_set =
+    rules
+      "[[(parent ?p ?c) [?c :block/parent ?p]]
+        [(parent ?p ?c) [?t :block/parent ?p] (parent ?t ?c)]
+        [(self-ref ?b ?r) [?b :block/refs ?r]]
+        [(has-ref ?b ?r) [?b :block/refs ?r]]
+        [(has-ref ?b ?r) (parent ?p ?b) [?p :block/refs ?r]]
+        [(page-ref ?b ?r) (has-ref ?b ?r)]
+        [(task ?b ?statuses)
+         [?tc :db/ident :class/Task]
+         [?b :block/tags ?tc]
+         [?b :block/status ?val]
+         [(str ?val) ?val-str]
+         [(clojure.string/lower-case ?val-str) ?val-lower]
+         (or [(contains? ?statuses ?val)]
+             [(contains? ?statuses ?val-lower)])]]"
+  in
+  let measure_query qs =
+    Gc.full_major ();
+    let before = Gc.allocated_bytes () in
+    let rows = run ~rule_set db qs in
+    let allocated = Gc.allocated_bytes () -. before in
+    rows, allocated
+  in
+  let rows_page_first, alloc_page_first =
+    measure_query "[:find ?b :in $ % :where (page-ref ?b 10001) (task ?b #{\"todo\" \"doing\"})]"
+  in
+  let rows_task_first, alloc_task_first =
+    measure_query "[:find ?b :in $ % :where (task ?b #{\"todo\" \"doing\"}) (page-ref ?b 10001)]"
+  in
+  assert_rows rows_page_first rows_task_first;
+  if List.length rows_task_first <> 8 then
+    failf "expected 8 task+page-ref rows, got %d" (List.length rows_task_first);
+  if alloc_task_first > 2_500_000. then
+    failf
+      "selective rule after broad rule must reorder before broad rule: %.0f bytes (page-first %.0f)"
+      alloc_task_first
+      alloc_page_first;
+  let rows_or_first, alloc_or_first =
+    measure_query
+      "[:find ?b :in $ % :where (or (self-ref ?b 10001) (self-ref ?b 10002)) (task ?b #{\"todo\"})]"
+  in
+  let rows_task_or, alloc_task_or =
+    measure_query
+      "[:find ?b :in $ % :where (task ?b #{\"todo\"}) (or (self-ref ?b 10001) (self-ref ?b 10002))]"
+  in
+  assert_rows rows_or_first rows_task_or;
+  if List.length rows_task_or <> 4 then
+    failf "expected 4 task+or rows, got %d" (List.length rows_task_or);
+  if alloc_task_or > 2_500_000. then
+    failf
+      "selective or after broad rule must reorder before broad rule: %.0f bytes (or-first %.0f)"
+      alloc_task_or
+      alloc_or_first;
+  (* Transitive closure rule with selective suffix pattern inside has-ref *)
+  let rows_page_ref, alloc_page_ref =
+    measure_query "[:find ?b :in $ % :where (page-ref ?b 10001)]"
+  in
+  if List.length rows_page_ref <> 12 then
+    failf "expected 12 page-ref rows, got %d" (List.length rows_page_ref);
+  if alloc_page_ref > 2_000_000. then
+    failf "page-ref closure must use selective suffix pattern: %.0f bytes" alloc_page_ref;
+  (* Transitive closure merge with partial outer bindings (child bound, parent unbound) *)
+  let bound_children =
+    Arg_collection (List.init 400 (fun i -> Result_entity (1000 + (i * 2) + 1)))
+  in
+  Gc.full_major ();
+  let before_closure = Gc.allocated_bytes () in
+  let closure_rows =
+    run
+      ~rule_set
+      ~inputs:[ bound_children ]
+      db
+      "[:find ?p ?b :in $ % [?b ...] :where (parent ?p ?b)]"
+  in
+  let alloc_closure = Gc.allocated_bytes () -. before_closure in
+  if List.length closure_rows <> 400 then
+    failf "expected 400 closure parent rows, got %d" (List.length closure_rows);
+  if alloc_closure > 4_000_000. then
+    failf "partial-bound closure merge must hash on bound vars: %.0f bytes" alloc_closure
+
+let dynamic_attribute_bound_entity_probes_eavt () =
+  let ident = { indexed with unique = Some Identity } in
+  let ref_one = { indexed with value_type = Some RefType } in
+  let schema = [ "db/ident", ident; "item/kind", ref_one; "item/noise", { indexed with indexed = false } ] in
+  let datoms = ref [ datom ~e:1 ~a:"db/ident" ~v:(Keyword "item/val") () ] in
+  for i = 0 to 4999 do
+    datoms := datom ~e:(100 + i) ~a:"item/noise" ~v:(Int64 (Int64.of_int i)) () :: !datoms
+  done;
+  for i = 0 to 49 do
+    let e = 10_000 + i in
+    datoms := datom ~e ~a:"item/kind" ~v:(Ref 1) () :: !datoms;
+    datoms := datom ~e ~a:"item/val" ~v:(Int64 (Int64.of_int i)) () :: !datoms
+  done;
+  let db = init_db ~schema !datoms in
+  Gc.full_major ();
+  let before = Gc.allocated_bytes () in
+  let rows =
+    q_string
+      db
+      "[:find ?b ?v :where [?b :item/kind 1] [?pe :db/ident :item/val] [?pe :db/ident ?p] [?b ?p ?v]]"
+  in
+  let allocated = Gc.allocated_bytes () -. before in
+  if List.length rows <> 50 then failf "expected 50 dynamic-attr rows, got %d" (List.length rows);
+  if allocated > 1_500_000. then
+    failf "dynamic attribute with bound entity and attr must probe EAVT: %.0f bytes" allocated
+
 let () =
   let failed = ref false in
   List.iter (fun (name, test) ->
     try test (); Printf.printf "PASS %s\n%!" name
     with exn -> failed := true; Printf.eprintf "FAIL %s: %s\n%!" name (Printexc.to_string exn))
-    ["attribute bindings remain keyword values", attribute_bindings_remain_keyword_values;
+    ["closure waits for parent", closure_suffix_waits_for_parent;
+     "selective clauses preserve first bindings", selective_clause_preserves_first_binding;
+     "selective clauses preserve negation", selective_clause_preserves_negation;
+     "selective clauses preserve errors", selective_clause_preserves_errors;
+     "selective clauses ignore unrelated vectors", selective_clause_ignores_unrelated_vectors;
+     "selective rule/or reorders before broad rule", selective_rule_and_or_reorder_before_broad_rule;
+     "dynamic attribute bound entity probes EAVT", dynamic_attribute_bound_entity_probes_eavt;
+     "attribute bindings remain keyword values", attribute_bindings_remain_keyword_values;
      "bound value prefixes keep bulk context", bound_value_prefix_keeps_bulk_context;
      "batched predicates share context", batched_predicates_share_match_context;
      "attribute comparison avoids allocations", attribute_comparison_preserves_keyword_order_without_allocation;

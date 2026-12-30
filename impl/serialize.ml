@@ -90,6 +90,7 @@ let from_serializable context snapshot =
   let duplicate_aevt_datoms = duplicate_aevt_datoms duplicate_datoms in
   let duplicate_avet_datoms = duplicate_avet_datoms schema duplicate_datoms in
   { db_uid = context.next_db_uid ()
+  ; avet_order = avet_order ~complete:true
   ; schema
   ; eavt_index = index_from_datoms Eavt datoms
   ; aevt_index = empty_index Aevt

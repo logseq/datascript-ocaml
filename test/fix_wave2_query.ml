@@ -220,7 +220,42 @@ let test_reverse_pull_uses_reverse_key () =
   in
   if has_forward_key then failwith "reverse pull result must not expose the forward key :friend"
 
+let test_reference_target_negation () =
+  List.iter (fun size ->
+    let links = List.init size (fun i -> datom ~e:1 ~a:"link" ~v:(Ref (i + 2)) ()) in
+    let db = init_db ~schema:["link", {ref_attr with cardinality = Many}]
+        (datom ~e:1 ~a:"seed" ~v:(Bool true) ()
+         :: datom ~e:2 ~a:"hidden" ~v:(Bool true) ()
+         :: datom ~e:3 ~a:"hidden" ~v:(Bool false) () :: links) in
+    List.iter (fun (value, excluded) ->
+      let query = "[:find ?t :where [?s :seed _] [?s :link ?t] (not [?t :hidden " ^ value ^ "])]" in
+      let expected = List.init (size - excluded) (fun i -> [Result_entity (i + 2 + excluded)]) in
+      assert_rows "negation via q" expected (q db (parse_query_string query));
+      assert_rows "negation via q_string" expected (q_string db query);
+      match q_return_string db query with
+      | Query_relation rows -> assert_rows "negation via q_return_string" expected rows
+      | _ -> failwith "expected a relation")
+      ["_", 2; "true", 1])
+    [255; 256]
+
+let test_exact_index_projection () =
+  let n = datom ~e:1 ~a:"n" ~v:(Int64 7L) () in
+  let db = init_db ~schema:["n", indexed_attr]
+      [n; {n with tx = n.tx + 1}; {n with e = 2}] in
+  let query = "[:find ?e :where [?e :n 7]]" in
+  let expected = [[Result_entity 1]; [Result_entity 2]] in
+  assert_rows "indexed projection hides tx" expected (q_string db query);
+  assert_rows "parsed indexed projection hides tx" expected (q db (parse_query_string query));
+  let missing = "[:find ?x :in $ ?x :where [?e :n 7]]" in
+  (match q_string db missing with
+   | exception Invalid_argument msg when String.starts_with ~prefix:"Too few inputs passed" msg -> ()
+   | _ -> failwith "indexed projection must check missing inputs");
+  assert_rows "supplied input is projected once" [[int_result 99]]
+    (q_string ~inputs:[Arg_scalar (int_result 99)] db missing)
+
 let () =
+  test_exact_index_projection ();
+  test_reference_target_negation ();
   test_indexed_range_respects_constant_entity ();
   test_aggregate_projection_set_semantics ();
   test_grouped_aggregate_projection_set_semantics ();

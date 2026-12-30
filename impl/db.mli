@@ -21,6 +21,8 @@ val refresh_identity : core_context -> db -> db
 val max_eid_in_value : int -> value -> int
 val normalize_datom_for_schema : schema -> datom -> datom
 val refresh_indexes : db -> db
+val avet_needs_filter : db -> attr -> value -> bool
+val mixed_avet_matches : db -> attr -> value -> datom list
 val refresh_indexes_with_added_datoms : db -> datom list -> db
 val refresh_indexes_with_tx_data : db -> datom list -> db
 val with_datoms : db -> datom list -> db
@@ -33,6 +35,7 @@ val unfiltered : core_context -> db -> db
 val filter : core_context -> db -> (db -> datom -> bool) -> db
 
 val value_equal : value -> value -> bool
+val values_compare_equal : (value -> value -> int) -> value -> value -> bool
 val same_fact : datom -> datom -> bool
 
 type index_context =
@@ -61,6 +64,7 @@ val fold_datoms :
   unit ->
   'acc
 val datoms_list : index_context -> db -> index -> ?e:entity_id -> ?a:attr -> ?v:value -> ?tx:tx -> unit -> datom list
+val entity_attr_datoms : db -> entity_id -> attr -> datom list
 val datoms_ref : index_context -> db -> index -> ?e:entity_ref -> ?a:attr -> ?v:value -> ?tx:tx -> unit -> datom Seq.t
 val find_datom : index_context -> db -> index -> ?e:entity_id -> ?a:attr -> ?v:value -> ?tx:tx -> unit -> datom option
 val find_datom_ref : index_context -> db -> index -> ?e:entity_ref -> ?a:attr -> ?v:value -> ?tx:tx -> unit -> datom option

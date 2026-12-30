@@ -68,7 +68,7 @@ let empty_index index =
 let build_index index datoms =
   let cmp = Util.compare_datom index in
   let items = Array.of_list datoms in
-  Array.sort cmp items;
+  Array.stable_sort cmp items;
   PSet.of_sorted_array_by ~cmp items
 
 let duplicate_datoms datoms =
@@ -108,29 +108,118 @@ let build_avet_index schema datoms =
   |> List.filter (fun d -> Schema.schema_attr_is_avet_accessible schema d.a)
   |> build_index Avet
 
-let datoms_by_attr datoms =
-  let table = Hashtbl.create 1024 in
-  List.iter
-    (fun datom ->
-      let existing = Option.value (Hashtbl.find_opt table datom.a) ~default:[] in
-      Hashtbl.replace table datom.a (datom :: existing))
-    datoms;
-  Hashtbl.iter (fun attr datoms -> Hashtbl.replace table attr (List.rev datoms)) table;
-  table
+(* The persisted comparator orders numbers before text and dates after
+   text, but compares dates and numbers numerically. In a mixed attribute
+   an equal-value run can therefore be split across arbitrary pages. *)
+let note_kind kinds = function
+  | String _ | Regex _ -> (match kinds with Dates | Mixed -> Mixed | _ -> Text)
+  | Instant _ -> (match kinds with Text | Mixed -> Mixed | _ -> Dates)
+  | _ -> kinds
 
-let invalidate_attr_tables db =
-  if
-    Hashtbl.length db.aevt_by_attr = 0
-    && Hashtbl.length db.avet_by_attr = 0
-    && Hashtbl.length db.eavt_entity_memo = 0
-  then db
-  else
-    { db with
-      aevt_by_attr = Hashtbl.create 0
-    ; avet_by_attr = Hashtbl.create 0
-  ; eavt_entity_memo = Hashtbl.create 0
-  ; avet_scan_memo = Hashtbl.create 0
-    }
+let iter_avet_attr index attr visit =
+  let bound = datom ~e:0 ~a:attr ~v:Nil () in
+  let cmp l r = Util.compare_attr l.a r.a in
+  Query_timeout.iter_range ~from_:bound ~to_:bound ~cmp visit index
+
+(* Only the transient lookup index groups dates with numbers. Never use
+   this comparator to build, modify or persist the physical index. *)
+let lookup_value = function Instant n -> Int64 n | v -> v
+
+let lookup_cmp l r =
+  let c = Util.compare_value (lookup_value l.v) (lookup_value r.v) in
+  if c <> 0 then c else
+    let c = Int.compare l.e r.e in
+    if c <> 0 then c else Int.compare l.tx r.tx
+
+let lookup_scalar = function
+  | String _ | Regex _ | Instant _ | Float _ | Int64 _ | Ref _ -> true
+  | _ -> false
+
+let copy_order order =
+  { order with kinds = order.kinds }
+
+let note_add order d =
+  (match d.v with
+   | String _ | Regex _ | Instant _ ->
+     (match Attr_map.find_opt d.a order.kinds with
+      | None when not order.complete -> ()
+      | previous ->
+        let old = Option.value previous ~default:No_text_or_dates in
+        let next = note_kind old d.v in
+        if old <> next then order.kinds <- Attr_map.add d.a next order.kinds)
+   | _ -> ());
+  if not (Attr_map.is_empty order.positions) then
+    order.positions <- Attr_map.remove d.a order.positions;
+  if lookup_scalar d.v then
+    match Attr_map.find_opt d.a order.by_value with
+    | Some index -> order.by_value <- Attr_map.add d.a (PSet.add d index) order.by_value
+    | None -> ()
+
+let order_after_adds order datoms =
+  let order = copy_order order in
+  List.iter (note_add order) datoms;
+  order
+
+let avet_needs_filter db attr value =
+  lookup_scalar value &&
+  let order = db.avet_order in
+  let kinds =
+    match Attr_map.find_opt attr order.kinds with
+    | Some kinds -> kinds
+    | None when order.complete -> No_text_or_dates
+    | None ->
+      let kinds = ref No_text_or_dates in
+      iter_avet_attr db.avet_index attr (fun d -> kinds := note_kind !kinds d.v);
+      order.kinds <- Attr_map.add attr !kinds order.kinds;
+      !kinds
+  in
+  match kinds, value with
+  | Mixed, _ | Text, Instant _ | Dates, (String _ | Regex _) -> true
+  | _ -> false
+
+let mixed_avet_matches db attr value =
+  let order = db.avet_order in
+  let index =
+    match Attr_map.find_opt attr order.by_value with
+    | Some index -> index
+    | None ->
+      let index = ref (PSet.empty_by ~cmp:lookup_cmp ()) in
+      iter_avet_attr db.avet_index attr (fun d ->
+        if d.a = attr && lookup_scalar d.v then index := PSet.add d !index);
+      order.by_value <- Attr_map.add attr !index order.by_value;
+      !index
+  in
+  let bound = datom ~e:0 ~a:attr ~v:value () in
+  let cmp l r = Util.compare_value (lookup_value l.v) (lookup_value r.v) in
+  PSet.slice ~from_:bound ~to_:bound ~cmp index
+
+let remove_avet order active avet =
+  let next = PSet.remove active avet in
+  let next =
+    if next != avet then next
+    else
+      (* Deletions preserve relative order. Reuse these positions until
+         the next insertion into this attribute, even across transactions. *)
+      let ranks =
+        match Attr_map.find_opt active.a order.positions with
+        | Some ranks -> ranks
+        | None ->
+          let ranks = Hashtbl.create 32 in
+          iter_avet_attr avet active.a (fun d -> Hashtbl.add ranks d (Hashtbl.length ranks));
+          order.positions <- Attr_map.add active.a ranks order.positions;
+          ranks
+      in
+      let cmp l r =
+        let c = Util.compare_attr l.a r.a in
+        if c <> 0 then c else Int.compare (Hashtbl.find ranks l) (Hashtbl.find ranks r)
+      in
+      if Hashtbl.mem ranks active then PSet.remove_by ~cmp active avet else avet
+  in
+  (match Attr_map.find_opt active.a order.by_value with
+   | Some index when lookup_scalar active.v ->
+     order.by_value <- Attr_map.add active.a (PSet.remove active index) order.by_value
+   | _ -> ());
+  next
 
 let set_indexes_from_datoms db datoms =
   let eavt_index = build_index Eavt datoms in
@@ -149,11 +238,12 @@ let set_indexes_from_datoms db datoms =
   let max_datom_e = List.fold_left (fun max_e d -> max max_e d.e) 0 datoms in
   { db with
     storage_snapshot = None
+  ; avet_order = order_after_adds (avet_order ~complete:true) datoms
   ; eavt_index
   ; aevt_index
   ; avet_index
-  ; aevt_by_attr = datoms_by_attr (PSet.to_list aevt_index)
-  ; avet_by_attr = datoms_by_attr (PSet.to_list avet_index)
+  ; aevt_by_attr = Hashtbl.create 0
+  ; avet_by_attr = Hashtbl.create 0
   ; eavt_entity_memo = Hashtbl.create 0
   ; avet_scan_memo = Hashtbl.create 0
   ; duplicate_datoms
@@ -171,60 +261,24 @@ let eavt_datoms db =
 let refresh_indexes db =
   set_indexes_from_datoms db (eavt_datoms db)
 
-let add_datoms_to_index include_datom datoms index_set =
-  List.fold_left
-    (fun index_set datom ->
-      if include_datom datom then PSet.add datom index_set else index_set)
-    index_set
-    datoms
+let compare_eavt_datom = Util.compare_datom Eavt
+let compare_aevt_datom = Util.compare_datom Aevt
+let compare_avet_datom = Util.compare_datom Avet
 
-let refresh_indexes_with_added_datoms db added_datoms =
-  let max_datom_e = List.fold_left (fun max_e d -> max max_e d.e) db.max_datom_e added_datoms in
-  { db with
-    eavt_index = add_datoms_to_index (fun _ -> true) added_datoms db.eavt_index
-  ; aevt_index = add_datoms_to_index (fun _ -> true) added_datoms db.aevt_index
-  ; avet_index =
-      add_datoms_to_index
-        (fun d -> Schema.schema_attr_is_avet_accessible db.schema d.a)
-        added_datoms
-        db.avet_index
-  ; duplicate_datoms = db.duplicate_datoms
-  ; duplicate_aevt_datoms = db.duplicate_aevt_datoms
-  ; duplicate_avet_datoms = db.duplicate_avet_datoms
-  ; duplicate_eavt_by_entity = db.duplicate_eavt_by_entity
-  ; duplicate_aevt_by_attr = db.duplicate_aevt_by_attr
-  ; duplicate_avet_by_attr = db.duplicate_avet_by_attr
-  ; max_datom_e
-  }
-  |> invalidate_attr_tables
+let array_is_sorted cmp arr =
+  let n = Array.length arr in
+  let rec loop i =
+    if i >= n then true
+    else if cmp arr.(i - 1) arr.(i) <= 0 then loop (i + 1)
+    else false
+  in
+  loop 1
 
-let find_active_datom_by_fact db datom =
-  let bound = { datom with tx = tx0; added = true } in
-  let compare_to_fact left right =
-    let cmp = compare left.e right.e in
-    if cmp <> 0 then cmp
-    else
-      let cmp = Util.compare_attr left.a right.a in
-      if cmp <> 0 then cmp else Util.compare_value left.v right.v
-  in
-  let cmp left right =
-    if right == bound then
-      compare_to_fact left right
-    else
-      Util.compare_datom Eavt left right
-  in
-  let duplicate_matches =
-    Option.value (Hashtbl.find_opt db.duplicate_eavt_by_entity datom.e) ~default:[]
-    |> List.filter (fun active -> active.a = datom.a && value_equal active.v datom.v)
-  in
-  match PSet.slice ~from_:bound ~to_:bound ~cmp db.eavt_index @ duplicate_matches with
-  | [] -> None
-  | first :: rest ->
-    Some
-      (List.fold_left
-         (fun best d -> if Util.compare_datom Eavt d best < 0 then d else best)
-         first
-         rest)
+(* The set keeps the first datom on a comparator tie. Stable batch sorts
+   keep that representative consistent across all three indexes. *)
+let sort_array_if_needed cmp arr =
+  if Array.length arr > 1 && not (array_is_sorted cmp arr) then
+    Array.stable_sort cmp arr
 
 (* Index mutations must not carry memoized scan results into the new db
    value: entries captured before the mutation would be stale. The tables
@@ -239,17 +293,306 @@ let with_fresh_scan_memos db =
   ; avet_scan_memo = Hashtbl.create 0
   }
 
-let add_datom_to_indexes db datom =
-  { (with_fresh_scan_memos db) with
-    eavt_index = PSet.add datom db.eavt_index
-  ; aevt_index = PSet.add datom db.aevt_index
-  ; avet_index =
+let compare_eavt_same_e left right =
+  let cmp = Util.compare_attr left.a right.a in
+  if cmp <> 0 then cmp
+  else
+    let cmp = Util.compare_value left.v right.v in
+    if cmp <> 0 then cmp else Int.compare left.tx right.tx
+
+let compare_aevt_same_a left right =
+  let cmp = Int.compare left.e right.e in
+  if cmp <> 0 then cmp
+  else
+    let cmp = Util.compare_value left.v right.v in
+    if cmp <> 0 then cmp else Int.compare left.tx right.tx
+
+let compare_avet_same_a left right =
+  let cmp = Util.compare_value left.v right.v in
+  if cmp <> 0 then cmp
+  else
+    let cmp = Int.compare left.e right.e in
+    if cmp <> 0 then cmp else Int.compare left.tx right.tx
+
+let array_range_is_sorted cmp arr start len =
+  let stop = start + len in
+  let rec loop i =
+    if i >= stop then true
+    else if cmp (Array.unsafe_get arr (i - 1)) (Array.unsafe_get arr i) <= 0 then loop (i + 1)
+    else false
+  in
+  len <= 1 || loop (start + 1)
+
+let insertion_sort_range cmp arr start stop =
+  for i = start + 1 to stop - 1 do
+    let key = Array.unsafe_get arr i in
+    let j = ref (i - 1) in
+    while !j >= start && cmp (Array.unsafe_get arr !j) key > 0 do
+      Array.unsafe_set arr (!j + 1) (Array.unsafe_get arr !j);
+      decr j
+    done;
+    Array.unsafe_set arr (!j + 1) key
+  done
+
+let sort_eavt_array arr =
+  let n = Array.length arr in
+  if n <= 1 then ()
+  else
+    let rec e_nondecreasing i =
+      if i >= n then true
+      else if (Array.unsafe_get arr (i - 1)).e <= (Array.unsafe_get arr i).e then
+        e_nondecreasing (i + 1)
+      else false
+    in
+    if e_nondecreasing 1 then (
+      let i = ref 0 in
+      while !i < n do
+        let e = (Array.unsafe_get arr !i).e in
+        let j = ref (!i + 1) in
+        while !j < n && (Array.unsafe_get arr !j).e = e do
+          incr j
+        done;
+        let run_len = !j - !i in
+        if run_len > 1 then (
+          if run_len <= 32 then insertion_sort_range compare_eavt_same_e arr !i !j
+          else (
+            let sub = Array.sub arr !i run_len in
+            Array.stable_sort compare_eavt_same_e sub;
+            Array.blit sub 0 arr !i run_len));
+        i := !j
+      done)
+    else
+      sort_array_if_needed compare_eavt_datom arr
+
+let add_datom_batch_to_indexes db datoms =
+  let db = { db with avet_order = order_after_adds db.avet_order datoms } in
+  match datoms with
+  | [] -> db
+  | [ datom ] ->
+    let avet_index =
       if Schema.schema_attr_is_avet_accessible db.schema datom.a then
         PSet.add datom db.avet_index
       else
         db.avet_index
-  ; max_datom_e = max db.max_datom_e datom.e
-  }
+    in
+    { db with
+      eavt_index = PSet.add datom db.eavt_index
+    ; aevt_index = PSet.add datom db.aevt_index
+    ; avet_index
+    ; max_datom_e = max db.max_datom_e datom.e
+    ; aevt_by_attr = Hashtbl.create 0
+    ; avet_by_attr = Hashtbl.create 0
+    ; eavt_entity_memo = Hashtbl.create 0
+    ; avet_scan_memo = Hashtbl.create 0
+    }
+  | _ ->
+    (* A mixed attribute can compare cyclically. Preserve transaction order
+       for its insertions, including after a cold restore with unknown kinds.
+       Do not scan persisted pages to decide whether batching is safe. *)
+    let needs_sequential attr =
+      match Attr_map.find_opt attr db.avet_order.kinds with
+      | Some Mixed -> true
+      | Some _ -> false
+      | None -> not db.avet_order.complete
+    in
+    let add_one set d = PSet.add d set in
+    let all_arr = Array.of_list datoms in
+    let n = Array.length all_arr in
+    let max_datom_e = ref db.max_datom_e in
+    let sort_directly () =
+      let avet_count = ref 0 in
+      for i = 0 to n - 1 do
+        let d = Array.unsafe_get all_arr i in
+        if d.e > !max_datom_e then max_datom_e := d.e;
+        if Schema.schema_attr_is_avet_accessible db.schema d.a then incr avet_count
+      done;
+      let avet_index =
+        let m = !avet_count in
+        if m = 0 then db.avet_index
+        else if m = 1 then
+          let rec find_one i =
+            let d = Array.unsafe_get all_arr i in
+            if Schema.schema_attr_is_avet_accessible db.schema d.a then d
+            else find_one (i + 1)
+          in
+          PSet.add (find_one 0) db.avet_index
+        else (
+          let avet_arr = Array.make m (Array.unsafe_get all_arr 0) in
+          let w = ref 0 in
+          for i = 0 to n - 1 do
+            let d = Array.unsafe_get all_arr i in
+            if Schema.schema_attr_is_avet_accessible db.schema d.a then (
+              Array.unsafe_set avet_arr !w d;
+              incr w)
+          done;
+          if Array.exists (fun d -> needs_sequential d.a) avet_arr then
+            Array.fold_left add_one db.avet_index avet_arr
+          else (
+            sort_array_if_needed compare_avet_datom avet_arr;
+            PSet.add_sorted_array avet_arr db.avet_index))
+      in
+      sort_eavt_array all_arr;
+      let eavt_index = PSet.add_sorted_array all_arr db.eavt_index in
+      sort_array_if_needed compare_aevt_datom all_arr;
+      let aevt_index = PSet.add_sorted_array all_arr db.aevt_index in
+      { db with
+        eavt_index
+      ; aevt_index
+      ; avet_index
+      ; max_datom_e = !max_datom_e
+      ; aevt_by_attr = Hashtbl.create 0
+      ; avet_by_attr = Hashtbl.create 0
+      ; eavt_entity_memo = Hashtbl.create 0
+      ; avet_scan_memo = Hashtbl.create 0
+      }
+    in
+    if n < 256 then sort_directly ()
+    else (
+      (* Bucket by attribute name so AEVT/AVET sorting compares each distinct
+         attribute name only once and never re-compares attributes inside
+         per-bucket sorts. *)
+      let counts : (attr, int ref * bool) Hashtbl.t = Hashtbl.create 32 in
+      let attrs_rev = ref [] in
+      let avet_total = ref 0 in
+      for i = 0 to n - 1 do
+        let d = Array.unsafe_get all_arr i in
+        if d.e > !max_datom_e then max_datom_e := d.e;
+        match Hashtbl.find_opt counts d.a with
+        | Some (cnt, is_avet) ->
+          incr cnt;
+          if is_avet then incr avet_total
+        | None ->
+          let is_avet = Schema.schema_attr_is_avet_accessible db.schema d.a in
+          Hashtbl.add counts d.a (ref 1, is_avet);
+          attrs_rev := d.a :: !attrs_rev;
+          if is_avet then incr avet_total
+      done;
+      let sorted_attrs = Array.of_list !attrs_rev in
+      Array.sort Util.compare_attr sorted_attrs;
+      let n_attrs = Array.length sorted_attrs in
+      (* Distinct strings such as "a" and "/a" can compare equal. Their
+         datoms must interleave by entity and value, even on a bucket sort. *)
+      let rec tied_attrs i =
+        i < n_attrs
+        && (Util.compare_attr sorted_attrs.(i - 1) sorted_attrs.(i) = 0 || tied_attrs (i + 1))
+      in
+      if tied_attrs 1 then sort_directly ()
+      else
+      let aevt_starts = Array.make n_attrs 0 in
+      let aevt_lens = Array.make n_attrs 0 in
+      let aevt_cursors = Array.make n_attrs 0 in
+      let avet_buckets = Array.make n_attrs [||] in
+      let avet_cursors = Array.make n_attrs 0 in
+      let attr_slot : (attr, int) Hashtbl.t = Hashtbl.create (n_attrs * 2) in
+      let dummy = Array.unsafe_get all_arr 0 in
+      let offset = ref 0 in
+      for idx = 0 to n_attrs - 1 do
+        let attr = Array.unsafe_get sorted_attrs idx in
+        let cnt_ref, is_avet = Hashtbl.find counts attr in
+        let len = !cnt_ref in
+        Hashtbl.add attr_slot attr idx;
+        Array.unsafe_set aevt_starts idx !offset;
+        Array.unsafe_set aevt_lens idx len;
+        Array.unsafe_set aevt_cursors idx !offset;
+        offset := !offset + len;
+        if is_avet then Array.unsafe_set avet_buckets idx (Array.make len dummy)
+      done;
+      let aevt_arr = Array.make n dummy in
+      for i = 0 to n - 1 do
+        let d = Array.unsafe_get all_arr i in
+        let idx = Hashtbl.find attr_slot d.a in
+        let pos = Array.unsafe_get aevt_cursors idx in
+        Array.unsafe_set aevt_arr pos d;
+        Array.unsafe_set aevt_cursors idx (pos + 1);
+        let ab = Array.unsafe_get avet_buckets idx in
+        if Array.length ab > 0 then (
+          let apos = Array.unsafe_get avet_cursors idx in
+          Array.unsafe_set ab apos d;
+          Array.unsafe_set avet_cursors idx (apos + 1))
+      done;
+      for idx = 0 to n_attrs - 1 do
+        let start = Array.unsafe_get aevt_starts idx in
+        let len = Array.unsafe_get aevt_lens idx in
+        if not (array_range_is_sorted compare_aevt_same_a aevt_arr start len) then (
+          let sub = Array.sub aevt_arr start len in
+          Array.stable_sort compare_aevt_same_a sub;
+          Array.blit sub 0 aevt_arr start len)
+      done;
+      let avet_index =
+        let m = !avet_total in
+        if m = 0 then db.avet_index
+        else (
+          let avet_arr = Array.make m dummy in
+          let sequential = ref db.avet_index in
+          let w = ref 0 in
+          for idx = 0 to n_attrs - 1 do
+            let ab = Array.unsafe_get avet_buckets idx in
+            let len = Array.length ab in
+            if len > 0 then
+              if needs_sequential sorted_attrs.(idx) then
+                sequential := Array.fold_left add_one !sequential ab
+              else (
+                sort_array_if_needed compare_avet_same_a ab;
+                Array.blit ab 0 avet_arr !w len;
+                w := !w + len)
+          done;
+          if !w = 0 then !sequential
+          else
+            let batch = if !w = m then avet_arr else Array.sub avet_arr 0 !w in
+            PSet.add_sorted_array batch !sequential)
+      in
+      let aevt_index = PSet.add_sorted_array aevt_arr db.aevt_index in
+      sort_eavt_array all_arr;
+      let eavt_index = PSet.add_sorted_array all_arr db.eavt_index in
+      { db with
+        eavt_index
+      ; aevt_index
+      ; avet_index
+      ; max_datom_e = !max_datom_e
+      ; aevt_by_attr = Hashtbl.create 0
+      ; avet_by_attr = Hashtbl.create 0
+      ; eavt_entity_memo = Hashtbl.create 0
+      ; avet_scan_memo = Hashtbl.create 0
+      })
+
+let refresh_indexes_with_added_datoms db added_datoms =
+  add_datom_batch_to_indexes db added_datoms
+
+let find_active_datom_by_fact_in db eavt_index datom =
+  let bound = { datom with tx = tx0; added = true } in
+  let compare_to_fact left right =
+    let cmp = compare left.e right.e in
+    if cmp <> 0 then cmp
+    else
+      let cmp = Util.compare_attr left.a right.a in
+      if cmp <> 0 then cmp else Util.compare_value left.v right.v
+  in
+  let cmp left right =
+    if right == bound then
+      compare_to_fact left right
+    else if left == bound then
+      -(compare_to_fact right left)
+    else
+      Util.compare_datom Eavt left right
+  in
+  let duplicate_matches =
+    if db.duplicate_datoms = [] then []
+    else
+      Option.value (Hashtbl.find_opt db.duplicate_eavt_by_entity datom.e) ~default:[]
+      |> List.filter (fun active -> active.a = datom.a && value_equal active.v datom.v)
+  in
+  let primary =
+    PSet.slice ~from_:bound ~to_:bound ~cmp eavt_index
+    |> List.filter (fun d -> d.a = datom.a)
+  in
+  match primary @ duplicate_matches with
+  | [] -> None
+  | first :: rest ->
+    Some
+      (List.fold_left
+         (fun best d -> if Util.compare_datom Eavt d best < 0 then d else best)
+         first
+         rest)
 
 let remove_facts_from_duplicate_tables db actives =
   (* Retraction removes the fact entirely, so every stored copy — including
@@ -295,26 +638,43 @@ let remove_facts_from_duplicate_tables db actives =
       }
 
 let refresh_indexes_with_tx_data db tx_data =
-  let db, removed_actives =
-    List.fold_left
-      (fun (db, removed) datom ->
-        if datom.added then
-          add_datom_to_indexes db datom, removed
-        else
-          match find_active_datom_by_fact db datom with
-          | None -> db, removed
-          | Some active ->
-            ( { (with_fresh_scan_memos db) with
-                eavt_index = PSet.remove active db.eavt_index
-              ; aevt_index = PSet.remove active db.aevt_index
-              ; avet_index = PSet.remove active db.avet_index
-              }
-            , active :: removed ))
-      (db, [])
-      tx_data
-  in
-  let db = remove_facts_from_duplicate_tables db removed_actives in
-  invalidate_attr_tables db
+  match tx_data with
+  | [] -> db
+  | _ when List.for_all (fun d -> d.added) tx_data ->
+    add_datom_batch_to_indexes db tx_data
+  | _ ->
+    let order = copy_order db.avet_order in
+    let eavt, aevt, avet, max_datom_e, removed_actives =
+      List.fold_left
+        (fun (eavt, aevt, avet, max_e, removed) datom ->
+          if datom.added then
+            let avet =
+              if Schema.schema_attr_is_avet_accessible db.schema datom.a then (
+                note_add order datom;
+                PSet.add datom avet)
+              else avet
+            in
+            PSet.add datom eavt, PSet.add datom aevt, avet, max max_e datom.e, removed
+          else
+            match find_active_datom_by_fact_in db eavt datom with
+            | None -> eavt, aevt, avet, max_e, removed
+            | Some active ->
+              (* The fact may have been indexed under a previous schema. *)
+              let avet = remove_avet order active avet in
+              PSet.remove active eavt, PSet.remove active aevt, avet, max_e, active :: removed)
+        (db.eavt_index, db.aevt_index, db.avet_index, db.max_datom_e, [])
+        tx_data
+    in
+    let db =
+      { (with_fresh_scan_memos db) with
+        avet_order = order
+      ; eavt_index = eavt
+      ; aevt_index = aevt
+      ; avet_index = avet
+      ; max_datom_e
+      }
+    in
+    remove_facts_from_duplicate_tables db removed_actives
 
 let with_datoms db datoms =
   set_indexes_from_datoms db datoms
@@ -322,6 +682,7 @@ let with_datoms db datoms =
 let empty_db context ?(schema = []) ?storage () =
   let schema = Schema.validate_schema schema in
   { db_uid = context.next_db_uid ()
+  ; avet_order = avet_order ~complete:true
   ; schema
   ; eavt_index = empty_index Eavt
   ; aevt_index = empty_index Aevt
@@ -355,6 +716,7 @@ let init_db context ?(schema = []) ?storage datoms =
   in
   let max_tx = List.fold_left (fun max_tx d -> max max_tx d.tx) tx0 datoms in
   { db_uid = context.next_db_uid ()
+  ; avet_order = avet_order ~complete:true
   ; schema
   ; eavt_index = empty_index Eavt
   ; aevt_index = empty_index Aevt
@@ -552,7 +914,7 @@ let matches maybe expected =
   | None -> true
   | Some actual -> actual = expected
 
-let values_compare_equal context actual expected =
+let values_compare_equal compare_value actual expected =
   match actual, expected with
   | Nil, Nil -> true
   | Int64 actual, Int64 expected ->
@@ -572,12 +934,12 @@ let values_compare_equal context actual expected =
   | Bool actual, Bool expected -> actual = expected
   | Instant actual, Instant expected -> actual = expected
   | TxRef, TxRef -> true
-  | _ -> context.compare_value actual expected = 0
+  | _ -> compare_value actual expected = 0
 
 let matches_value context maybe expected =
   match maybe with
   | None -> true
-  | Some actual -> values_compare_equal context actual expected
+  | Some actual -> values_compare_equal context.compare_value actual expected
 
 type bound_fields =
   { bound_e : bool
@@ -797,6 +1159,35 @@ let eavt_attribute_slice context db bound =
   let by_attr = exact_prefix_slice_cmp context Eavt bound (fields ~e:true ~a:true ()) in
   PSet.slice_seq ~from_:bound ~to_:bound ~cmp:by_attr (stored_index db Eavt)
 
+let entity_attr_datoms db entity_id attr =
+  let bound = { e = entity_id; a = attr; v = Nil; tx = tx0; added = true } in
+  let cmp left right =
+    if right == bound then (
+      let c = compare left.e right.e in
+      if c <> 0 then c else Util.compare_attr left.a right.a)
+    else if left == bound then (
+      let c = compare right.e left.e in
+      if c <> 0 then -c else -Util.compare_attr right.a left.a)
+    else
+      Util.compare_datom Eavt left right
+  in
+  let primary =
+    PSet.slice ~from_:bound ~to_:bound ~cmp db.eavt_index
+    |> List.filter (fun d -> d.a = attr)
+  in
+  let merged =
+    if db.duplicate_datoms = [] then primary
+    else
+      let dups =
+        Option.value (Hashtbl.find_opt db.duplicate_eavt_by_entity entity_id) ~default:[]
+        |> List.filter (fun d -> d.a = attr)
+      in
+      if dups = [] then primary else merge_sorted_datoms Eavt primary dups
+  in
+  match db.filter_pred with
+  | None -> merged
+  | Some pred -> List.filter pred merged
+
 let exact_eavt_values context db bound cmp =
   eavt_attribute_slice context db bound
   |> PSet.to_seq
@@ -807,6 +1198,11 @@ let exact_prefix_datoms context db index e a v tx =
   | None -> None
   | Some (bound, bound_fields) ->
     (match index, e, a, v, tx with
+     | Avet, _, Some attr, Some value, _ when avet_needs_filter db attr value ->
+       let matches = mixed_avet_matches db attr value in
+       let duplicates = duplicate_attr_datoms db Avet attr
+         |> List.filter (fun d -> Util.compare_value d.v value = 0) in
+       Some (List.to_seq (merge_sorted_datoms Avet matches duplicates))
      | (Aevt | Avet), None, Some attr, None, None when db.duplicate_datoms <> [] ->
        let indexed = primary_attr_datoms db index attr in
        let duplicates = duplicate_attr_datoms db index attr in
@@ -849,21 +1245,32 @@ let exact_prefix_datoms_list context db index e a v tx =
   | Some (bound, bound_fields) ->
     let cmp = exact_prefix_slice_cmp context index bound bound_fields in
     (match db.duplicate_datoms with
+     | [] when index = Avet && bound_fields.bound_v && avet_needs_filter db bound.a bound.v ->
+       Some (mixed_avet_matches db bound.a bound.v)
      | [] ->
        (match index, e, a, v, tx with
         | Eavt, Some _, Some _, Some _, _ ->
           Some (exact_eavt_values context db bound cmp |> List.of_seq)
         | Eavt, Some eid, None, _, _ ->
-          Some
-            (memoized_entity_scan context db eid
-             |> Seq.filter (fun datom -> cmp datom bound = 0)
-             |> List.of_seq)
+          (match Hashtbl.find_opt db.eavt_entity_memo eid with
+           | Some (Scan_cached datoms) ->
+             Some (List.filter (fun datom -> cmp datom bound = 0) datoms)
+           | Some Scan_large ->
+             Some (PSet.slice ~from_:bound ~to_:bound ~cmp (stored_index db Eavt))
+           | _ ->
+             Some
+               (memoized_entity_scan context db eid
+                |> Seq.filter (fun datom -> cmp datom bound = 0)
+                |> List.of_seq))
         | Avet, None, Some attr, Some value, None ->
-          Some (memoized_avet_scan context db attr value |> List.of_seq)
+          (match Hashtbl.find_opt db.avet_scan_memo (attr, value) with
+           | Some (Scan_cached datoms) -> Some datoms
+           | Some Scan_large ->
+             Some (PSet.slice ~from_:bound ~to_:bound ~cmp (stored_index db Avet))
+           | _ ->
+             Some (memoized_avet_scan context db attr value |> List.of_seq))
         | _ ->
-          Some
-            ((PSet.slice_seq ~from_:bound ~to_:bound ~cmp (stored_index db index))
-             |> PSet.seq_to_list))
+          Some (PSet.slice ~from_:bound ~to_:bound ~cmp (stored_index db index)))
      | _ ->
        exact_prefix_datoms context db index e a v tx
        |> Option.map List.of_seq)
@@ -1036,6 +1443,9 @@ let fold_index_datoms f init context db index e a v tx =
       acc
   in
   match db.duplicate_datoms, exact_prefix_bound index e a prefix_v prefix_tx with
+  | [], Some (bound, bound_fields) when index = Avet && bound_fields.bound_v
+                                      && avet_needs_filter db bound.a bound.v ->
+    List.fold_left (Query_timeout.fold fold_matching) init (mixed_avet_matches db bound.a bound.v)
   | [], Some (bound, bound_fields) ->
     let seq =
       if index = Eavt && bound_fields.bound_v then

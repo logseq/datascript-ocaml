@@ -29,6 +29,14 @@ let fold f =
   | None -> f
   | Some deadline -> fun acc row -> tick deadline; f acc row
 
+let iter_range ~from_ ~to_ ~cmp f index =
+  let visit =
+    match current () with
+    | None -> f
+    | Some deadline -> fun datom -> tick deadline; f datom
+  in
+  Persistent_sorted_set.iter_range ~from_ ~to_ ~cmp visit index
+
 let checked deadline execute arg =
   check_deadline deadline;
   let result = execute arg in

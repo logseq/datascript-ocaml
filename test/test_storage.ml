@@ -830,6 +830,127 @@ let test_storage__test_empty_and_missing_count_metadata () =
    | exception Invalid_argument _ -> ()
    | _ -> failwith "negative current snapshot count must be rejected")
 
+let test_selective_join_without_counts () =
+  let storage = memory_storage () in
+  let facts =
+    datom ~e:1 ~a:"friend" ~v:(Ref 2) ()
+    :: datom ~e:2 ~a:"rare" ~v:(String "yes") ()
+    :: List.init 4096 (fun i -> datom ~e:(100 + i) ~a:"other" ~v:(Int64 7L) ())
+  in
+  let schema = ["friend", { indexed with value_type = Some RefType }] in
+  ignore (store ~storage (init_db ~schema facts));
+  map_storage_root storage (fun root ->
+    { root with storage_eavt_metadata = None; storage_aevt_metadata = None; storage_avet_metadata = None });
+  let measured, reads = restore_counting_storage storage in
+  let db = Option.get (restore measured) in
+  reads := [];
+  let rows = q_string db "[:find ?friend ?v :where [1 :friend ?friend] [?friend :rare ?v]]" in
+  if rows <> [[Result_entity 2; Result_value (String "yes")]] then
+    failwith "selective join lost the reference target";
+  assert_int_at_most "planning a selective join must not count the entire index" 32 (List.length !reads)
+
+let test_dense_queries_after_restoring_tx_subject () =
+  let storage = memory_storage () in
+  let ids = tx0 + 1 :: List.init 255 (fun i -> i + 1) in
+  let facts =
+    datom ~e:(tx0 + 1) ~a:"hidden" ~v:(Bool true) ()
+    :: List.concat_map (fun e ->
+         [datom ~e ~a:"seed" ~v:(Bool true) (); datom ~e ~a:"n" ~v:(Int64 1L) ()]) ids
+  in
+  ignore (store ~storage (init_db ~schema:["seed", indexed] facts));
+  let db = Option.get (restore storage) in
+  List.iter (fun (expected, query) ->
+    assert_equal_int query expected (List.length (q db (parse_query_string query))))
+    [255, "[:find ?e :where [?e :seed true] (not [?e :hidden _])]"
+    ;256, "[:find ?e ?n :where [?e :seed true] [?e :n ?n]]"
+    ;256, "[:find ?e ?n :where [?e :seed true] [?e :n ?n] [(> ?n 0)]]"]
+
+let test_mixed_index_edits () =
+  let schema = ["x", indexed] in
+  let values = [| Int64 9L; String "m"; Instant 1L |] in
+  let facts = List.init 384 (fun i -> i + 1, values.(i mod 3)) in
+  let check db expected =
+    List.iter (fun index ->
+      let actual = datoms db index () |> List.map (fun d -> d.e, d.v) |> List.sort compare in
+      if actual <> expected then failwith "mixed index differs from live facts")
+      [Eavt; Aevt; Avet];
+    Array.iter (fun v ->
+      let ids = List.filter_map (fun (e, value) -> if value = v then Some e else None) expected in
+      if List.map (fun d -> d.e) (datoms db Avet ~a:"x" ~v ()) <> ids then
+        failwith "mixed AVET lookup differs from live facts") values
+  in
+  let run apply =
+    let storage = memory_storage () in
+    let reopen db expected =
+      check db expected;
+      ignore (store ~storage db);
+      let db = Option.get (restore storage) in
+      check db expected;
+      db
+    in
+    let adds = List.map (fun (e, v) -> Add (Entity_id e, "x", v)) facts in
+    let db = reopen (apply adds (empty_db ~schema ())) facts in
+    let removed, remaining = List.partition (fun (e, _) -> e mod 2 = 0) facts in
+    let ops = List.map (fun (e, v) -> Retract (Entity_id e, "x", Some v)) removed in
+    let changed = apply ops db in
+    check changed remaining;
+    check db facts;
+    let readded = apply [Add (Entity_id 2, "x", String "m")] changed in
+    let expected = List.sort compare ((2, String "m") :: remaining) in
+    check readded expected;
+    check changed remaining;
+    ignore (reopen (apply [Retract (Entity_id 2, "x", None)] readded) remaining)
+  in
+  run (fun ops db -> db_with ops db);
+  run (fun ops db -> List.fold_left (fun db op -> db_with [op] db) db ops)
+
+let test_indexed_negation_reads_only_matching_values () =
+  let storage = memory_storage () in
+  let facts =
+    List.init 4096 (fun i ->
+      let e = i + 1 in
+      let score = datom ~e ~a:"score" ~v:(if e = 2 then Instant 1L else Int64 (Int64.of_int e)) () in
+      if e <= 256 then [score; datom ~e ~a:"chosen" ~v:(Bool true) ()] else [score])
+    |> List.concat
+  in
+  ignore (store ~storage (init_db ~schema:["chosen", indexed; "score", indexed] facts));
+  let measured, reads = restore_counting_storage storage in
+  let db = Option.get (restore measured) in
+  reads := [];
+  let query = parse_query_string "[:find ?e :where [?e :chosen true] (not [?e :score 1])]" in
+  let rows = q db query |> List.sort compare in
+  if rows <> List.init 254 (fun i -> [Result_entity (i + 3)]) then
+    failwith "indexed negation must exclude both AVET matches";
+  assert_int_at_most "indexed negation should skip unrelated scores" 32 (List.length !reads)
+
+let test_query_timeout_during_index_scan () =
+  let storage = memory_storage () in
+  let facts =
+    List.init 4096 (fun i ->
+      [ datom ~e:(i + 1) ~a:"indexed" ~v:(Bool true) ()
+      ; datom ~e:(i + 1) ~a:"n" ~v:(Int64 7L) () ])
+    |> List.concat
+  in
+  ignore (store ~storage (init_db ~schema:["indexed", indexed] facts));
+  List.iter (fun where ->
+    let reads = ref 0 and querying = ref false in
+    let storage_restore addr =
+      if !querying then (
+        incr reads;
+        if !reads = 1 then Unix.sleepf 0.05);
+      storage.storage_restore addr
+    in
+    let db = Option.get (restore { storage with storage_restore }) in
+    let query = "[:find ?e ?n :where [?e :indexed true] [?e :n ?n]" ^ where in
+    querying := true;
+    (match q_string db (query ^ " :timeout 10]") with
+     | exception Query_timeout _ -> ()
+     | _ -> failwith "expected the delayed index scan to time out");
+    assert_int_at_most "an expired query should stop before reading all leaves" 32 !reads;
+    querying := false;
+    assert_equal_int "next query has no deadline" 4096 (List.length (q_string db (query ^ "]"))))
+    [""; " [(> ?n 0)]"]
+
 let test_storage__test_restore_preserves_node_reference_policy () =
   List.iter
     (fun (ref_type, keyword) ->
@@ -856,6 +977,11 @@ let test_storage__test_restore_preserves_node_reference_policy () =
     [ Persistent_sorted_set.Weak, "weak"; Persistent_sorted_set.Strong, "strong" ]
 
 let () =
+  test_dense_queries_after_restoring_tx_subject ();
+  test_mixed_index_edits ();
+  test_indexed_negation_reads_only_matching_values ();
+  test_query_timeout_during_index_scan ();
+  test_selective_join_without_counts ();
   test_storage__test_restore_preserves_node_reference_policy ();
   test_storage__test_restore_keeps_snapshot_counts ();
   test_storage__test_restore_counts_after_tail ();

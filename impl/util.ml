@@ -156,39 +156,57 @@ let split_keyword keyword =
    key: replace the last '/' by '\x00' (or prepend '\x00' when the attr
    has no '/').  '\x00' sorts below every byte in an attr and below '/',
    so a shorter ns that is a prefix of the other always loses to it, and
-   a missing ns sorts first — exactly the pairwise order.  Keys are
-   memoized by attr content since index comparators see the same small
-   set of attrs over and over. *)
-(* Bounded: keyword values also flow through compare_attr, so an unlimited
-   vocabulary would grow this table without bound; past the cap, keys are
-   recomputed per call. *)
-let attr_key_tbl_cap = 65536
-module Attr_keys = Hashtbl.Make (struct
-  type t = attr
-  let equal = String.equal
-  let hash = Hashtbl.hash
-end)
+   a missing ns sorts first — exactly the pairwise order. *)
+let rec last_slash_from s i =
+  if i < 0 || String.unsafe_get s i = '/' then i
+  else last_slash_from s (i - 1)
 
-let attr_key_tbl : attr Attr_keys.t = Attr_keys.create 256
+let last_slash_index s = last_slash_from s (String.length s - 1)
 
-let attr_key attr =
-  match Attr_keys.find attr_key_tbl attr with
-  | key -> key
-  | exception Not_found ->
-    let key =
-      match String.rindex_opt attr '/' with
-      | None -> "\x00" ^ attr
-      | Some i ->
-        String.init (String.length attr) (fun j ->
-          if j = i then '\x00' else attr.[j])
-    in
-    if Attr_keys.length attr_key_tbl < attr_key_tbl_cap then
-      Attr_keys.replace attr_key_tbl attr key;
-    key
+(* Exact same total order as comparing [attr_key left] vs [attr_key right]
+   where an unnamespaced attr is ["\x00" ^ a] and a namespaced attr has its
+   last ['/'] replaced with ['\x00'], with zero allocation and zero hash
+   table lookups. *)
+let rec compare_un_vs_ns_loop left right i_r len_l n_r limit k =
+  if k >= limit then Int.compare len_l n_r
+  else
+    let cl = if k = 0 then '\x00' else String.unsafe_get left (k - 1) in
+    let cr = if k = i_r then '\x00' else String.unsafe_get right k in
+    if cl = cr then compare_un_vs_ns_loop left right i_r len_l n_r limit (k + 1)
+    else Int.compare (Char.code cl) (Char.code cr)
+
+let compare_un_vs_ns left right i_r =
+  let len_l = String.length left + 1 in
+  let n_r = String.length right in
+  let limit = if len_l < n_r then len_l else n_r in
+  compare_un_vs_ns_loop left right i_r len_l n_r limit 0
+
+let rec compare_ns_vs_ns_loop left i_l right i_r n_l n_r limit k =
+  if k >= limit then Int.compare n_l n_r
+  else
+    let cl = if k = i_l then '\x00' else String.unsafe_get left k in
+    let cr = if k = i_r then '\x00' else String.unsafe_get right k in
+    if cl = cr then compare_ns_vs_ns_loop left i_l right i_r n_l n_r limit (k + 1)
+    else Int.compare (Char.code cl) (Char.code cr)
+
+let compare_ns_vs_ns left i_l right i_r =
+  let n_l = String.length left in
+  let n_r = String.length right in
+  let limit = if n_l < n_r then n_l else n_r in
+  compare_ns_vs_ns_loop left i_l right i_r n_l n_r limit 0
 
 let compare_attr left right =
   if left == right || String.equal left right then 0
-  else String.compare (attr_key left) (attr_key right)
+  else
+    let i_l = last_slash_index left in
+    let i_r = last_slash_index right in
+    if i_l < 0 then
+      if i_r < 0 then String.compare left right
+      else compare_un_vs_ns left right i_r
+    else if i_r < 0 then
+      -(compare_un_vs_ns right left i_l)
+    else
+      compare_ns_vs_ns left i_l right i_r
 
 let rec compare_list_items_with compare_item left right =
   match left, right with
@@ -610,12 +628,14 @@ let value_type_rank = function
   | Ref_to _ -> 15
 
 let rec compare_value left right =
+  if left == right then 0
+  else
   match left, right with
   | Int64 left, Int64 right -> Int64.compare left right
-  | Float left, Float right -> compare left right
+  | Float left, Float right -> Float.compare left right
   | (Int64 n | Instant n), Float f -> compare_int64_float n f
   | Float f, (Int64 n | Instant n) -> -(compare_int64_float n f)
-  | Ref left, Ref right -> compare left right
+  | Ref left, Ref right -> Int.compare left right
   | Int64 left, Ref right -> Int64.compare left (Int64.of_int right)
   | Ref left, Int64 right -> Int64.compare (Int64.of_int left) right
   | Float f, Ref id -> -(compare_int64_float (Int64.of_int id) f)
@@ -624,25 +644,25 @@ let rec compare_value left right =
   | Int64 left, Instant right -> Int64.compare left right
   | Instant left, Ref right -> Int64.compare left (Int64.of_int right)
   | Ref left, Instant right -> Int64.compare (Int64.of_int left) right
-  | String left, String right -> compare left right
+  | String left, String right -> String.compare left right
   | Symbol left, Symbol right -> compare_attr left right
-  | Bool left, Bool right -> compare left right
-  | Uuid left, Uuid right -> compare left right
-  | Instant left, Instant right -> compare left right
-  | Regex left, Regex right -> compare left right
+  | Bool left, Bool right -> Bool.compare left right
+  | Uuid left, Uuid right -> String.compare left right
+  | Instant left, Instant right -> Int64.compare left right
+  | Regex left, Regex right -> String.compare left right
   | Nil, Nil -> 0
   | Keyword left, Keyword right -> compare_attr left right
   | List left, List right -> compare_list_with compare_value left right
   | Vector left, Vector right -> compare_list_with compare_value left right
   | List left, Tuple right ->
     compare_list_with (compare_option_with compare_value) (List.map (fun value -> Some value) left) (canon_tuple_elements right)
-  | Set _, Set _ -> compare (clojure_hasheq left) (clojure_hasheq right)
-  | Map _, Map _ -> compare (clojure_hasheq left) (clojure_hasheq right)
+  | Set _, Set _ -> Int.compare (clojure_hasheq left) (clojure_hasheq right)
+  | Map _, Map _ -> Int.compare (clojure_hasheq left) (clojure_hasheq right)
   | Tuple left, Tuple right -> compare_list_with (compare_option_with compare_value) (canon_tuple_elements left) (canon_tuple_elements right)
   | Tuple left, List right ->
     compare_list_with (compare_option_with compare_value) (canon_tuple_elements left) (List.map (fun value -> Some value) right)
   | _ ->
-    let rank_comparison = compare (value_type_rank left) (value_type_rank right) in
+    let rank_comparison = Int.compare (value_type_rank left) (value_type_rank right) in
     if rank_comparison <> 0 then rank_comparison else compare left right
 
 and compare_map_entry (left_key, left_value) (right_key, right_value) =
@@ -656,35 +676,41 @@ let first_nonzero comparisons =
 (* Upstream combine-cmp short-circuits per component; keep the same
    early-exit so most comparisons only run the components needed to
    disambiguate (typically just e or a). *)
-let compare_datom index left right =
-  match index with
-  | Eavt ->
-    let cmp = compare left.e right.e in
-    if cmp <> 0 then cmp
-    else
-      let cmp = compare_attr left.a right.a in
-      if cmp <> 0 then cmp
-      else
-        let cmp = compare_value left.v right.v in
-        if cmp <> 0 then cmp else compare left.tx right.tx
-  | Aevt ->
-    let cmp = compare_attr left.a right.a in
-    if cmp <> 0 then cmp
-    else
-      let cmp = compare left.e right.e in
-      if cmp <> 0 then cmp
-      else
-        let cmp = compare_value left.v right.v in
-        if cmp <> 0 then cmp else compare left.tx right.tx
-  | Avet ->
+let compare_datom_eavt left right =
+  let cmp = Int.compare left.e right.e in
+  if cmp <> 0 then cmp
+  else
     let cmp = compare_attr left.a right.a in
     if cmp <> 0 then cmp
     else
       let cmp = compare_value left.v right.v in
-      if cmp <> 0 then cmp
-      else
-        let cmp = compare left.e right.e in
-        if cmp <> 0 then cmp else compare left.tx right.tx
+      if cmp <> 0 then cmp else Int.compare left.tx right.tx
+
+let compare_datom_aevt left right =
+  let cmp = compare_attr left.a right.a in
+  if cmp <> 0 then cmp
+  else
+    let cmp = Int.compare left.e right.e in
+    if cmp <> 0 then cmp
+    else
+      let cmp = compare_value left.v right.v in
+      if cmp <> 0 then cmp else Int.compare left.tx right.tx
+
+let compare_datom_avet left right =
+  let cmp = compare_attr left.a right.a in
+  if cmp <> 0 then cmp
+  else
+    let cmp = compare_value left.v right.v in
+    if cmp <> 0 then cmp
+    else
+      let cmp = Int.compare left.e right.e in
+      if cmp <> 0 then cmp else Int.compare left.tx right.tx
+
+let compare_datom index left right =
+  match index with
+  | Eavt -> compare_datom_eavt left right
+  | Aevt -> compare_datom_aevt left right
+  | Avet -> compare_datom_avet left right
 
 let rec normalize_value = function
   | List values -> List (List.map normalize_value values)

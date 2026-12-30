@@ -36,14 +36,236 @@ let test_implicit_tx_projects_distinct_facts () =
   check "[:find ?e ?n :with ?t :where [?e :n ?n ?t]]"
     [[one; value]; [one; value]; [two; value]]
 
+let indexed_attr =
+  { cardinality = One; unique = None; indexed = true; is_component = false
+  ; no_history = false; doc = None; value_type = None; tuple_attrs = None
+  ; tuple_types = None }
+
+let test_exact_attribute_update () =
+  let db = init_db
+      [datom ~e:1 ~a:"/k" ~v:(Int64 2L) (); datom ~e:1 ~a:"k" ~v:(Int64 3L) ()]
+    |> db_with [Add (Entity_id 1, "k", Int64 4L)] in
+  let facts = datoms db Eavt () |> Seq.map (fun d -> d.a, d.v) |> List.of_seq in
+  if facts <> ["/k", Int64 2L; "k", Int64 4L] then failf "update changed a different attribute"
+
+let test_retract_while_unindexed () =
+  let index enabled =
+    Entity { db_id = Some (Entity_id 520)
+           ; attrs = ["db/ident", One_value (Keyword "k"); "db/index", One_value (Bool enabled)] }
+  in
+  let db = empty_db () |> db_with [index true; Add (Entity_id 1, "k", Int64 2L)]
+    |> db_with [index false] |> db_with [Retract (Entity_id 1, "k", Some (Int64 2L))]
+    |> db_with [index true] in
+  if not (List.assoc "k" (schema db)).indexed
+     || not (Seq.is_empty (datoms db Eavt ~e:1 ()))
+     || not (Seq.is_empty (datoms db Avet ~a:"k" ())) then
+    failf "re-enabling the index restored a retracted fact"
+
+let test_sparse_star () =
+  let d e a v = datom ~e ~a ~v:(Int64 v) () in
+  let db = init_db [d 1 "k" 1L; d 1 "n" 2L; d 1 "m" 3L; d 2 "p" 2L; d 1_000_000 "meta" 0L] in
+  let query = parse_query_string "[:find ?e ?o ?m :where [?e :m ?m] [?e :k 1] [?e :n ?n] [?o :p ?n]]" in
+  let before = Gc.allocated_bytes () in
+  assert_rows "sparse join" [[Result_entity 1; Result_entity 2; Result_value (Int64 3L)]] (q db query);
+  if Gc.allocated_bytes () -. before > 1_000_000. then failf "join allocated a dense entity table"
+
+let test_star_stored_values () =
+  let d a n = datom ~e:1 ~a ~v:(Int64 n) () in
+  let db = init_db ~schema:["k", indexed_attr] [d "k" 1L; d "n" 2L; d "n" 3L] in
+  let row n = [Result_entity 1; Result_value (Int64 n)] in
+  assert_rows "star lost a stored value" [row 2L; row 3L]
+    (q_string ~inputs:[] db "[:find ?e ?n :where [?e :k 1] [?e :n ?n]]");
+  assert_rows "star filtered before expanding values" [row 3L]
+    (q_string ~inputs:[] db "[:find ?e ?n :where [?e :k 1] [?e :n ?n] [(> ?n 2)]]")
+
+let test_repeated_tx_predicate () =
+  let d = datom ~e:1 ~a:"k" ~v:(Int64 2L) () in
+  let db = init_db ~schema:["k", indexed_attr] [d; datom ~e:1 ~a:"n" ~v:(Int64 1L) ()] in
+  assert_rows "adjacent predicate uses the existing range path" []
+    (q_string db "[:find ?e ?x :where [?e :k ?x ?x] [(> ?x 100)]]");
+  assert_rows "predicate must use projected tx binding" [[Result_entity 1; Result_entity d.tx]]
+    (q_string db "[:find ?e ?x :where [?e :k ?x ?x] [?e :n ?z] [(> ?x 100)]]")
+
+let test_repeated_rule_precheck () =
+  let d e a = datom ~e ~a ~v:(Int64 9L) () in
+  let db = init_db [d 1 "n"; d 2 "n"; d 4 "p"] in
+  let rules = Parser.parse_rules (Parser.read_edn "[[(r ?e ?x) [?x :p ?x] [?e :n ?x]]]") in
+  assert_rows "batch precheck rejected valid rule rows" [[Result_entity 1]; [Result_entity 2]]
+    (q_string ~inputs:[Arg_rules rules] db "[:find ?e :in $ % :where [?e :n ?x] (r ?e ?x)]")
+
+let test_exact_keyword () =
+  let db = init_db ~schema:["k", indexed_attr] [datom ~e:1 ~a:"k" ~v:(Keyword "/foo") ()] in
+  assert_rows "keyword spelling must match" [] (q_string db "[:find ?e :where [?e :k :foo]]")
+
 let test_implicit_tx_keeps_numeric_constructors () =
   let n = datom ~e:1 ~a:"n" ~v:(Int64 7L) () in
-  let db = init_db [n; { n with tx = n.tx + 1; v = Float 7. }; { n with tx = n.tx + 2 }] in
+  let facts = [ n; { n with tx = n.tx + 1; v = Float 7. }; { n with tx = n.tx + 2 } ] in
+  let db = init_db facts in
   let entity = Result_entity 1 in
   let expected = [[entity; Result_value (Int64 7L)]; [entity; Result_value (Float 7.)]] in
   let query = "[:find ?e ?n :where [?e :n ?n]]" in
   assert_rows "hidden tx keeps both numeric constructors" expected (q_string db query);
-  assert_rows "parsed query keeps both numeric constructors" expected (q db (parse_query_string query))
+  assert_rows "parsed query keeps both numeric constructors" expected (q db (parse_query_string query));
+  let db = init_db ~schema:[ "n", indexed_attr ] facts in
+  assert_rows "indexed lower bound keeps both numeric constructors" expected
+    (q_string db "[:find ?e ?n :where [?e :n ?n] [(> ?n 0)]]");
+  assert_rows "indexed upper bound keeps both numeric constructors" expected
+    (q_string db "[:find ?e ?n :where [?e :n ?n] [(<= ?n 7)]]")
+
+let test_mixed_index_order () =
+  let schema = [ "x", indexed_attr ] in
+  let values = [ Int64 9L; String "m"; Instant 1L ] in
+  let ops = List.mapi (fun i v -> Add (Entity_id (i + 1), "x", v)) (values @ values) in
+  let check db =
+    let ids = datoms db Avet ~a:"x" ~v:(String "m") () |> Seq.map (fun d -> d.e) |> List.of_seq in
+    if ids <> [2; 5] then failf "mixed AVET exact lookup lost matching strings";
+    assert_rows "mixed AVET query" [[Result_entity 2]; [Result_entity 5]]
+      (q_string db {|[:find ?e :where [?e :x "m"]]|})
+  in
+  let db = empty_db ~schema () in
+  check (db_with ops db);
+  check (List.fold_left (fun db op -> db_with [op] db) db ops)
+
+let test_indexed_negation_order () =
+  let schema = [ "x", indexed_attr; "y", indexed_attr ] in
+  let check n =
+    let db = init_db ~schema
+      (datom ~e:1 ~a:"x" ~v:(Int64 7L) () :: datom ~e:1 ~a:"y" ~v:(Instant 7L) ()
+       :: List.init n (fun i -> datom ~e:(i + 2) ~a:"x" ~v:(Int64 9L) ())) in
+    match q_return_string db "[:find [?e ...] :where [?e :x 7] (not [?e :y 7])]" with
+    | Query_collection [] -> ()
+    | _ -> failf "indexed exclusion changed with %d unrelated datoms" n
+  in
+  List.iter check [0; 2]
+
+let test_reordered_numeric_binding () =
+  let schema = [ "x", indexed_attr; "y", indexed_attr ] in
+  let db = init_db ~schema
+      [ datom ~e:1 ~a:"x" ~v:(Int64 7L) ()
+      ; datom ~e:2 ~a:"x" ~v:(Int64 9L) ()
+      ; datom ~e:3 ~a:"x" ~v:(Int64 9L) ()
+      ; datom ~e:2 ~a:"y" ~v:(Float 7.) ()
+      ; datom ~e:3 ~a:"y" ~v:(Int64 7L) () ] in
+  assert_rows "a selective star must not replace the first numeric binding"
+    [[Result_value (Int64 7L)]]
+    (q_string db "[:find ?v :where [?e :x ?v] [?b :y ?v] [?b :x 9]]")
+
+let test_join_keeps_first_binding () =
+  let lookup = Vector [ Keyword "uid"; String "Ada" ] in
+  let db =
+    init_db ~schema:[ "uid", { indexed_attr with unique = Some Identity } ]
+      [ datom ~e:1 ~a:"saved" ~v:lookup ()
+      ; datom ~e:1 ~a:"prop" ~v:(Keyword "name") ()
+      ; datom ~e:2 ~a:"uid" ~v:(String "Ada") ()
+      ; datom ~e:2 ~a:"name" ~v:(String "Ada Lovelace") ()
+      ; datom ~e:3 ~a:"saved" ~v:(Int64 2L) ()
+      ]
+  in
+  let numeric = [ Result_entity 3; Result_value (Int64 2L) ] in
+  assert_rows "project the raw value that first bound the entity"
+    [ [ Result_entity 1; Result_value lookup ]; numeric ]
+    (q_string db {|[:find ?e ?x :where [?e :saved ?x] [?x :uid "Ada"]]|});
+  assert_rows "filter the original value before projection" [ numeric ]
+    (q_string db {|[:find ?e ?x :where [?e :saved ?x] [?x :uid "Ada"] [(= ?x 2)]]|});
+  assert_rows "a later plain value position compares the raw lookup vector"
+    [ [ Result_entity 3; Result_entity 2 ] ]
+    (q_string db {|[:find ?e ?x :where [?x :uid "Ada"] [?e :saved ?x]]|});
+  assert_rows "a negated plain value does not resolve lookup refs"
+    [[Result_entity 2]]
+    (q_string db {|[:find ?x :where [?x :uid "Ada"] (not [1 :saved ?x])]|});
+  assert_rows "a negated entity position resolves lookup refs" []
+    (q_string db {|[:find ?x :where [1 :saved ?x] (not [?x :uid "Ada"])]|});
+  assert_rows "dynamic attribute resolves a stored lookup ref"
+    [ [ Result_value (String "Ada Lovelace") ] ]
+    (q_string db "[:find ?v :where [?x :saved ?e] [?x :prop ?p] [?e ?p ?v]]");
+  assert_rows "a dynamic entity lookup does not affect the next plain value position"
+    [ [ Result_entity 1 ] ]
+    (q_string db "[:find ?y :where [?x :saved ?e] [?x :prop ?p] [?e ?p _] [?y :saved ?e]]")
+
+let test_repeated_lookup_positions () =
+  let db =
+    init_db ~schema:[ "uid", { indexed_attr with unique = Some Identity } ]
+      [ datom ~e:1 ~a:"saved" ~v:(Vector [Keyword "uid"; String "Ada"]) ()
+      ; datom ~e:2 ~a:"uid" ~v:(String "Ada") ()
+      ; datom ~e:3 ~a:"uid" ~v:(String "Joe") () ]
+  in
+  let name s = Result_value (String s) in
+  List.iter
+    (fun pattern ->
+      List.iter
+        (fun (input, args, expected) ->
+          let query = "[:find ?x " ^ input ^ " :where [?x :uid ?u] " ^ pattern ^ "]" in
+          assert_rows query expected (q_string ~inputs:args db query))
+        [ "", [], [[Result_entity 2]]
+        ; ":in $ [?u ...]", [Arg_collection [name "Ada"; name "Joe"]], [[Result_entity 2]]
+        ; ":in $ [?x ...]", [Arg_collection [Result_entity 2; Result_entity 3]], [[Result_entity 2]]
+        ; ":in $ ?u", [Arg_scalar (name "Ada")], [] ])
+    [ "[?x :saved ?x]"; "[?x :saved ?x ?tx]" ]
+
+let test_integral_float_join_keys () =
+  let name = String "Bob" in
+  let db =
+    init_db
+      [ datom ~e:0 ~a:"name" ~v:(String "Zero") ()
+      ; datom ~e:2 ~a:"name" ~v:name ()
+      ; datom ~e:1 ~a:"prop" ~v:(Keyword "name") ()
+      ; datom ~e:1 ~a:"saved" ~v:(Float 2.) ()
+      ; datom ~e:3 ~a:"saved" ~v:(Int64 2L) ()
+      ; datom ~e:4 ~a:"saved" ~v:(Float 2.5) ()
+      ; datom ~e:5 ~a:"saved" ~v:(Float (-2.)) ()
+      ; datom ~e:6 ~a:"saved" ~v:(Float Float.nan) ()
+      ; datom ~e:7 ~a:"saved" ~v:(Float Float.infinity) ()
+      ; datom ~e:8 ~a:"saved" ~v:(Float 0x1p63) ()
+      ; datom ~e:9 ~a:"saved" ~v:(Float 4_294_967_298.) ()
+      ]
+  in
+  let row e x = [Result_entity e; x; Result_value name] in
+  let expected = [row 1 (Result_value (Float 2.)); row 3 (Result_value (Int64 2L))] in
+  let scalar x pattern =
+    q_string ~inputs:[Arg_scalar (Result_value (Float x))] db
+      ("[:find ?x :in $ ?x :where " ^ pattern ^ "]")
+  in
+  assert_rows "a scalar integral float matches the entity position" [[Result_value (Float 2.)]]
+    (scalar 2. "[?x :name ?n]");
+  assert_rows "a scalar integral float matches the transaction position"
+    [[Result_value (Float (float_of_int tx0))]]
+    (scalar (float_of_int tx0) "[?e :name ?n ?x]");
+  List.iter
+    (fun n -> assert_rows "scalar entity inputs cannot truncate or wrap" [] (scalar n "[?x :name ?n]"))
+    [2.5; -2.; Float.nan; Float.infinity; 0x1p63; 4_294_967_298.];
+  assert_rows "only exact numeric entity keys match and retain their values" expected
+    (q_string db "[:find ?e ?x ?n :where [?e :saved ?x] [?x :name ?n]]");
+  assert_rows "transaction pattern joins retain numeric values" expected
+    (q_string db "[:find ?e ?x ?n :where [?e :saved ?x] [?x :name ?n ?tx]]");
+  assert_rows "entity-first joins retain entity ids"
+    [row 1 (Result_entity 2); row 3 (Result_entity 2)]
+    (q_string db "[:find ?e ?x ?n :where [?x :name ?n] [?e :saved ?x]]");
+  assert_rows "dynamic attribute joins retain the integral float"
+    [row 1 (Result_value (Float 2.))]
+    (q_string db "[:find ?e ?x ?n :where [?e :saved ?x] [?e :prop ?a] [?x ?a ?n]]")
+
+let test_join_filters_the_bound_entity () =
+  let db =
+    init_db
+      ~schema:[ "uid", { indexed_attr with unique = Some Identity }
+              ; "friend", { indexed_attr with value_type = Some RefType }
+              ; "val", indexed_attr ]
+      [ datom ~e:1 ~a:"friend" ~v:(Ref 2) ()
+      ; datom ~e:1 ~a:"saved" ~v:(Vector [ Keyword "uid"; String "Ada" ]) ()
+      ; datom ~e:2 ~a:"uid" ~v:(String "Ada") ()
+      ; datom ~e:1 ~a:"val" ~v:(Int64 3L) ()
+      ; datom ~e:3 ~a:"friend" ~v:(Ref 2) ()
+      ; datom ~e:3 ~a:"saved" ~v:(Float 2.) ()
+      ; datom ~e:3 ~a:"val" ~v:(Int64 3L) ()
+      ]
+  in
+  assert_rows "a later ref attribute resolves the vector and preserves its original value"
+    [[Result_entity 1; Result_value (Vector [Keyword "uid"; String "Ada"])];
+     [Result_entity 3; Result_value (Float 2.)]]
+    (q_string db "[:find ?e ?x :where [?e :saved ?x] [?e :friend ?x]]");
+  assert_rows "a plain attribute matches only the numeric id bound by the ref"
+    [[Result_entity 3; Result_entity 2]]
+    (q_string db "[:find ?e ?x :where [?e :friend ?x] [?e :saved ?x] [?e :val 3] [(> ?x 0)]]")
 
 let rules_of_string s = Parser.parse_rules (Parser.read_edn s)
 
@@ -1159,6 +1381,20 @@ let () =
       Printf.printf "%s ok\n" name)
     [ "implicit_tx_projects_distinct_facts", test_implicit_tx_projects_distinct_facts
     ; "implicit_tx_keeps_numeric_constructors", test_implicit_tx_keeps_numeric_constructors
+    ; "join_keeps_first_binding", test_join_keeps_first_binding
+    ; "exact_attribute_update", test_exact_attribute_update
+    ; "retract_while_unindexed", test_retract_while_unindexed
+    ; "sparse_star", test_sparse_star
+    ; "star_stored_values", test_star_stored_values
+    ; "repeated_tx_predicate", test_repeated_tx_predicate
+    ; "repeated_rule_precheck", test_repeated_rule_precheck
+    ; "exact_keyword", test_exact_keyword
+    ; "mixed_index_order", test_mixed_index_order
+    ; "indexed_negation_order", test_indexed_negation_order
+    ; "reordered_numeric_binding", test_reordered_numeric_binding
+    ; "repeated_lookup_positions", test_repeated_lookup_positions
+    ; "integral_float_join_keys", test_integral_float_join_keys
+    ; "join_filters_the_bound_entity", test_join_filters_the_bound_entity
     ; "recursive_rules_direction", test_recursive_rules_direction
     ; "rule_branches_positional_binding", test_rule_branches_positional_binding
     ; "recursive_rule_swapped_args", test_recursive_rule_swapped_args

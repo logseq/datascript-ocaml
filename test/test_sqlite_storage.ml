@@ -1853,6 +1853,33 @@ let test_sqlite_storage_backed_pull_sources_and_relation_inputs_after_restore ()
                      }))
         then failwith "SQLite restored db should support pull find specs"))
 
+let test_sqlite_mixed_avet_insertion_order () =
+  if sqlite3_available () then (
+    let empty () = empty_db ~schema:["x", indexed] () in
+    let add e v = Add (Entity_id e, "x", v) in
+    let ids db = datoms db Avet ~a:"x" () |> List.map (fun d -> d.e) in
+    let reopen path db =
+      ignore (store ~storage:(Sqlite_storage.storage path) db);
+      Option.get (restore (Sqlite_storage.storage path))
+    in
+    with_temp_db (fun path ->
+      let seed = [add 1 (Instant 1L); add 2 (Int64 9L); add 3 (Int64 9L)] in
+      let cold = reopen path (db_with seed (empty ())) in
+      let appended = db_with [add 4 (String "m"); add 5 (String "m")] cold in
+      if ids (reopen path appended) <> [1; 2; 3; 4; 5] then
+        failwith "homogeneous cold append changed mixed AVET order");
+    List.iter (fun n ->
+      with_temp_db (fun path ->
+        let values = [|Int64 9L; String "m"; Instant 1L|] in
+        let ops = List.init n (fun i -> add (i + 1) values.(i mod 3)) in
+        let expected =
+          if n = 3 then [3; 1; 2]
+          else ids (List.fold_left (fun db op -> db_with [op] db) (empty ()) ops)
+        in
+        if ids (reopen path (db_with ops (empty ()))) <> expected then
+          failf "mixed AVET batch of %d diverged from insertion order" n))
+      [3; 384])
+
 let test_sqlite_schema_changes_keep_indexes_searchable () =
   if sqlite3_available () then
     with_temp_db (fun db_path ->
@@ -3247,6 +3274,7 @@ let () =
   test_sqlite_storage_backed_transact_history_and_current_tx_parity ();
   test_sqlite_storage_backed_transact_cljc_batch_after_restore ();
   test_sqlite_storage_backed_pull_sources_and_relation_inputs_after_restore ();
+  test_sqlite_mixed_avet_insertion_order ();
   test_sqlite_schema_changes_keep_indexes_searchable ();
   test_sqlite_storage_backed_reset_schema_and_compaction_parity ();
   test_sqlite_storage_backed_aggregates_and_upserts_after_restore ();

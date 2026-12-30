@@ -1,5 +1,16 @@
 open Datascript_types
 
+let prefer_index_probes ~factor probes index =
+  match Persistent_sorted_set.known_count index with
+  | Some size -> probes <= size / factor
+  | None -> true (* Counting a restored index would itself require a full scan. *)
+
+(* A stored max_eid excludes transaction IDs. References can also point
+   beyond the largest subject, so check the actual candidates before indexing. *)
+let can_use_dense_ids db ids =
+  let max_e = db.max_datom_e in
+  max_e <= 50_000 && List.for_all (fun eid -> eid >= 0 && eid <= max_e) ids
+
 type bindings = (string * query_result) list
 
 module Make (Context : sig
@@ -195,7 +206,20 @@ end) = struct
         in
         find 0 terms)
     in
-    fun datom -> Array.of_list (List.map (result_of_pattern_position datom) positions)
+    match positions with
+    | [ p0 ] -> fun datom -> [| result_of_pattern_position datom p0 |]
+    | [ p0; p1 ] ->
+      fun datom ->
+        [| result_of_pattern_position datom p0; result_of_pattern_position datom p1 |]
+    | [ p0; p1; p2 ] ->
+      fun datom ->
+        [| result_of_pattern_position datom p0
+         ; result_of_pattern_position datom p1
+         ; result_of_pattern_position datom p2
+        |]
+    | _ ->
+      let pos_arr = Array.of_list positions in
+      fun datom -> Array.map (result_of_pattern_position datom) pos_arr
 
   let relation_lookup_vars source_db terms =
     let add_var vars = function
@@ -233,8 +257,8 @@ end) = struct
   (* A scalar input can supply the same transaction id as a parsed integer
      literal. Match both against the entity-valued transaction column. *)
   let transaction_term = function
-    | QValue (Int64 tx) as term ->
-      (match Util.int64_to_int tx with Some id -> QEntity id | None -> term)
+    | QValue ((Int64 _ | Float _) as tx) as term ->
+      (match Query.numeric_key tx with Some id -> QEntity id | None -> term)
     | term -> term
 
   let relation_rows_of_pattern_datoms (source_context : Query.source_context) source_db attrs terms datoms =
@@ -400,22 +424,19 @@ end) = struct
     else
       None
 
-  (* DataScript uses the same numeric key for a ref and an integer even
-     when a dynamic attribute gives us no lookup-ref context. *)
+  (* DataScript uses one numeric join key for refs and integral numbers,
+     even when a dynamic attribute gives us no lookup-ref context. *)
   let relation_join_key_value = function
     | Result_value (Ref entity_id) -> Result_entity entity_id
-    | Result_value (Int64 entity_id) as result ->
-      (match Util.int64_to_int entity_id with
+    | Result_value ((Int64 _ | Float _) as n) as result ->
+      (match Query.numeric_key n with
        | Some entity_id -> Result_entity entity_id
        | None -> result)
     | Result_attr attr -> Result_value (Keyword attr)
     | result -> result
 
-  let relation_join_lookup_context left right attr =
-    match List.assoc_opt attr right.lookup_vars with
-    | Some db -> Some db
-    | None -> List.assoc_opt attr left.lookup_vars
-
+  (* Upstream binds *lookup-attrs* for the incoming pattern. Earlier
+     entity positions must not turn a later ordinary value into a lookup. *)
   let relation_join_key_value_for_lookup db result =
     match result with
     | Result_value (List _ | Vector _ | Ref_to _) ->
@@ -452,17 +473,17 @@ end) = struct
     | indexes ->
       Array.append left_row (Array.of_list (List.map (fun index -> row_value right_row index) indexes))
 
+  let merge_lookup_vars left right =
+    List.fold_left
+      (fun vars ((var, _) as entry) ->
+        if List.mem_assoc var vars then vars else entry :: vars)
+      left right
+
   let hash_join left right =
     let common = List.filter (fun attr -> List.mem attr right.attrs) left.attrs in
     let right_only = List.filter (fun attr -> not (List.mem attr left.attrs)) right.attrs in
     let attrs = left.attrs @ right_only in
-    let lookup_vars =
-      List.fold_left
-        (fun lookup_vars ((var, _) as lookup_var) ->
-          if List.mem_assoc var lookup_vars then lookup_vars else lookup_var :: lookup_vars)
-        left.lookup_vars
-        right.lookup_vars
-    in
+    let lookup_vars = merge_lookup_vars left.lookup_vars right.lookup_vars in
     if left.attrs = [] && left.rows = [ [| |] ] then
       { right with lookup_vars }
     else if right.attrs = [] && right.rows = [ [| |] ] then
@@ -482,11 +503,7 @@ end) = struct
       ; unique_rows = left.unique_rows && right.unique_rows
       }
     else
-      let lookup_contexts =
-        common
-        |> List.filter_map (fun attr ->
-          Option.map (fun db -> attr, db) (relation_join_lookup_context left right attr))
-      in
+      let lookup_contexts = right.lookup_vars in
       let right_only_indexes = List.map (relation_attr_index right.attrs) right_only in
       let key_value attr value =
         match List.assoc_opt attr lookup_contexts with
@@ -664,11 +681,7 @@ end) = struct
     match common with
     | [] -> None
     | [ attr ] ->
-      let lookup_contexts =
-        common
-        |> List.filter_map (fun attr ->
-          Option.map (fun db -> attr, db) (relation_join_lookup_context left right attr))
-      in
+      let lookup_contexts = right.lookup_vars in
       let left_index = relation_attr_index left.attrs attr in
       let right_index = relation_attr_index right.attrs attr in
       let key_value attr value =
@@ -688,11 +701,7 @@ end) = struct
               left.rows
         }
     | _ ->
-      let lookup_contexts =
-        common
-        |> List.filter_map (fun attr ->
-          Option.map (fun db -> attr, db) (relation_join_lookup_context left right attr))
-      in
+      let lookup_contexts = right.lookup_vars in
       let left_common_indexes = List.map (fun attr -> attr, relation_attr_index left.attrs attr) common in
       let right_common_indexes = List.map (fun attr -> attr, relation_attr_index right.attrs attr) common in
       let excluded = Hashtbl.create (List.length right.rows) in
@@ -716,36 +725,120 @@ end) = struct
     | Db_source source_db, [ e_term; a_term; v_term ] ->
       let pattern_attrs = unique_vars terms in
       let common = List.filter (fun attr -> List.mem attr left.attrs) pattern_attrs in
+      let pattern_lookup_vars = relation_lookup_vars source_db terms in
+      let lookup_vars = merge_lookup_vars left.lookup_vars pattern_lookup_vars in
       (match common with
        | [ attr ] ->
          let source_context = query_source_context db in
          let right_only = List.filter (fun attr -> not (List.mem attr left.attrs)) pattern_attrs in
-         let pattern_lookup_vars = relation_lookup_vars source_db terms in
-         let lookup_vars =
-           List.fold_left
-             (fun lookup_vars ((var, _) as lookup_var) ->
-               if List.mem_assoc var lookup_vars then lookup_vars else lookup_var :: lookup_vars)
-             left.lookup_vars
-             pattern_lookup_vars
-         in
-         let right_probe =
-           { attrs = pattern_attrs; rows = []; lookup_vars = pattern_lookup_vars; unique_rows = false }
-         in
-         let lookup_contexts =
-           [ attr ]
-           |> List.filter_map (fun attr ->
-             Option.map
-               (fun ctx_db -> attr, ctx_db)
-               (relation_join_lookup_context left right_probe attr))
-         in
+         let lookup_context = List.assoc_opt attr pattern_lookup_vars in
          let key_value value =
-           match List.assoc_opt attr lookup_contexts with
+           match lookup_context with
            | Some ctx_db -> relation_join_key_value_for_lookup ctx_db value
            | None -> relation_join_key_value value
          in
          let left_index = relation_attr_index left.attrs attr in
          let right_index = relation_attr_index pattern_attrs attr in
          let right_only_indexes = List.map (relation_attr_index pattern_attrs) right_only in
+         let append_one left_row v =
+           let n = Array.length left_row in
+           let out = Array.make (n + 1) v in
+           Array.blit left_row 0 out 0 n;
+           out
+         in
+         let probe_result =
+           if
+             source_db.duplicate_datoms = []
+             && Option.is_none source_db.filter_pred
+             && direct_pattern_terms terms
+           then
+             match e_term, a_term, v_term with
+             | QVar e_var, QAttr a, QVar v_var
+               when e_var <> v_var
+                    && attr = v_var
+                    && (not (query_evaluator_context.is_reverse_ref a))
+                    && Schema.schema_attr_is_avet_accessible source_db.schema a
+                    && is_ref_attr source_db a
+                    && not (Db.avet_needs_filter source_db a (Ref 0))
+                    && prefer_index_probes ~factor:4 (List.length left.rows) source_db.avet_index ->
+               let rows_rev = ref [] in
+               let unique_per_left = ref true in
+               let bound_ref = ref { e = 0; a; v = Nil; tx = 0; added = true } in
+               let avet_cmp left_d right_d =
+                 let b = !bound_ref in
+                 if right_d == b then (
+                   let c = Util.compare_attr left_d.a right_d.a in
+                   if c <> 0 then c else query_evaluator_context.compare_value left_d.v right_d.v)
+                 else if left_d == b then (
+                   let c = Util.compare_attr right_d.a left_d.a in
+                   if c <> 0 then -c else -query_evaluator_context.compare_value right_d.v left_d.v)
+                 else
+                   Util.compare_datom Avet left_d right_d
+               in
+               List.iter
+                 (fun left_row ->
+                   Query_timeout.poll ();
+                   match key_value (row_value left_row left_index) with
+                   | Result_entity target_eid ->
+                     let b = { e = 0; a; v = Ref target_eid; tx = 0; added = true } in
+                     bound_ref := b;
+                     let prev_e = ref (-1) in
+                     Query_timeout.iter_range ~from_:b ~to_:b ~cmp:avet_cmp
+                       (fun d ->
+                         if d.e = !prev_e then unique_per_left := false
+                         else prev_e := d.e;
+                         rows_rev := append_one left_row (Result_entity d.e) :: !rows_rev)
+                       source_db.avet_index
+                   | _ -> ())
+                 left.rows;
+               Some
+                 { attrs = left.attrs @ right_only
+                 ; rows = List.rev !rows_rev
+                 ; lookup_vars
+                 ; unique_rows = left.unique_rows && !unique_per_left
+                 }
+             | QVar e_var, QAttr a, QVar v_var
+               when e_var <> v_var
+                    && attr = e_var
+                    && (not (query_evaluator_context.is_reverse_ref a))
+                    && prefer_index_probes ~factor:4 (List.length left.rows) source_db.eavt_index ->
+               let rows_rev = ref [] in
+               let unique_per_left = ref true in
+               let ea_cmp left_d right_d =
+                 let c = Int.compare left_d.e right_d.e in
+                 if c <> 0 then c else Util.compare_attr left_d.a right_d.a
+               in
+               List.iter
+                 (fun left_row ->
+                   Query_timeout.poll ();
+                   match key_value (row_value left_row left_index) with
+                   | Result_entity eid ->
+                     let b = { e = eid; a; v = Nil; tx = 0; added = true } in
+                     let prev_v = ref None in
+                     Query_timeout.iter_range ~from_:b ~to_:b ~cmp:ea_cmp
+                       (fun d ->
+                         (match !prev_v with
+                          | Some pv when query_evaluator_context.compare_value pv d.v = 0 ->
+                            unique_per_left := false
+                          | _ -> prev_v := Some d.v);
+                         rows_rev :=
+                           append_one left_row (Query.result_of_ref (Query.result_of_datom_v d))
+                           :: !rows_rev)
+                       source_db.eavt_index
+                   | _ -> ())
+                 left.rows;
+               Some
+                 { attrs = left.attrs @ right_only
+                 ; rows = List.rev !rows_rev
+                 ; lookup_vars
+                 ; unique_rows = left.unique_rows && !unique_per_left
+                 }
+             | _ -> None
+           else None
+         in
+         (match probe_result with
+         | Some relation -> Some relation
+         | None ->
          (* Entity join keys (the common case) hash on plain ints; the
             generic normalized-key table is only populated if a non-entity
             left key shows up. *)
@@ -846,12 +939,81 @@ end) = struct
                 | Some left_rows -> emit_match right_row left_rows
                 | None -> ())
              | None -> ()));
-         Some
-           { attrs = left.attrs @ right_only
-           ; rows = List.rev !rows
-           ; lookup_vars
-           ; unique_rows = left.unique_rows && !all_right_keys_unique
-           }
+        Some
+          { attrs = left.attrs @ right_only
+          ; rows = List.rev !rows
+          ; lookup_vars
+          ; unique_rows = left.unique_rows && !all_right_keys_unique
+          })
+       | [ _; _ ] ->
+         (* Dynamic-attr EAVT probe when both entity and attribute variables
+            are already bound in [left], avoiding a full database scan. *)
+         (match e_term, a_term, v_term with
+          | QVar e_var, QVar a_var, (QVar _ | QWildcard)
+            when source_db.duplicate_datoms = []
+                 && Option.is_none source_db.filter_pred
+                 && direct_pattern_terms terms
+                 && e_var <> a_var
+                 && List.mem e_var left.attrs
+                 && List.mem a_var left.attrs ->
+            let right_only =
+              match v_term with
+              | QVar v_var when not (List.mem v_var left.attrs) -> [ v_var ]
+              | _ -> []
+            in
+            let v_is_new_var = right_only <> [] in
+            if v_is_new_var || v_term = QWildcard then (
+              let e_index = relation_attr_index left.attrs e_var in
+              let a_index = relation_attr_index left.attrs a_var in
+              (* The right pattern binds e_var as an entity in this source. *)
+              let e_key_value = relation_join_key_value_for_lookup source_db in
+              let append_one left_row v =
+                let n = Array.length left_row in
+                let out = Array.make (n + 1) v in
+                Array.blit left_row 0 out 0 n;
+                out
+              in
+              let ea_cmp left_d right_d =
+                let c = Int.compare left_d.e right_d.e in
+                if c <> 0 then c else Util.compare_attr left_d.a right_d.a
+              in
+              let rows_rev = ref [] in
+              let unique_per_left = ref true in
+              try
+                List.iter
+                  (fun left_row ->
+                    Query_timeout.poll ();
+                    match e_key_value (row_value left_row e_index), row_value left_row a_index with
+                    | Result_entity eid, (Result_attr a | Result_value (Keyword a)) ->
+                      if query_evaluator_context.is_reverse_ref a then raise Exit;
+                      let b = { e = eid; a; v = Nil; tx = 0; added = true } in
+                      let prev_v = ref None in
+                      let matched = ref false in
+                      Query_timeout.iter_range ~from_:b ~to_:b ~cmp:ea_cmp
+                        (fun d ->
+                          if v_is_new_var then (
+                            (match !prev_v with
+                             | Some pv when query_evaluator_context.compare_value pv d.v = 0 ->
+                               unique_per_left := false
+                             | _ -> prev_v := Some d.v);
+                            rows_rev :=
+                              append_one left_row (Query.result_of_ref (Query.result_of_datom_v d))
+                              :: !rows_rev)
+                          else (
+                            if !matched then unique_per_left := false else matched := true;
+                            rows_rev := left_row :: !rows_rev))
+                        source_db.eavt_index
+                    | _ -> ())
+                  left.rows;
+                Some
+                  { attrs = left.attrs @ right_only
+                  ; rows = List.rev !rows_rev
+                  ; lookup_vars
+                  ; unique_rows = left.unique_rows && !unique_per_left
+                  }
+              with Exit -> None)
+            else None
+          | _ -> None)
        | _ -> None)
     | _ -> None
 
@@ -1102,6 +1264,80 @@ end) = struct
 
   let relation_of_pattern_with_comparison db source terms predicate left_term right_term =
     match source, terms with
+    | Db_source source_db, [ QVar e_var; QAttr attr; QVar value_var ]
+      when e_var <> value_var
+           && source_db.duplicate_datoms = []
+           && Option.is_none source_db.filter_pred
+           && (not (query_evaluator_context.is_reverse_ref attr))
+           && Schema.schema_attr_is_avet_accessible source_db.schema attr ->
+      let* range_predicate, threshold =
+        range_predicate_for_var value_var predicate left_term right_term
+      in
+      let attrs = [ e_var; value_var ] in
+      let lookup_vars = relation_lookup_vars source_db terms in
+      let rows_rev = ref [] in
+      let cmp_val = query_evaluator_context.compare_value in
+      (* AVET ties can interleave different query values across transactions,
+         e.g. Int64 7, Float 7., Int64 7. Leave such ties to typed row dedup. *)
+      let unique_rows = ref true in
+      let previous = ref None in
+      let emit_datom d =
+        match !previous with
+        | Some prev when prev.e = d.e && prev.v = d.v -> ()
+        | prev ->
+          (match prev with
+           | Some prev when prev.e = d.e && cmp_val prev.v d.v = 0 -> unique_rows := false
+           | _ -> ());
+          previous := Some d;
+          let v_res = Query.result_of_ref (Query.result_of_datom_v d) in
+          rows_rev := [| Result_entity d.e; v_res |] :: !rows_rev
+      in
+      (match range_predicate with
+       | GreaterThan | GreaterOrEqual ->
+         let lo = { e = 0; a = attr; v = threshold; tx = 0; added = true } in
+         let hi = { e = max_int; a = attr; v = Nil; tx = max_int; added = true } in
+         let cmp left_d right_d =
+           if right_d == lo then (
+             let c = Util.compare_attr left_d.a right_d.a in
+             if c <> 0 then c else cmp_val left_d.v right_d.v)
+           else if left_d == lo then (
+             let c = Util.compare_attr right_d.a left_d.a in
+             if c <> 0 then -c else -cmp_val right_d.v left_d.v)
+           else if right_d == hi then
+             Util.compare_attr left_d.a right_d.a
+           else if left_d == hi then
+             -Util.compare_attr right_d.a left_d.a
+           else
+             Util.compare_datom Avet left_d right_d
+         in
+         let strict = range_predicate = GreaterThan in
+         Query_timeout.iter_range ~from_:lo ~to_:hi ~cmp
+           (fun d ->
+             if (not strict) || cmp_val d.v threshold > 0 then emit_datom d)
+           source_db.avet_index
+       | LessThan | LessOrEqual ->
+         let lo = { e = 0; a = attr; v = Nil; tx = 0; added = true } in
+         let hi = { e = max_int; a = attr; v = threshold; tx = max_int; added = true } in
+         let cmp left_d right_d =
+           if right_d == lo then
+             Util.compare_attr left_d.a right_d.a
+           else if left_d == lo then
+             -Util.compare_attr right_d.a left_d.a
+           else if right_d == hi then (
+             let c = Util.compare_attr left_d.a right_d.a in
+             if c <> 0 then c else cmp_val left_d.v right_d.v)
+           else if left_d == hi then (
+             let c = Util.compare_attr right_d.a left_d.a in
+             if c <> 0 then -c else -cmp_val right_d.v left_d.v)
+           else
+             Util.compare_datom Avet left_d right_d
+         in
+         let strict = range_predicate = LessThan in
+         Query_timeout.iter_range ~from_:lo ~to_:hi ~cmp
+           (fun d ->
+             if (not strict) || cmp_val d.v threshold < 0 then emit_datom d)
+           source_db.avet_index);
+      Some { attrs; rows = List.rev !rows_rev; lookup_vars; unique_rows = !unique_rows }
     | Db_source source_db, ([ _; QAttr _; QVar value_var ] | [ _; QAttr _; QVar value_var; _ ] | [ _; QAttr _; QVar value_var; _; _ ]) ->
       let* range_predicate, threshold =
         range_predicate_for_var value_var predicate left_term right_term
@@ -1122,7 +1358,9 @@ end) = struct
       Some { attrs; rows; lookup_vars; unique_rows }
     | _ -> None
 
-  let relation_of_same_entity_patterns db source clauses =
+  exception Multiple_star_values
+
+  let build_same_entity_relation db source clauses =
     let validate_not_order clauses =
       let rec loop bound_vars = function
         | [] -> ()
@@ -1255,6 +1493,292 @@ end) = struct
                    relation_lookup_vars source_db [ QWildcard; QAttr attr; QVar var ])
                  value_var_patterns
           in
+          let plain_avet_scalar attr value =
+            direct_attr attr
+            && (not (is_ref_attr source_db attr))
+            && (not (Schema.schema_attr_is_tuple (Schema.schema_attr_by_name source_db.schema attr)))
+            &&
+            match value with
+            | String _ | Int64 _ | Float _ | Bool _ | Uuid _ | Instant _ | Regex _ -> true
+            | Keyword kw -> Option.is_none (source_context.match_context.ident_entity_id kw)
+            | _ -> false
+          in
+          let attr_is_card_one attr =
+            match Schema.schema_attr_by_name source_db.schema attr with
+            | Some { cardinality = Many; _ } -> false
+            | _ -> true
+          in
+          let direct_star_result =
+            match
+              source_db.duplicate_datoms = [] && Option.is_none source_db.filter_pred,
+              constant_patterns,
+              required_patterns
+            with
+            | true, [ (driver_attr, driver_val) ], []
+              when Schema.schema_attr_is_avet_accessible source_db.schema driver_attr
+                   && plain_avet_scalar driver_attr driver_val
+                   && not (Db.avet_needs_filter source_db driver_attr driver_val)
+                   && List.for_all
+                        (fun (_, attr) -> direct_attr attr && attr_is_card_one attr)
+                        value_var_patterns
+                   && List.for_all
+                        (function
+                          | ex_e, ex_attr, QValue ex_val ->
+                            ex_e = e_var && plain_avet_scalar ex_attr ex_val
+                          | _ -> false)
+                        excluded_patterns ->
+              let ex_arr =
+                Array.of_list
+                  (List.map
+                     (function
+                       | _, ex_attr, QValue ex_val -> ex_attr, ex_val
+                       | _ -> assert false)
+                     excluded_patterns)
+              in
+              let val_specs =
+                Array.of_list
+                  (List.map
+                     (fun col ->
+                       if col = e_var then `Entity
+                       else `Attr (List.assoc col value_var_patterns))
+                     attrs)
+              in
+              let n_cols = Array.length val_specs in
+              let n_ex = Array.length ex_arr in
+              let cmp_val = query_evaluator_context.compare_value in
+              let ea_cmp left_d right_d =
+                let c = Int.compare left_d.e right_d.e in
+                if c <> 0 then c else Util.compare_attr left_d.a right_d.a
+              in
+              let eavt_has_value entity_id attr target_val =
+                let found = ref false in
+                let b = { e = entity_id; a = attr; v = Nil; tx = 0; added = true } in
+                Query_timeout.iter_range ~from_:b ~to_:b ~cmp:ea_cmp
+                  (fun d ->
+                    if (not !found) && cmp_val d.v target_val = 0 then found := true)
+                  source_db.eavt_index;
+                !found
+              in
+              let eavt_one_val entity_id attr =
+                let found = ref None in
+                let b = { e = entity_id; a = attr; v = Nil; tx = 0; added = true } in
+                Query_timeout.iter_range ~from_:b ~to_:b ~cmp:ea_cmp
+                  (fun d ->
+                    if d.a = attr then (
+                      if Option.is_some !found then raise Multiple_star_values;
+                      found := Some d))
+                  source_db.eavt_index;
+                !found
+              in
+              (* Inline single-variable range comparisons before allocating rows. *)
+              let col_preds = Array.make n_cols [] in
+              let remaining_comps =
+                List.filter
+                  (function
+                    | ComparisonPredicate (p, l, r) ->
+                      let attached = ref false in
+                      for i = 0 to n_cols - 1 do
+                        if not !attached then
+                          match val_specs.(i) with
+                          | `Attr _ ->
+                            let col_var = List.nth attrs i in
+                            (match range_predicate_for_var col_var p l r with
+                             | Some (rp, thresh) ->
+                               col_preds.(i) <- (rp, thresh) :: col_preds.(i);
+                               attached := true
+                             | None -> ())
+                          | `Entity -> ()
+                      done;
+                      not !attached
+                    | _ -> true)
+                  relation_comparisons
+              in
+              let col_vals = Array.make n_cols (Result_entity 0) in
+              let rows_rev = ref [] in
+              let prev_e = ref (-1) in
+              let driver_unique = ref true in
+              let driver_bound = { e = 0; a = driver_attr; v = driver_val; tx = 0; added = true } in
+              let driver_cmp left_d right_d =
+                if right_d == driver_bound then (
+                  let c = Util.compare_attr left_d.a right_d.a in
+                  if c <> 0 then c else cmp_val left_d.v right_d.v)
+                else if left_d == driver_bound then (
+                  let c = Util.compare_attr right_d.a left_d.a in
+                  if c <> 0 then -c else -cmp_val right_d.v left_d.v)
+                else
+                  Util.compare_datom Avet left_d right_d
+              in
+              let a_cmp left_d right_d = Util.compare_attr left_d.a right_d.a in
+              let driver_eids = ref [] in
+              let driver_count = ref 0 in
+              let iter_driver f =
+                Query_timeout.iter_range ~from_:driver_bound ~to_:driver_bound ~cmp:driver_cmp
+                  (fun d ->
+                    if d.a = driver_attr && Db.values_compare_equal cmp_val d.v driver_val then f d)
+                  source_db.avet_index
+              in
+              iter_driver
+                (fun d ->
+                  let eid = d.e in
+                  if eid = !prev_e then driver_unique := false
+                  else (
+                    prev_e := eid;
+                    incr driver_count;
+                    driver_eids := eid :: !driver_eids));
+              let use_aevt_scan =
+                !driver_count >= 256
+                && !driver_unique
+                && can_use_dense_ids source_db !driver_eids
+              in
+              let preds_ok col_idx v =
+                match col_preds.(col_idx) with
+                | [] -> true
+                | [ (rp, thresh) ] ->
+                  Built_ins.matches_comparison_predicate rp (cmp_val v thresh)
+                | preds ->
+                  List.for_all
+                    (fun (rp, thresh) ->
+                      Built_ins.matches_comparison_predicate rp (cmp_val v thresh))
+                    preds
+              in
+              if use_aevt_scan then (
+                let max_e = source_db.max_datom_e in
+                let allowed = Bytes.make (max_e + 1) '\000' in
+                List.iter
+                  (fun eid ->
+                    if eid >= 0 && eid <= max_e then Bytes.unsafe_set allowed eid '\001')
+                  !driver_eids;
+                for i = 0 to n_ex - 1 do
+                  let ex_attr, ex_val = ex_arr.(i) in
+                  let b = { e = 0; a = ex_attr; v = Nil; tx = 0; added = true } in
+                  Query_timeout.iter_range ~from_:b ~to_:b ~cmp:a_cmp
+                    (fun d ->
+                      let eid = d.e in
+                      if eid >= 0 && eid <= max_e
+                         && Bytes.unsafe_get allowed eid = '\001'
+                         && cmp_val d.v ex_val = 0
+                      then
+                        Bytes.unsafe_set allowed eid '\000')
+                    source_db.aevt_index
+                done;
+                let single_val_col =
+                  match val_specs with
+                  | [| `Entity; `Attr v_attr |] -> Some (1, v_attr, true)
+                  | [| `Attr v_attr; `Entity |] -> Some (0, v_attr, false)
+                  | _ -> None
+                in
+                match single_val_col with
+                | Some (val_col, v_attr, entity_first) ->
+                  let b = { e = 0; a = v_attr; v = Nil; tx = 0; added = true } in
+                  let last_e = ref (-1) in
+                  Query_timeout.iter_range ~from_:b ~to_:b ~cmp:a_cmp
+                    (fun d ->
+                      let eid = d.e in
+                      if eid >= 0 && eid <= max_e
+                         && Bytes.unsafe_get allowed eid = '\001'
+                         && d.a = v_attr
+                      then (
+                        if eid = !last_e then raise Multiple_star_values;
+                        last_e := eid;
+                        if preds_ok val_col d.v then (
+                          let v_res = Query.result_of_ref (Query.result_of_datom_v d) in
+                          let row =
+                            if entity_first then [| Result_entity eid; v_res |]
+                            else [| v_res; Result_entity eid |]
+                          in
+                          rows_rev := row :: !rows_rev)))
+                    source_db.aevt_index
+                | None ->
+                  let tables =
+                    Array.init n_cols (fun j ->
+                      match val_specs.(j) with
+                      | `Entity -> None
+                      | `Attr v_attr ->
+                        let tbl = Array.make (max_e + 1) None in
+                        let last_e = ref (-1) in
+                        let b = { e = 0; a = v_attr; v = Nil; tx = 0; added = true } in
+                        Query_timeout.iter_range ~from_:b ~to_:b ~cmp:a_cmp
+                          (fun d ->
+                            let eid = d.e in
+                            if eid >= 0 && eid <= max_e
+                               && Bytes.unsafe_get allowed eid = '\001'
+                               && d.a = v_attr
+                            then (
+                              if eid = !last_e then raise Multiple_star_values;
+                              last_e := eid;
+                              if preds_ok j d.v then
+                                Array.unsafe_set tbl eid
+                                  (Some (Query.result_of_ref (Query.result_of_datom_v d)))))
+                          source_db.aevt_index;
+                        Some tbl)
+                  in
+                  List.iter
+                    (fun eid ->
+                      if eid >= 0 && eid <= max_e && Bytes.unsafe_get allowed eid = '\001' then (
+                        let ok = ref true in
+                        let j = ref 0 in
+                        while !j < n_cols && !ok do
+                          (match tables.(!j) with
+                           | None -> col_vals.(!j) <- Result_entity eid
+                           | Some tbl ->
+                             (match Array.unsafe_get tbl eid with
+                              | Some v -> col_vals.(!j) <- v
+                              | None -> ok := false));
+                          incr j
+                        done;
+                        if !ok then rows_rev := Array.copy col_vals :: !rows_rev))
+                    (List.rev !driver_eids))
+              else
+                iter_driver
+                  (fun d ->
+                    let eid = d.e in
+                    let excluded = ref false in
+                    let i = ref 0 in
+                    while !i < n_ex && not !excluded do
+                      let ex_attr, ex_val = ex_arr.(!i) in
+                      if eavt_has_value eid ex_attr ex_val then excluded := true;
+                      incr i
+                    done;
+                    if not !excluded then (
+                      let ok = ref true in
+                      let j = ref 0 in
+                      while !j < n_cols && !ok do
+                        (match val_specs.(!j) with
+                         | `Entity -> col_vals.(!j) <- Result_entity eid
+                         | `Attr attr ->
+                           (match eavt_one_val eid attr with
+                            | None -> ok := false
+                            | Some vd ->
+                              if preds_ok !j vd.v then
+                                col_vals.(!j) <- Query.result_of_ref (Query.result_of_datom_v vd)
+                              else
+                                ok := false));
+                        incr j
+                      done;
+                      if !ok then rows_rev := Array.copy col_vals :: !rows_rev));
+              let rel =
+                { attrs
+                ; rows = List.rev !rows_rev
+                ; lookup_vars
+                ; unique_rows = !driver_unique
+                }
+              in
+              let rel =
+                List.fold_left
+                  (fun acc -> function
+                    | ComparisonPredicate (predicate, left_term, right_term) ->
+                      filter_relation_comparison db acc predicate left_term right_term
+                    | _ -> acc)
+                  rel
+                  remaining_comps
+              in
+              Some rel
+            | _ -> None
+          in
+          (match direct_star_result with
+          | Some rel -> Some rel
+          | None when source_db.max_datom_e > 50_000 -> None
+          | None ->
           if List.exists (fun (_, _, datoms) -> Lazy.force datoms = []) constant_datoms then
             Some { attrs; rows = []; lookup_vars; unique_rows = true }
           else
@@ -1680,8 +2204,13 @@ end) = struct
                    filter_relation_comparison db relation predicate left_term right_term
                  | _ -> relation)
                relation
-               relation_comparisons)
+               relation_comparisons))
     | _ -> None
+
+  (* init_db and schema changes can leave multiple stored values even
+     for a cardinality-one attribute. Let the ordinary join expand them. *)
+  let relation_of_same_entity_patterns db source clauses =
+    try build_same_entity_relation db source clauses with Multiple_star_values -> None
 
   let relation_bindings relation =
     List.map (row_binding relation.attrs) relation.rows
@@ -1897,7 +2426,10 @@ end) = struct
 
   let rec visible_positions = function
     | [] -> []
-    | term :: rest -> pattern_position term rest :: visible_positions rest
+    | term :: rest as terms ->
+      let position = pattern_position term rest in
+      let tail = visible_positions rest in
+      if position == term && tail == rest then terms else position :: tail
 
   let rec bound_relation_clause binding = function
     | Pattern (e_term, a_term, v_term) ->
@@ -2268,13 +2800,404 @@ end) = struct
         |> List.exists (fun var -> List.exists (List.mem_assoc var) bindings)
       | _ -> false)
 
+  let is_reorderable_relation_clause = function
+    | Pattern _ | PatternTx _ | PatternTxOp _
+    | SourcePattern _ | SourcePatternTx _ | SourcePatternTxOp _
+    | ComparisonPredicate _ | EqualityPredicate _ -> true
+    | _ -> false
+
+  type planned_unit =
+    | Plan_star of
+        { vars : string list
+        ; has_avet_constant : bool
+        ; clauses : query_clause list
+        }
+    | Plan_clause of
+        { vars : string list
+        ; clause : query_clause
+        ; comparison : (comparison_predicate * query_term * query_term) option
+        }
+
+  let planned_unit_vars = function
+    | Plan_star { vars; _ } | Plan_clause { vars; _ } -> vars
+
+  let term_is_constant = function
+    | QValue _ | QEntity _ | QAttr _ | QIdent _ | QLookupRef _ -> true
+    | QVar _ | QWildcard | QSource _ -> false
+
+  let term_is_bound bound = function
+    | QVar var -> List.mem var bound
+    | term -> term_is_constant term
+
+  let pattern_parts db sources default_source = function
+    | Pattern (e, a, v) -> Some (default_source, [ e; a; v ])
+    | PatternTx (e, a, v, tx) -> Some (default_source, [ e; a; v; tx ])
+    | PatternTxOp (e, a, v, tx, op) -> Some (default_source, [ e; a; v; tx; op ])
+    | SourcePattern (s, e, a, v) -> Some (source db sources s, [ e; a; v ])
+    | SourcePatternTx (s, e, a, v, tx) -> Some (source db sources s, [ e; a; v; tx ])
+    | SourcePatternTxOp (s, e, a, v, tx, op) -> Some (source db sources s, [ e; a; v; tx; op ])
+    | _ -> None
+
+  (* Joins compare normalized keys but retain the first binding for predicates
+     and projection. End the run before a variable changes representation. *)
+  let take_reorderable_run db sources default_source clauses =
+    let roles = Hashtbl.create 8 in
+    let same_role var role =
+      match Hashtbl.find_opt roles var with
+      | None -> Hashtbl.add roles var role; true
+      (* Even two value positions can bind different representations of
+         the same join key (e.g. an integer and an integral float). *)
+      | Some previous -> previous = role && role <> `Value
+    in
+    let compatible clause =
+      match pattern_parts db sources default_source clause with
+      (* A repeated variable may be projected from a different position
+         than the one used for range pushdown. Preserve clause adjacency. *)
+      | Some (_, terms) when not (pattern_vars_unique terms) -> false
+      | Some (src, (_ :: attr :: _ as terms)) ->
+        let lookups = relation_lookup_vars_of_source src terms in
+        List.for_all
+          (function
+            | QVar var as term ->
+              let role =
+                if List.mem_assoc var lookups then `Entity
+                else if term = attr then `Attribute
+                else `Value
+              in
+              same_role var role
+            | _ -> true)
+          terms
+      | _ -> true
+    in
+    let rec loop acc = function
+      | clause :: rest when is_reorderable_relation_clause clause && compatible clause ->
+        loop (clause :: acc) rest
+      | rest -> List.rev acc, rest
+    in
+    loop [] clauses
+
+  let attr_uses_avet_in_source source attr =
+    match source with
+    | Db_source source_db ->
+      (not (query_evaluator_context.is_reverse_ref attr))
+      && Schema.schema_attr_is_avet_accessible source_db.schema attr
+    | Relation_source _ -> false
+
+  let planned_unit_score db sources default_source bound = function
+    | Plan_star { has_avet_constant; _ } ->
+      if has_avet_constant then 2 else 5
+    | Plan_clause { clause; comparison; _ } ->
+      (match pattern_parts db sources default_source clause with
+       | Some (src, e :: a :: v :: _) ->
+         let e_bound = term_is_bound bound e in
+         let a_bound =
+           match a with
+           | QAttr _ | QValue _ -> true
+           | _ -> term_is_bound bound a
+         in
+         let v_const = term_is_constant v in
+         let v_bound = term_is_bound bound v in
+         let avet =
+           match a with
+           | QAttr attr -> attr_uses_avet_in_source src attr
+           | _ -> false
+         in
+         if e_bound && a_bound && v_bound then 0
+         else if e_bound && a_bound then 1
+         else if a_bound && v_const && avet then 2
+         else if Option.is_some comparison && avet then 3
+         else if a_bound && v_bound && avet then 4
+         else if a_bound && v_const then 5
+         else if a_bound then 6
+         else 7
+       | _ -> 7)
+
   let eval_relation_from_empty db sources default_source clauses =
     let clauses = promote_attr_binding_clauses clauses in
+    let eval_single_pattern relation src terms =
+      match terms with
+      | [ _; _; _ ] when relation.attrs <> [] ->
+        (match stream_join_pattern db src relation terms with
+         | Some next -> Some next
+         | None ->
+           let* next = relation_of_pattern db src terms in
+           Some (hash_join relation next))
+      | _ ->
+        let* next = relation_of_pattern db src terms in
+        Some (hash_join relation next)
+    in
+    let eval_filter relation = function
+      | ComparisonPredicate (predicate, left_term, right_term) ->
+        filter_relation_comparison db relation predicate left_term right_term
+      | EqualityPredicate (predicate, terms) ->
+        filter_relation_equality db relation predicate terms
+      | _ -> relation
+    in
+    let eval_planned_run relation run =
+      let patterns, predicates =
+        List.partition
+          (function
+            | ComparisonPredicate _ | EqualityPredicate _ -> false
+            | _ -> true)
+          run
+      in
+      let star_groups : (string, query_clause list) Hashtbl.t = Hashtbl.create 8 in
+      let star_candidate_entity = function
+        | Pattern (QVar e_var, QAttr attr, (QVar _ | QValue _ | QWildcard))
+          when not (query_evaluator_context.is_reverse_ref attr) ->
+          Some e_var
+        | _ -> None
+      in
+      List.iter
+        (fun clause ->
+          match star_candidate_entity clause with
+          | Some e_var ->
+            let prev = Option.value (Hashtbl.find_opt star_groups e_var) ~default:[] in
+            Hashtbl.replace star_groups e_var (clause :: prev)
+          | None -> ())
+        patterns;
+      let valid_star e_var group_rev =
+        let group = List.rev group_rev in
+        match group with
+        | _ :: _ :: _ ->
+          let has_constant =
+            List.exists
+              (function
+                | Pattern (_, _, QValue _) -> true
+                | _ -> false)
+              group
+          in
+          if not has_constant then None
+          else
+            let seen_v = Hashtbl.create (List.length group) in
+            let ok =
+              List.for_all
+                (function
+                  | Pattern (_, _, QVar v) when v = e_var -> false
+                  | Pattern (_, _, QVar v) ->
+                    if Hashtbl.mem seen_v v then false
+                    else (Hashtbl.add seen_v v (); true)
+                  | _ -> true)
+                group
+            in
+            if ok then Some group else None
+        | _ -> None
+      in
+      let active_stars : (string, query_clause list) Hashtbl.t = Hashtbl.create 4 in
+      Hashtbl.iter
+        (fun e_var group_rev ->
+          match valid_star e_var group_rev with
+          | Some group -> Hashtbl.replace active_stars e_var group
+          | None -> ())
+        star_groups;
+      let standalone_patterns =
+        List.filter
+          (fun clause ->
+            match star_candidate_entity clause with
+            | Some e_var -> not (Hashtbl.mem active_stars e_var)
+            | None -> true)
+          patterns
+      in
+      let star_value_vars e_var group =
+        List.filter_map
+          (function
+            | Pattern (_, _, QVar v) when v <> e_var && not (List.mem v relation.attrs) -> Some v
+            | _ -> None)
+          group
+      in
+      let star_attached : (string, query_clause list) Hashtbl.t = Hashtbl.create 4 in
+      let remaining_predicates =
+        List.filter
+          (fun pred ->
+            match pred with
+            | ComparisonPredicate (p, l, r) ->
+              let owner =
+                Hashtbl.fold
+                  (fun e_var group acc ->
+                    match acc with
+                    | Some _ -> acc
+                    | None ->
+                      let vvars = star_value_vars e_var group in
+                      if
+                        List.exists
+                          (fun v -> Option.is_some (range_predicate_for_var v p l r))
+                          vvars
+                      then Some e_var
+                      else None)
+                  active_stars
+                  None
+              in
+              (match owner with
+               | Some e_var ->
+                 let prev = Option.value (Hashtbl.find_opt star_attached e_var) ~default:[] in
+                 Hashtbl.replace star_attached e_var (pred :: prev);
+                 false
+               | None -> true)
+            | _ -> true)
+          predicates
+      in
+      let star_units =
+        let emitted = Hashtbl.create 4 in
+        List.filter_map
+          (fun clause ->
+            match star_candidate_entity clause with
+            | Some e_var when Hashtbl.mem active_stars e_var && not (Hashtbl.mem emitted e_var) ->
+              Hashtbl.add emitted e_var ();
+              let group = Hashtbl.find active_stars e_var in
+              let attached =
+                List.rev (Option.value (Hashtbl.find_opt star_attached e_var) ~default:[])
+              in
+              let star_clauses = group @ attached in
+              let vars =
+                star_clauses
+                |> List.concat_map Query.vars_of_clause
+                |> List.sort_uniq String.compare
+              in
+              let has_avet_constant =
+                List.exists
+                  (function
+                    | Pattern (_, QAttr attr, QValue _) -> attr_uses_avet_in_source default_source attr
+                    | _ -> false)
+                  group
+              in
+              Some (Plan_star { vars; has_avet_constant; clauses = star_clauses })
+            | _ -> None)
+          patterns
+      in
+      let pattern_units, pending_filters =
+        let preds = ref remaining_predicates in
+        let take_range_pred value_var =
+          let rec find acc = function
+            | [] -> None
+            | (ComparisonPredicate (p, l, r) as pred) :: rest ->
+              if
+                (not (List.mem value_var relation.attrs))
+                && Option.is_some (range_predicate_for_var value_var p l r)
+              then (
+                preds := List.rev_append acc rest;
+                Some (p, l, r))
+              else find (pred :: acc) rest
+            | pred :: rest -> find (pred :: acc) rest
+          in
+          find [] !preds
+        in
+        let units =
+          List.map
+            (fun clause ->
+              let comparison =
+                match clause with
+                | Pattern (_, QAttr _, QVar v)
+                | PatternTx (_, QAttr _, QVar v, _)
+                | SourcePattern (_, _, QAttr _, QVar v) ->
+                  take_range_pred v
+                | _ -> None
+              in
+              let vars = Query.vars_of_clause clause in
+              Plan_clause { vars; clause; comparison })
+            standalone_patterns
+        in
+        units, !preds
+      in
+      let rec step relation units filters =
+        Query_timeout.check ();
+        let bound = relation.attrs in
+        let ready, filters =
+          List.partition
+            (fun pred ->
+              let pvars = Query.vars_of_clause pred in
+              List.for_all (fun v -> List.mem v bound) pvars)
+            filters
+        in
+        let relation = List.fold_left eval_filter relation ready in
+        if relation.rows = [] then
+          Some { relation with rows = []; unique_rows = true }
+        else
+          match units with
+          | [] -> Some (List.fold_left eval_filter relation filters)
+          | _ ->
+            let connected =
+              if bound = [] then units
+              else
+                let conn =
+                  List.filter
+                    (fun u -> List.exists (fun v -> List.mem v bound) (planned_unit_vars u))
+                    units
+                in
+                if conn <> [] then conn else units
+            in
+            let best_unit =
+              match connected with
+              | first :: rest ->
+                let best_score = ref (planned_unit_score db sources default_source bound first) in
+                let best = ref first in
+                List.iter
+                  (fun candidate ->
+                    let s = planned_unit_score db sources default_source bound candidate in
+                    if s < !best_score then (
+                      best_score := s;
+                      best := candidate))
+                  rest;
+                !best
+              | [] -> invalid_arg "unreachable empty connected units"
+            in
+            let rest_units =
+              let rec remove_first acc = function
+                | [] -> List.rev acc
+                | u :: rest when u == best_unit -> List.rev_append acc rest
+                | u :: rest -> remove_first (u :: acc) rest
+              in
+              remove_first [] units
+            in
+            let* relation =
+              match best_unit with
+              | Plan_star { clauses = star_clauses; _ } ->
+                (match relation_of_same_entity_patterns db default_source star_clauses with
+                 | Some star_rel -> Some (hash_join relation star_rel)
+                 | None ->
+                   let rec eval_star rel = function
+                     | [] -> Some rel
+                     | ComparisonPredicate (p, l, r) :: rest ->
+                       eval_star (filter_relation_comparison db rel p l r) rest
+                     | clause :: rest ->
+                       (match pattern_parts db sources default_source clause with
+                        | Some (src, terms) ->
+                          let* rel = eval_single_pattern rel src terms in
+                          eval_star rel rest
+                        | None -> None)
+                   in
+                   eval_star relation star_clauses)
+              | Plan_clause { clause; comparison; _ } ->
+                (match pattern_parts db sources default_source clause, comparison with
+                 | Some (src, terms), Some (predicate, left_term, right_term) ->
+                   (match relation_of_pattern_with_comparison db src terms predicate left_term right_term with
+                    | Some next -> Some (hash_join relation next)
+                    | None ->
+                      let* rel = eval_single_pattern relation src terms in
+                      Some (filter_relation_comparison db rel predicate left_term right_term))
+                 | Some (src, terms), None ->
+                   eval_single_pattern relation src terms
+                 | None, _ -> None)
+            in
+            step relation rest_units filters
+      in
+      step relation (star_units @ pattern_units) pending_filters
+    in
     let rec apply relation clauses =
       Query_timeout.check ();
       match clauses with
       | [] -> Some relation
       | _ when relation.rows = [] -> Some { relation with rows = []; unique_rows = true }
+      | clause :: _ when is_reorderable_relation_clause clause ->
+        let run, rest = take_reorderable_run db sources default_source clauses in
+        (match run with
+         | _ :: _ :: _ ->
+           let* relation = eval_planned_run relation run in
+           apply relation rest
+         | _ -> apply_one relation clauses)
+      | _ -> apply_one relation clauses
+    and apply_one relation clauses =
+      match clauses with
+      | [] -> Some relation
       | Pattern (e_term, a_term, v_term) :: ComparisonPredicate (predicate, left_term, right_term) :: rest ->
         let terms = [ e_term; a_term; v_term ] in
         (match relation_of_pattern_with_comparison db default_source terms predicate left_term right_term with
@@ -2448,18 +3371,25 @@ end) = struct
         | [ binding ] when not (List.exists (negation_uses_input binding) clauses) -> Some binding
         | _ -> None
       in
-      let pattern_relation relation source terms =
-        let terms = visible_positions terms in
+      let pattern_relation relation source original =
+        let visible = visible_positions original in
         let terms =
           match single_binding with
-          | None -> terms
+          | None -> visible
           | Some row ->
             List.mapi (fun i term ->
-              if i = 1 then bound_attr_pattern_term row term else bound_pattern_term row term) terms
+              if i = 1 then bound_attr_pattern_term row term else bound_pattern_term row term) visible
         in
-        match relation_of_pattern_with_bindings db source (relation_bindings relation) terms with
-        | Some relation -> Some relation
-        | None -> relation_of_pattern db source terms
+        let* next =
+          match relation_of_pattern_with_bindings db source (relation_bindings relation) terms with
+          | Some relation -> Some relation
+          | None -> relation_of_pattern db source terms
+        in
+        (* Only the last occurrence supplies a column, but upstream derives
+           lookup roles from all positions before a multi-row join. *)
+        if single_binding = None && visible != original then
+          Some { next with lookup_vars = relation_lookup_vars_of_source source original }
+        else Some next
       in
       let rec apply relation clauses =
         Query_timeout.check ();
@@ -2467,8 +3397,26 @@ end) = struct
         | [] -> Some (relation_bindings relation)
         | _ when relation.rows = [] -> Some []
         | Pattern (e_term, a_term, v_term) :: rest ->
-          let* next = pattern_relation relation default_source [ e_term; a_term; v_term ] in
-          apply (hash_join relation next) rest
+          let terms = [ e_term; a_term; v_term ] in
+          let prefer_eavt_probe =
+            match single_binding, e_term, v_term with
+            | None, QVar e_var, _ when List.mem e_var relation.attrs ->
+              (match v_term with
+               | QVar v_var -> not (List.mem v_var relation.attrs)
+               | _ -> true)
+            | _ -> false
+          in
+          let probe =
+            if prefer_eavt_probe then stream_join_pattern db default_source relation terms else None
+          in
+          let* joined =
+            match probe with
+            | Some next -> Some next
+            | None ->
+              let* next = pattern_relation relation default_source terms in
+              Some (hash_join relation next)
+          in
+          apply joined rest
         | PatternTx (e_term, a_term, v_term, tx_term) :: rest ->
           let* next = pattern_relation relation default_source [ e_term; a_term; v_term; tx_term ] in
           apply (hash_join relation next) rest
@@ -2669,15 +3617,26 @@ end) = struct
   
   let closure_index_build (source_context : Query.source_context) source_db attr =
     let index = closure_index_empty () in
-    source_context.pattern_datoms source_db QWildcard (QAttr attr) QWildcard None
-    |> Seq.iter (fun datom ->
+    let record_datom datom =
       match closure_eid_of_value datom.v with
       | Some parent ->
         Hashtbl.replace index.up datom.e (datom.v :: table_get index.up datom.e);
         Hashtbl.replace index.down parent (datom.e :: table_get index.down parent)
       | None ->
         Hashtbl.replace index.leaf_up datom.e (datom.v :: table_get index.leaf_up datom.e);
-        Hashtbl.replace index.leaf_down datom.v (datom.e :: table_get index.leaf_down datom.v));
+        Hashtbl.replace index.leaf_down datom.v (datom.e :: table_get index.leaf_down datom.v)
+    in
+    if
+      source_db.duplicate_datoms = []
+      && Option.is_none source_db.filter_pred
+      && not (query_evaluator_context.is_reverse_ref attr)
+    then (
+      let b = { e = 0; a = attr; v = Nil; tx = 0; added = true } in
+      let a_cmp left_d right_d = Util.compare_attr left_d.a right_d.a in
+      Query_timeout.iter_range ~from_:b ~to_:b ~cmp:a_cmp record_datom source_db.aevt_index)
+    else
+      source_context.pattern_datoms source_db QWildcard (QAttr attr) QWildcard None
+      |> Seq.iter record_datom;
     index
   
   let closure_index callables source_name source_context source_db attr =
@@ -2891,7 +3850,97 @@ end) = struct
     | [], _ -> []
     | _, [] -> bindings
     | _ ->
+    let suffix_relation_is_selective_for_binding seed suffix_clauses =
+      suffix_clauses
+      |> List.exists (function
+        | Pattern (e_term, QAttr _, v_term)
+        | SourcePattern (_, e_term, QAttr _, v_term)
+        | PatternTx (e_term, QAttr _, v_term, _)
+        | SourcePatternTx (_, e_term, QAttr _, v_term, _)
+        | PatternTxOp (e_term, QAttr _, v_term, _, _)
+        | SourcePatternTxOp (_, e_term, QAttr _, v_term, _, _) ->
+          query_term_is_ground (bound_pattern_term seed e_term)
+          || query_term_is_ground (bound_pattern_term seed v_term)
+        | _ -> false)
+    in
+    let suffix_relation_binds_unbound_invocation seed terms suffix_clauses =
+      let unbound_vars =
+        Query.vars_of_query_terms terms
+        |> List.filter (fun var -> not (List.mem_assoc var seed))
+      in
+      let bound_vars = suffix_relation_bound_vars suffix_clauses in
+      List.exists (fun var -> List.mem var bound_vars) unbound_vars
+    in
+    (* Binding a rule's outputs early can change the scope of negation,
+       suppress exceptions or skip effects, including in nested rules. *)
+    let rec reorderable visited = function
+      | (Pattern _ | PatternTx _ | PatternTxOp _
+        | SourcePattern _ | SourcePatternTx _ | SourcePatternTxOp _
+        | SourceRelationPattern _) as clause -> not (clause_has_lookup_ref clause)
+      | StringBuildValue _ | ContainsValue _ -> true
+      | Or branches -> List.for_all (List.for_all (reorderable visited)) branches
+      | Rule (name, terms) ->
+        let arity = List.length terms in
+        let key = name, arity in
+        let candidates = Query.matching_rules rules name arity in
+        not (List.mem key visited)
+        && candidates <> []
+        && not (List.exists (function QLookupRef _ -> true | _ -> false) terms)
+        && (Option.is_some (transitive_closure_attr candidates)
+            || List.for_all (fun rule ->
+                 List.for_all (reorderable (key :: visited)) rule.rule_body) candidates)
+      | clause -> Option.is_some (hoistable_clause_io clause)
+    in
+    (* A join may resolve a stored value to an entity ID but must still
+       project the first binding. Only move shared, unbound variables
+       across a rule when both sides produce entity IDs in every branch. *)
+    let rec binds_entity visited src var clauses =
+      match List.find_opt (fun clause -> List.mem var (Query.vars_of_clause clause)) clauses with
+      | Some (Or branches) -> List.for_all (binds_entity visited src var) branches
+      | Some (Rule (name, terms)) ->
+        let arity = List.length terms in
+        let key = name, arity in
+        let candidates = Query.matching_rules rules name arity in
+        (match transitive_closure_attr candidates, terms, src with
+         | Some attr, [_; child], Db_source source_db ->
+           child = QVar var || is_ref_attr source_db attr
+         | _ ->
+           not (List.mem key visited)
+           && candidates <> []
+           && List.for_all (fun rule ->
+                List.for_all2 (fun param term ->
+                  term <> QVar var || binds_entity (key :: visited) src param rule.rule_body)
+                  rule.rule_params terms) candidates)
+      | Some clause ->
+        (match pattern_parts db sources src clause with
+         | Some (source, terms) -> List.mem_assoc var (relation_lookup_vars_of_source source terms)
+         | None -> false)
+      | None -> false
+    in
+    let can_move_before seed src earlier later =
+      let earlier_vars = List.concat_map Query.vars_of_clause earlier in
+      List.concat_map Query.vars_of_clause later
+      |> List.for_all (fun var ->
+        List.mem_assoc var seed || not (List.mem var earlier_vars)
+        || (binds_entity [] src var earlier && binds_entity [] default_source var later))
+    in
+    let split_bound_suffix seed rest =
+      let prefix, suffix = split_suffix_relation_prefix rest in
+      let rec walk bound count = function
+        | [] -> prefix, suffix
+        | (ComparisonPredicate _ as clause) :: tail ->
+          if List.for_all (fun var -> List.mem var bound) (Query.vars_of_clause clause) then
+            walk bound (count + 1) tail
+          else
+            List.take count prefix, List.drop count rest
+        | clause :: tail ->
+          walk (Query.vars_of_clause clause @ bound) (count + 1) tail
+      in
+      walk (List.map fst seed) 0 prefix
+    in
     let eval_rule_with_suffix_relation_context
+        ~closure_only
+        seed
         rule_db
         rule_sources
         rule_default_source
@@ -2899,32 +3948,43 @@ end) = struct
         name
         terms
         rest =
-      let suffix_prefix, suffix_rest = split_suffix_relation_prefix rest in
+      let suffix_prefix, suffix_rest = split_bound_suffix seed rest in
       let candidates = Query.matching_rules rules name (List.length terms) in
-      let suffix_safe = List.for_all rule_safe_for_suffix_relation_context candidates in
+      let is_closure = Option.is_some (transitive_closure_attr candidates) in
+      let key_active =
+        is_closure
+        && List.mem (rule_call_key rule_db source_name name seed terms) active_rules
+      in
+      let suffix_safe =
+        is_closure || List.for_all rule_safe_for_suffix_relation_context candidates
+      in
       if suffix_prefix = []
          || candidates = []
-         || List.exists rule_is_recursive candidates
+         || key_active
+         || (closure_only && not is_closure)
+         || ((not is_closure) && List.exists rule_is_recursive candidates)
          || List.exists clause_has_lookup_ref suffix_prefix
-         || not (suffix_relation_is_selective suffix_prefix)
-         || not (suffix_relation_binds_invocation terms suffix_prefix)
+         || not (suffix_relation_is_selective_for_binding seed suffix_prefix)
+         || not (suffix_relation_binds_unbound_invocation seed terms suffix_prefix)
+         || not (reorderable [] (Rule (name, terms)))
+         || not (can_move_before seed rule_default_source [Rule (name, terms)] suffix_prefix)
       then
         None
       else
-        match eval_relation_clauses db sources default_source bindings suffix_prefix with
+        match
+          eval_relation_clauses
+            ~allow_initial_bindings:(seed <> [])
+            db
+            sources
+            default_source
+            bindings
+            suffix_prefix
+        with
         | None -> None
-        | Some [] ->
-          if suffix_safe then
-            Some []
-          else
-            (match first_malformed_lookup_ref_value_for_rules rule_db rule_default_source candidates with
-             | Some value -> invalid_arg (malformed_lookup_ref_message value)
-             | None -> Some [])
         | Some _ when (not suffix_safe)
                       && source_has_malformed_lookup_ref_value_for_rules rule_db rule_default_source candidates ->
-          (match first_malformed_lookup_ref_value_for_rules rule_db rule_default_source candidates with
-           | Some value -> invalid_arg (malformed_lookup_ref_message value)
-           | None -> None)
+          None
+        | Some [] -> Some []
         | Some context_bindings ->
           (match
              eval_nonrecursive_rule_for_bindings
@@ -2952,8 +4012,194 @@ end) = struct
                   rule_bindings
                   suffix_rest))
     in
+    let term_is_ground_with ground_vars = function
+      | QVar var -> List.mem var ground_vars
+      | QWildcard -> false
+      | _ -> true
+    in
+    let rec clause_simple_positive_info visited ground_vars = function
+      | Pattern (e_term, a_term, v_term) as clause ->
+        if clause_has_lookup_ref clause then
+          None
+        else
+          let selective =
+            match a_term with
+            | QAttr _ ->
+              term_is_ground_with ground_vars e_term
+              || term_is_ground_with ground_vars v_term
+            | _ -> false
+          in
+          Some (selective, Query.vars_of_query_terms [ e_term; a_term; v_term ])
+      | Rule (rname, rterms) ->
+        if List.exists (function QLookupRef _ -> true | _ -> false) rterms then
+          None
+        else
+          let arity = List.length rterms in
+          let candidates = Query.matching_rules rules rname arity in
+          if candidates = [] then
+            None
+          else if Option.is_some (transitive_closure_attr candidates) then
+            let selective = List.exists (term_is_ground_with ground_vars) rterms in
+            Some (selective, Query.vars_of_query_terms rterms)
+          else if List.exists rule_is_recursive candidates || List.mem (rname, arity) visited then
+            None
+          else
+            let visited' = (rname, arity) :: visited in
+            let candidate_info rule =
+              if List.length rule.rule_params <> arity then
+                None
+              else
+                let param_ground =
+                  List.fold_left2
+                    (fun acc param term ->
+                      if term_is_ground_with ground_vars term then param :: acc else acc)
+                    []
+                    rule.rule_params
+                    rterms
+                in
+                match body_simple_positive_info visited' param_ground rule.rule_body with
+                | None -> None
+                | Some (body_sel, body_vars) ->
+                  let bound_invocation_vars =
+                    List.fold_left2
+                      (fun acc param term ->
+                        match term with
+                        | QVar var
+                          when List.mem param body_vars || List.mem param param_ground ->
+                          var :: acc
+                        | _ -> acc)
+                      []
+                      rule.rule_params
+                      rterms
+                    |> List.sort_uniq compare
+                  in
+                  Some (body_sel, bound_invocation_vars)
+            in
+            let rec collect_candidates acc = function
+              | [] ->
+                (match acc with
+                 | [] -> None
+                 | (first_sel, first_vars) :: rest ->
+                   let all_sel = first_sel && List.for_all fst rest in
+                   let common_vars =
+                     List.filter
+                       (fun v -> List.for_all (fun (_, vs) -> List.mem v vs) rest)
+                       first_vars
+                   in
+                   Some (all_sel, common_vars))
+              | rule :: rest ->
+                (match candidate_info rule with
+                 | None -> None
+                 | Some info -> collect_candidates (info :: acc) rest)
+            in
+            collect_candidates [] candidates
+      | Or branches ->
+        (match branches with
+         | [] -> None
+         | _ ->
+           let rec collect_branches acc = function
+             | [] ->
+               (match acc with
+                | [] -> None
+                | (first_sel, first_free) :: rest ->
+                  if List.for_all (fun (_, free) -> free = first_free) rest then
+                    Some (first_sel && List.for_all fst rest, first_free)
+                  else
+                    None)
+             | [] :: _ -> None
+             | branch :: rest ->
+               (match body_simple_positive_info visited ground_vars branch with
+                | None -> None
+                | Some (b_sel, b_vars) ->
+                  let free_vars =
+                    List.filter (fun v -> not (List.mem v ground_vars)) b_vars
+                    |> List.sort_uniq compare
+                  in
+                  collect_branches ((b_sel, free_vars) :: acc) rest)
+           in
+           collect_branches [] branches)
+      | _ -> None
+    and body_simple_positive_info visited ground_vars body =
+      let rec walk sel vars = function
+        | [] -> Some (sel, List.sort_uniq compare vars)
+        | clause :: rest ->
+          (match clause_simple_positive_info visited ground_vars clause with
+           | None -> None
+           | Some (c_sel, c_vars) -> walk (sel || c_sel) (c_vars @ vars) rest)
+      in
+      walk false [] body
+    in
+    let eval_rule_with_selective_clause_context seed leading_clause name terms rest =
+      let ground_vars = List.map fst seed in
+      let candidates = Query.matching_rules rules name (List.length terms) in
+      let unbound_leading_vars =
+        Query.vars_of_query_terms terms
+        |> List.filter (fun v -> not (List.mem v ground_vars))
+      in
+      let leading_already_simple_selective =
+        match clause_simple_positive_info [] ground_vars leading_clause with
+        | Some (true, _) -> true
+        | _ -> false
+      in
+      if candidates = []
+         || List.exists rule_is_recursive candidates
+         || unbound_leading_vars = []
+         || leading_already_simple_selective
+         || not (reorderable [] leading_clause)
+      then
+        None
+      else
+        let rec find_selective before = function
+          | [] -> None
+          | clause :: after ->
+            (match clause_simple_positive_info [] ground_vars clause with
+             | Some (true, c_vars)
+               when List.exists (fun v -> List.mem v c_vars) unbound_leading_vars ->
+               Some (List.rev before, clause, after)
+             | _ ->
+               (match clause with
+                | Rule _ | Pattern _ | Or _ when reorderable [] clause ->
+                  find_selective (clause :: before) after
+                | _ -> None))
+        in
+        match find_selective [] rest with
+        | None -> None
+        | Some (before_sel, sel_clause, _)
+          when not (can_move_before seed default_source (leading_clause :: before_sel) [sel_clause]) ->
+          None
+        | Some (before_sel, sel_clause, after_sel) ->
+          let skipped_rules =
+            leading_clause :: before_sel
+            |> List.concat_map (function
+              | Rule (rname, rterms) -> Query.matching_rules rules rname (List.length rterms)
+              | _ -> [])
+          in
+          let suffix_safe = List.for_all rule_safe_for_suffix_relation_context skipped_rules in
+          (* A possible malformed lookup is a reason to preserve evaluation
+             order. Only matching an actual entity term can report the error. *)
+          if not suffix_safe
+             && source_has_malformed_lookup_ref_value_for_rules db default_source skipped_rules
+          then
+            None
+          else
+            let context_bindings =
+              eval_clauses ~active_rules ~callables ~default_source db sources rules bindings [ sel_clause ]
+            in
+            Some
+              (eval_clauses
+                 ~active_rules
+                 ~callables
+                 ~default_source
+                 db
+                 sources
+                 rules
+                 context_bindings
+                 (leading_clause :: before_sel @ after_sel))
+    in
     match active_rules, query_callables_empty callables, rules, bindings with
-    | [], true, _ :: _, [ binding ] when clauses_have_impossible_rule db sources default_source rules binding clauses ->
+    | [], true, _ :: _, [ binding ]
+      when clauses_have_impossible_rule db sources default_source rules binding clauses
+           && List.for_all (function Rule _ as clause -> reorderable [] clause | _ -> true) clauses ->
       []
     | _ ->
       let relation_bindings =
@@ -2981,15 +4227,34 @@ end) = struct
       (match
          query_callables_empty callables, bindings, clauses, relation_prefix, rest
        with
-       | true, [ [] ], (Rule (name, terms) :: rule_rest), [], _ when active_rules = [] ->
-         (match eval_rule_with_suffix_relation_context db sources default_source "" name terms rule_rest with
+       | true, [ seed ], ((Rule (name, terms) as leading_clause) :: rule_rest), [], _ ->
+         (match
+            eval_rule_with_suffix_relation_context
+              ~closure_only:(active_rules <> [])
+              seed
+              db
+              sources
+              default_source
+              ""
+              name
+              terms
+              rule_rest
+          with
           | Some bindings -> bindings
-          | None -> eval_sequential bindings clauses)
-       | true, [ [] ], (SourceRule (source_name, name, terms) :: rule_rest), [], _ when active_rules = [] ->
+          | None ->
+            if active_rules = [] then
+              (match eval_rule_with_selective_clause_context seed leading_clause name terms rule_rest with
+               | Some bindings -> bindings
+               | None -> eval_sequential bindings clauses)
+            else
+              eval_sequential bindings clauses)
+       | true, [ seed ], (SourceRule (source_name, name, terms) :: rule_rest), [], _ ->
          let rule_db = source_db db sources source_name in
          let source_sources = sources_with_root_default db sources in
          (match
             eval_rule_with_suffix_relation_context
+              ~closure_only:(active_rules <> [])
+              seed
               rule_db
               source_sources
               (Db_source rule_db)
@@ -3273,6 +4538,7 @@ end) = struct
 
   and db_pattern_has_no_match db source terms =
     match source, terms with
+    | Db_source _, QValue value :: _ when malformed_lookup_ref_value value -> false
     | Db_source source_db, [ e_term; QAttr attr; QValue (String _ as value) ]
       when is_ref_attr source_db attr ->
       let source_context = query_source_context db in
@@ -3302,6 +4568,11 @@ end) = struct
     | _ -> false
 
   and bound_rule_clause_has_no_match db sources default_source binding = function
+    (* Substituting a shared value into every occurrence can constrain
+       a column that does not supply the projected binding. *)
+    | clause when (match pattern_parts db sources default_source clause with
+                   | Some (_, terms) -> not (pattern_vars_unique terms)
+                   | None -> false) -> false
     | Pattern (e_term, a_term, v_term) ->
       db_pattern_has_no_match
         db
@@ -3454,40 +4725,95 @@ end) = struct
 
   and grouped_bindings_by_join_key db vars bindings =
     let grouped = Hashtbl.create (List.length bindings) in
+    let unkeyed = ref [] in
     bindings
     |> List.iter (fun binding ->
       match binding_join_key db vars binding with
-      | None -> ()
+      | None -> unkeyed := binding :: !unkeyed
       | Some key ->
         let existing = Option.value (Hashtbl.find_opt grouped key) ~default:[] in
         Hashtbl.replace grouped key (binding :: existing));
-    grouped
+    grouped, List.rev !unkeyed
 
-  and bindings_for_projected_join_key db vars grouped all_bindings binding =
-    match binding_join_key db vars binding with
-    | None -> all_bindings
-    | Some key ->
-      (match Hashtbl.find_opt grouped key with
-       | Some bindings -> List.rev bindings
-       | None -> [])
+  and bound_join_vars vars outer_bindings =
+    match outer_bindings with
+    | [] -> []
+    | first :: rest ->
+      List.filter
+        (fun var ->
+          List.mem_assoc var first
+          && List.for_all (fun binding -> List.mem_assoc var binding) rest)
+        vars
+
+  and bindings_for_projected_join_key db join_vars grouped unkeyed all_bindings binding =
+    if join_vars = [] then
+      all_bindings
+    else
+      match binding_join_key db join_vars binding with
+      | None -> all_bindings
+      | Some key ->
+        (match Hashtbl.find_opt grouped key with
+         | Some bindings ->
+           if unkeyed = [] then List.rev bindings else List.rev_append bindings unkeyed
+         | None -> unkeyed)
 
   and merge_projected_bindings db vars outer_bindings inner_bindings =
-    let grouped_inner_bindings = grouped_bindings_by_join_key db vars inner_bindings in
-    outer_bindings
-    |> List.concat_map (fun outer_binding ->
-      bindings_for_projected_join_key db vars grouped_inner_bindings inner_bindings outer_binding
-      |> List.filter_map (merge_projected_binding db vars outer_binding))
+    let join_vars = bound_join_vars vars outer_bindings in
+    if join_vars = [] then
+      outer_bindings
+      |> List.concat_map (fun outer_binding ->
+        inner_bindings |> List.filter_map (merge_projected_binding db vars outer_binding))
+    else
+      let grouped_inner_bindings, unkeyed =
+        grouped_bindings_by_join_key db join_vars inner_bindings
+      in
+      outer_bindings
+      |> List.concat_map (fun outer_binding ->
+        bindings_for_projected_join_key
+          db
+          join_vars
+          grouped_inner_bindings
+          unkeyed
+          inner_bindings
+          outer_binding
+        |> List.filter_map (merge_projected_binding db vars outer_binding))
 
-  and binding_has_projected_match db vars grouped_projected_bindings projected_bindings binding =
-    bindings_for_projected_join_key db vars grouped_projected_bindings projected_bindings binding
+  and binding_has_projected_match db vars join_vars grouped_projected_bindings unkeyed projected_bindings binding =
+    bindings_for_projected_join_key
+      db
+      join_vars
+      grouped_projected_bindings
+      unkeyed
+      projected_bindings
+      binding
     |> List.exists (fun projected_binding ->
       Option.is_some (merge_projected_binding db vars binding projected_binding))
 
   and exclude_projected_bindings db vars outer_bindings projected_bindings =
-    let grouped_projected_bindings = grouped_bindings_by_join_key db vars projected_bindings in
-    outer_bindings
-    |> List.filter (fun outer_binding ->
-      not (binding_has_projected_match db vars grouped_projected_bindings projected_bindings outer_binding))
+    let join_vars = bound_join_vars vars outer_bindings in
+    if join_vars = [] then
+      outer_bindings
+      |> List.filter (fun outer_binding ->
+        not
+          (List.exists
+             (fun projected_binding ->
+               Option.is_some (merge_projected_binding db vars outer_binding projected_binding))
+             projected_bindings))
+    else
+      let grouped_projected_bindings, unkeyed =
+        grouped_bindings_by_join_key db join_vars projected_bindings
+      in
+      outer_bindings
+      |> List.filter (fun outer_binding ->
+        not
+          (binding_has_projected_match
+             db
+             vars
+             join_vars
+             grouped_projected_bindings
+             unkeyed
+             projected_bindings
+             outer_binding))
 
   and eval_or_join_branches_for_bindings
       ~active_rules
@@ -3708,31 +5034,51 @@ end) = struct
           | [] -> []
           | _ ->
             let rule_bindings = pairs |> List.map snd |> unique_projected_bindings in
-            let grouped_vars, grouped_pairs = grouped_rule_pairs pairs in
-            let active_rules =
-              if List.exists Query.has_rule_clause rule.rule_body then
-                Lazy.force active_rule_keys @ active_rules
-              else
-                active_rules
+            let batch_has_no_match =
+              match rule_bindings with
+              | first :: (_ :: _ as rest) ->
+                let common_binding =
+                  List.filter
+                    (fun (var, value) ->
+                      List.for_all (fun b -> List.assoc_opt var b = Some value) rest)
+                    first
+                in
+                common_binding <> []
+                && rule_body_has_no_match db sources default_source common_binding rule
+                (* A varying entity binding still needs lookup validation. *)
+                && not (List.exists (List.exists (function
+                     | _, Result_value value -> malformed_lookup_ref_value value
+                     | _ -> false)) rule_bindings)
+              | _ -> false
             in
-            eval_projected_clauses_for_bindings
-              ~active_rules
-              ~callables
-              ~default_source
-              db
-              sources
-              rules
-              rule_bindings
-              rule.rule_body
-            |> fun rule_results ->
-            rule_results
-            |> List.concat_map (fun rule_binding ->
-              matching_rule_pairs grouped_vars grouped_pairs pairs rule_binding
-              |> List.filter_map (fun (outer_binding, initial_rule_binding) ->
-                if rule_binding_extends db initial_rule_binding rule_binding then
-                  propagate_rule_binding db outer_binding rule_binding rule terms
+            if batch_has_no_match then
+              []
+            else
+              let grouped_vars, grouped_pairs = grouped_rule_pairs pairs in
+              let active_rules =
+                if List.exists Query.has_rule_clause rule.rule_body then
+                  Lazy.force active_rule_keys @ active_rules
                 else
-                  None)))
+                  active_rules
+              in
+              eval_projected_clauses_for_bindings
+                ~active_rules
+                ~callables
+                ~default_source
+                db
+                sources
+                rules
+                rule_bindings
+                rule.rule_body
+              |> fun rule_results ->
+              rule_results
+              |> List.concat_map (fun rule_binding ->
+                matching_rule_pairs grouped_vars grouped_pairs pairs rule_binding
+                |> List.filter_map (fun (outer_binding, initial_rule_binding) ->
+                  if rule_binding_extends db initial_rule_binding rule_binding then
+                    propagate_rule_binding db outer_binding rule_binding rule terms
+                  else
+                    None)))
       in
       Some results
   
