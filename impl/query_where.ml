@@ -2406,7 +2406,10 @@ end) = struct
 
   let rec visible_positions = function
     | [] -> []
-    | term :: rest -> pattern_position term rest :: visible_positions rest
+    | term :: rest as terms ->
+      let position = pattern_position term rest in
+      let tail = visible_positions rest in
+      if position == term && tail == rest then terms else position :: tail
 
   let rec bound_relation_clause binding = function
     | Pattern (e_term, a_term, v_term) ->
@@ -3343,18 +3346,25 @@ end) = struct
         | [ binding ] when not (List.exists (negation_uses_input binding) clauses) -> Some binding
         | _ -> None
       in
-      let pattern_relation relation source terms =
-        let terms = visible_positions terms in
+      let pattern_relation relation source original =
+        let visible = visible_positions original in
         let terms =
           match single_binding with
-          | None -> terms
+          | None -> visible
           | Some row ->
             List.mapi (fun i term ->
-              if i = 1 then bound_attr_pattern_term row term else bound_pattern_term row term) terms
+              if i = 1 then bound_attr_pattern_term row term else bound_pattern_term row term) visible
         in
-        match relation_of_pattern_with_bindings db source (relation_bindings relation) terms with
-        | Some relation -> Some relation
-        | None -> relation_of_pattern db source terms
+        let* next =
+          match relation_of_pattern_with_bindings db source (relation_bindings relation) terms with
+          | Some relation -> Some relation
+          | None -> relation_of_pattern db source terms
+        in
+        (* Only the last occurrence supplies a column, but upstream derives
+           lookup roles from all positions before a multi-row join. *)
+        if single_binding = None && visible != original then
+          Some { next with lookup_vars = relation_lookup_vars_of_source source original }
+        else Some next
       in
       let rec apply relation clauses =
         Query_timeout.check ();
@@ -3371,25 +3381,15 @@ end) = struct
                | _ -> true)
             | _ -> false
           in
+          let probe =
+            if prefer_eavt_probe then stream_join_pattern db default_source relation terms else None
+          in
           let* joined =
-            if prefer_eavt_probe then
-              match stream_join_pattern db default_source relation terms with
-              | Some next -> Some next
-              | None ->
-                let* next = pattern_relation relation default_source terms in
-                Some (hash_join relation next)
-            else
-              match
-                relation_of_pattern_with_bindings
-                  db
-                  default_source
-                  (relation_bindings relation)
-                  (visible_positions terms)
-              with
-              | Some next when single_binding = None -> Some (hash_join relation next)
-              | _ ->
-                let* next = pattern_relation relation default_source terms in
-                Some (hash_join relation next)
+            match probe with
+            | Some next -> Some next
+            | None ->
+              let* next = pattern_relation relation default_source terms in
+              Some (hash_join relation next)
           in
           apply joined rest
         | PatternTx (e_term, a_term, v_term, tx_term) :: rest ->

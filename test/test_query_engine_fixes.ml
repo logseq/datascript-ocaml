@@ -88,6 +88,26 @@ let test_join_keeps_first_binding () =
     [ [ Result_entity 1 ] ]
     (q_string db "[:find ?y :where [?x :saved ?e] [?x :prop ?p] [?e ?p _] [?y :saved ?e]]")
 
+let test_repeated_lookup_positions () =
+  let db =
+    init_db ~schema:[ "uid", { indexed_attr with unique = Some Identity } ]
+      [ datom ~e:1 ~a:"saved" ~v:(Vector [Keyword "uid"; String "Ada"]) ()
+      ; datom ~e:2 ~a:"uid" ~v:(String "Ada") ()
+      ; datom ~e:3 ~a:"uid" ~v:(String "Joe") () ]
+  in
+  let name s = Result_value (String s) in
+  List.iter
+    (fun pattern ->
+      List.iter
+        (fun (input, args, expected) ->
+          let query = "[:find ?x " ^ input ^ " :where [?x :uid ?u] " ^ pattern ^ "]" in
+          assert_rows query expected (q_string ~inputs:args db query))
+        [ "", [], [[Result_entity 2]]
+        ; ":in $ [?u ...]", [Arg_collection [name "Ada"; name "Joe"]], [[Result_entity 2]]
+        ; ":in $ [?x ...]", [Arg_collection [Result_entity 2; Result_entity 3]], [[Result_entity 2]]
+        ; ":in $ ?u", [Arg_scalar (name "Ada")], [] ])
+    [ "[?x :saved ?x]"; "[?x :saved ?x ?tx]" ]
+
 let test_integral_float_join_keys () =
   let name = String "Bob" in
   let db =
@@ -1268,6 +1288,7 @@ let () =
     [ "implicit_tx_projects_distinct_facts", test_implicit_tx_projects_distinct_facts
     ; "implicit_tx_keeps_numeric_constructors", test_implicit_tx_keeps_numeric_constructors
     ; "join_keeps_first_binding", test_join_keeps_first_binding
+    ; "repeated_lookup_positions", test_repeated_lookup_positions
     ; "integral_float_join_keys", test_integral_float_join_keys
     ; "join_filters_the_bound_entity", test_join_filters_the_bound_entity
     ; "recursive_rules_direction", test_recursive_rules_direction
