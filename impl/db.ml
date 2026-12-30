@@ -386,6 +386,16 @@ let add_datom_batch_to_indexes db datoms =
     ; avet_scan_memo = Hashtbl.create 0
     }
   | _ ->
+    (* A mixed attribute can compare cyclically. Preserve transaction order
+       for its insertions, including after a cold restore with unknown kinds.
+       Do not scan persisted pages to decide whether batching is safe. *)
+    let needs_sequential attr =
+      match Attr_map.find_opt attr db.avet_order.kinds with
+      | Some Mixed -> true
+      | Some _ -> false
+      | None -> not db.avet_order.complete
+    in
+    let add_one set d = PSet.add d set in
     let all_arr = Array.of_list datoms in
     let n = Array.length all_arr in
     let max_datom_e = ref db.max_datom_e in
@@ -415,8 +425,11 @@ let add_datom_batch_to_indexes db datoms =
               Array.unsafe_set avet_arr !w d;
               incr w)
           done;
-          sort_array_if_needed compare_avet_datom avet_arr;
-          PSet.add_sorted_array avet_arr db.avet_index)
+          if Array.exists (fun d -> needs_sequential d.a) avet_arr then
+            Array.fold_left add_one db.avet_index avet_arr
+          else (
+            sort_array_if_needed compare_avet_datom avet_arr;
+            PSet.add_sorted_array avet_arr db.avet_index))
       in
       sort_eavt_array all_arr;
       let eavt_index = PSet.add_sorted_array all_arr db.eavt_index in
@@ -510,16 +523,23 @@ let add_datom_batch_to_indexes db datoms =
         if m = 0 then db.avet_index
         else (
           let avet_arr = Array.make m dummy in
+          let sequential = ref db.avet_index in
           let w = ref 0 in
           for idx = 0 to n_attrs - 1 do
             let ab = Array.unsafe_get avet_buckets idx in
             let len = Array.length ab in
-            if len > 0 then (
-              sort_array_if_needed compare_avet_same_a ab;
-              Array.blit ab 0 avet_arr !w len;
-              w := !w + len)
+            if len > 0 then
+              if needs_sequential sorted_attrs.(idx) then
+                sequential := Array.fold_left add_one !sequential ab
+              else (
+                sort_array_if_needed compare_avet_same_a ab;
+                Array.blit ab 0 avet_arr !w len;
+                w := !w + len)
           done;
-          PSet.add_sorted_array avet_arr db.avet_index)
+          if !w = 0 then !sequential
+          else
+            let batch = if !w = m then avet_arr else Array.sub avet_arr 0 !w in
+            PSet.add_sorted_array batch !sequential)
       in
       let aevt_index = PSet.add_sorted_array aevt_arr db.aevt_index in
       sort_eavt_array all_arr;
