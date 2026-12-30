@@ -2,6 +2,10 @@ type entity_id = int
 type attr = string
 type tx = int
 
+module Attr_map = Map.Make (String)
+
+type avet_value_kinds = No_text_or_dates | Text | Dates | Mixed
+
 type entity_ref =
   | Entity_id of entity_id
   | Temp_id of string
@@ -68,6 +72,16 @@ type datom =
   ; tx : tx
   ; added : bool
   }
+
+type avet_order =
+  { complete : bool
+  ; mutable kinds : avet_value_kinds Attr_map.t
+  ; mutable by_value : datom Persistent_sorted_set.t Attr_map.t
+  ; mutable positions : (datom, int) Hashtbl.t Attr_map.t
+  }
+
+let avet_order ~complete =
+  { complete; kinds = Attr_map.empty; by_value = Attr_map.empty; positions = Attr_map.empty }
 
 type serializable_db =
   { serializable_schema : schema
@@ -164,6 +178,7 @@ and db =
   ; avet_by_attr : (attr, datom list) Hashtbl.t
   ; eavt_entity_memo : (entity_id, scan_memo_entry) Hashtbl.t
   ; avet_scan_memo : (attr * value, scan_memo_entry) Hashtbl.t
+  ; avet_order : avet_order
   ; duplicate_datoms : datom list
   ; duplicate_aevt_datoms : datom list
   ; duplicate_avet_datoms : datom list

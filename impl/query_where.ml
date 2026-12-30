@@ -759,6 +759,7 @@ end) = struct
                     && (not (query_evaluator_context.is_reverse_ref a))
                     && Schema.schema_attr_is_avet_accessible source_db.schema a
                     && is_ref_attr source_db a
+                    && not (Db.avet_needs_filter source_db a (Ref 0))
                     && prefer_index_probes ~factor:4 (List.length left.rows) source_db.avet_index ->
                let rows_rev = ref [] in
                let unique_per_left = ref true in
@@ -1516,6 +1517,7 @@ end) = struct
             | true, [ (driver_attr, driver_val) ], []
               when Schema.schema_attr_is_avet_accessible source_db.schema driver_attr
                    && plain_avet_scalar driver_attr driver_val
+                   && not (Db.avet_needs_filter source_db driver_attr driver_val)
                    && List.for_all
                         (fun (_, attr) -> direct_attr attr && attr_is_card_one attr)
                         value_var_patterns

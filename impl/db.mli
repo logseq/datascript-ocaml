@@ -21,6 +21,8 @@ val refresh_identity : core_context -> db -> db
 val max_eid_in_value : int -> value -> int
 val normalize_datom_for_schema : schema -> datom -> datom
 val refresh_indexes : db -> db
+val avet_needs_filter : db -> attr -> value -> bool
+val mixed_avet_matches : db -> attr -> value -> datom list
 val refresh_indexes_with_added_datoms : db -> datom list -> db
 val refresh_indexes_with_tx_data : db -> datom list -> db
 val with_datoms : db -> datom list -> db

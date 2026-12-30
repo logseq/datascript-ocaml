@@ -266,7 +266,8 @@ let find_avet_exact db attr value =
     else if left == bound then -compare_prefix right left
     else Util.compare_datom Avet left right
   in
-  PSet.slice ~from_:bound ~to_:bound ~cmp db.avet_index
+  (if Db_impl.avet_needs_filter db attr value then Db_impl.mixed_avet_matches db attr value
+   else PSet.slice ~from_:bound ~to_:bound ~cmp db.avet_index)
   @ List.filter
       (fun datom -> datom.a = attr && value_equal datom.v value)
       (Option.value (Hashtbl.find_opt db.duplicate_avet_by_attr attr) ~default:[])
@@ -1920,14 +1921,17 @@ module Query = struct
       inputs
 
   let iter_exact_avet db attr value f =
-    let bound = datom ~e:0 ~a:attr ~v:value () in
-    let cmp left right =
-      let c = Util.compare_attr left.a right.a in
-      if c <> 0 then c else compare_value left.v right.v
-    in
-    Query_timeout.iter_range ~from_:bound ~to_:bound ~cmp
-      (fun d -> if d.a = attr && Db_impl.values_compare_equal compare_value d.v value then f d)
-      db.avet_index
+    if Db_impl.avet_needs_filter db attr value then
+      List.iter f (Db_impl.mixed_avet_matches db attr value)
+    else
+      let bound = datom ~e:0 ~a:attr ~v:value () in
+      let cmp left right =
+        let c = Util.compare_attr left.a right.a in
+        if c <> 0 then c else compare_value left.v right.v
+      in
+      Query_timeout.iter_range ~from_:bound ~to_:bound ~cmp
+        (fun d -> if d.a = attr && Db_impl.values_compare_equal compare_value d.v value then f d)
+        db.avet_index
 
   let iter_exact_avet_entities db attr value f =
     (* Equal (attribute, value, entity) facts with distinct transactions are adjacent. *)

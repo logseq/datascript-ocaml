@@ -865,6 +865,45 @@ let test_dense_queries_after_restoring_tx_subject () =
     ;256, "[:find ?e ?n :where [?e :seed true] [?e :n ?n]]"
     ;256, "[:find ?e ?n :where [?e :seed true] [?e :n ?n] [(> ?n 0)]]"]
 
+let test_mixed_index_edits () =
+  let schema = ["x", indexed] in
+  let values = [| Int64 9L; String "m"; Instant 1L |] in
+  let facts = List.init 384 (fun i -> i + 1, values.(i mod 3)) in
+  let check db expected =
+    List.iter (fun index ->
+      let actual = datoms db index () |> List.map (fun d -> d.e, d.v) |> List.sort compare in
+      if actual <> expected then failwith "mixed index differs from live facts")
+      [Eavt; Aevt; Avet];
+    Array.iter (fun v ->
+      let ids = List.filter_map (fun (e, value) -> if value = v then Some e else None) expected in
+      if List.map (fun d -> d.e) (datoms db Avet ~a:"x" ~v ()) <> ids then
+        failwith "mixed AVET lookup differs from live facts") values
+  in
+  let run apply =
+    let storage = memory_storage () in
+    let reopen db expected =
+      check db expected;
+      ignore (store ~storage db);
+      let db = Option.get (restore storage) in
+      check db expected;
+      db
+    in
+    let adds = List.map (fun (e, v) -> Add (Entity_id e, "x", v)) facts in
+    let db = reopen (apply adds (empty_db ~schema ())) facts in
+    let removed, remaining = List.partition (fun (e, _) -> e mod 2 = 0) facts in
+    let ops = List.map (fun (e, v) -> Retract (Entity_id e, "x", Some v)) removed in
+    let changed = apply ops db in
+    check changed remaining;
+    check db facts;
+    let readded = apply [Add (Entity_id 2, "x", String "m")] changed in
+    let expected = List.sort compare ((2, String "m") :: remaining) in
+    check readded expected;
+    check changed remaining;
+    ignore (reopen (apply [Retract (Entity_id 2, "x", None)] readded) remaining)
+  in
+  run (fun ops db -> db_with ops db);
+  run (fun ops db -> List.fold_left (fun db op -> db_with [op] db) db ops)
+
 let test_indexed_negation_reads_only_matching_values () =
   let storage = memory_storage () in
   let facts =
@@ -939,6 +978,7 @@ let test_storage__test_restore_preserves_node_reference_policy () =
 
 let () =
   test_dense_queries_after_restoring_tx_subject ();
+  test_mixed_index_edits ();
   test_indexed_negation_reads_only_matching_values ();
   test_query_timeout_during_index_scan ();
   test_selective_join_without_counts ();

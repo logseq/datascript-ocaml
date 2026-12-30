@@ -322,6 +322,10 @@ let batch_node_writes (storage : storage) : storage =
         storage.storage_delete addresses)
   }
 
+(* Reuse the transient summary only for the very same immutable root.
+   Decoded snapshots start with an unknown order, not an assumed one. *)
+let last_stored_order = ref None
+
 let store_to_storage db storage =
   (* A replacement can be the first operation in a new process. Observe
      the destination's high-water mark before PSet.store assigns any new
@@ -346,6 +350,8 @@ let store_to_storage db storage =
      @ [ root_address, Storage_root root
        ; tail_address, Storage_tail []
        ]);
+  let order = { (avet_order ~complete:db.avet_order.complete) with kinds = db.avet_order.kinds } in
+  last_stored_order := Some (root, order.complete, order.kinds);
   (* store_node_tree can't write addresses back into immutable nodes, so
      reinstall each index as a lazy Deferred set over the freshly stored
      root — cljs achieves the same by flagging nodes stored in place.
@@ -370,6 +376,7 @@ let store_to_storage db storage =
      install fresh tables *)
   { db with
       storage_snapshot = Some snapshot
+    ; avet_order = order
     ; eavt_index = adopt Eavt eavt_address eavt_metadata
     ; aevt_index = adopt Aevt aevt_address aevt_metadata
     ; avet_index = adopt Avet avet_address avet_metadata
@@ -530,6 +537,11 @@ let restore_db context storage =
     let avet_index = restore_index Avet root.storage_avet root.storage_avet_metadata in
     let db =
       { db_uid = context.next_db_uid ()
+      ; avet_order =
+          (match !last_stored_order with
+           | Some (stored, complete, kinds) when root == stored ->
+             { (avet_order ~complete) with kinds }
+           | _ -> avet_order ~complete:false)
       ; schema
       ; eavt_index = restore_index Eavt root.storage_eavt root.storage_eavt_metadata
       ; aevt_index

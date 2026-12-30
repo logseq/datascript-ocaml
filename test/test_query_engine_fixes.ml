@@ -112,6 +112,20 @@ let test_implicit_tx_keeps_numeric_constructors () =
   assert_rows "indexed upper bound keeps both numeric constructors" expected
     (q_string db "[:find ?e ?n :where [?e :n ?n] [(<= ?n 7)]]")
 
+let test_mixed_index_order () =
+  let schema = [ "x", indexed_attr ] in
+  let values = [ Int64 9L; String "m"; Instant 1L ] in
+  let ops = List.mapi (fun i v -> Add (Entity_id (i + 1), "x", v)) (values @ values) in
+  let check db =
+    let ids = datoms db Avet ~a:"x" ~v:(String "m") () |> Seq.map (fun d -> d.e) |> List.of_seq in
+    if ids <> [2; 5] then failf "mixed AVET exact lookup lost matching strings";
+    assert_rows "mixed AVET query" [[Result_entity 2]; [Result_entity 5]]
+      (q_string db {|[:find ?e :where [?e :x "m"]]|})
+  in
+  let db = empty_db ~schema () in
+  check (db_with ops db);
+  check (List.fold_left (fun db op -> db_with [op] db) db ops)
+
 let test_indexed_negation_order () =
   let schema = [ "x", indexed_attr; "y", indexed_attr ] in
   let check n =
@@ -1375,6 +1389,7 @@ let () =
     ; "repeated_tx_predicate", test_repeated_tx_predicate
     ; "repeated_rule_precheck", test_repeated_rule_precheck
     ; "exact_keyword", test_exact_keyword
+    ; "mixed_index_order", test_mixed_index_order
     ; "indexed_negation_order", test_indexed_negation_order
     ; "reordered_numeric_binding", test_reordered_numeric_binding
     ; "repeated_lookup_positions", test_repeated_lookup_positions
