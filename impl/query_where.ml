@@ -435,11 +435,8 @@ end) = struct
     | Result_attr attr -> Result_value (Keyword attr)
     | result -> result
 
-  let relation_join_lookup_context left right attr =
-    match List.assoc_opt attr right.lookup_vars with
-    | Some db -> Some db
-    | None -> List.assoc_opt attr left.lookup_vars
-
+  (* Upstream binds *lookup-attrs* for the incoming pattern. Earlier
+     entity positions must not turn a later ordinary value into a lookup. *)
   let relation_join_key_value_for_lookup db result =
     match result with
     | Result_value (List _ | Vector _ | Ref_to _) ->
@@ -506,11 +503,7 @@ end) = struct
       ; unique_rows = left.unique_rows && right.unique_rows
       }
     else
-      let lookup_contexts =
-        common
-        |> List.filter_map (fun attr ->
-          Option.map (fun db -> attr, db) (relation_join_lookup_context left right attr))
-      in
+      let lookup_contexts = right.lookup_vars in
       let right_only_indexes = List.map (relation_attr_index right.attrs) right_only in
       let key_value attr value =
         match List.assoc_opt attr lookup_contexts with
@@ -688,11 +681,7 @@ end) = struct
     match common with
     | [] -> None
     | [ attr ] ->
-      let lookup_contexts =
-        common
-        |> List.filter_map (fun attr ->
-          Option.map (fun db -> attr, db) (relation_join_lookup_context left right attr))
-      in
+      let lookup_contexts = right.lookup_vars in
       let left_index = relation_attr_index left.attrs attr in
       let right_index = relation_attr_index right.attrs attr in
       let key_value attr value =
@@ -712,11 +701,7 @@ end) = struct
               left.rows
         }
     | _ ->
-      let lookup_contexts =
-        common
-        |> List.filter_map (fun attr ->
-          Option.map (fun db -> attr, db) (relation_join_lookup_context left right attr))
-      in
+      let lookup_contexts = right.lookup_vars in
       let left_common_indexes = List.map (fun attr -> attr, relation_attr_index left.attrs attr) common in
       let right_common_indexes = List.map (fun attr -> attr, relation_attr_index right.attrs attr) common in
       let excluded = Hashtbl.create (List.length right.rows) in
@@ -746,18 +731,9 @@ end) = struct
        | [ attr ] ->
          let source_context = query_source_context db in
          let right_only = List.filter (fun attr -> not (List.mem attr left.attrs)) pattern_attrs in
-         let right_probe =
-           { attrs = pattern_attrs; rows = []; lookup_vars = pattern_lookup_vars; unique_rows = false }
-         in
-         let lookup_contexts =
-           [ attr ]
-           |> List.filter_map (fun attr ->
-             Option.map
-               (fun ctx_db -> attr, ctx_db)
-               (relation_join_lookup_context left right_probe attr))
-         in
+         let lookup_context = List.assoc_opt attr pattern_lookup_vars in
          let key_value value =
-           match List.assoc_opt attr lookup_contexts with
+           match lookup_context with
            | Some ctx_db -> relation_join_key_value_for_lookup ctx_db value
            | None -> relation_join_key_value value
          in

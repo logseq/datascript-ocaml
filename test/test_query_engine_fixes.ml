@@ -73,14 +73,19 @@ let test_join_keeps_first_binding () =
     (q_string db {|[:find ?e ?x :where [?e :saved ?x] [?x :uid "Ada"]]|});
   assert_rows "filter the original value before projection" [ numeric ]
     (q_string db {|[:find ?e ?x :where [?e :saved ?x] [?x :uid "Ada"] [(= ?x 2)]]|});
-  assert_rows "entity-first join keeps entity ids"
-    [ [ Result_entity 1; Result_entity 2 ]; [ Result_entity 3; Result_entity 2 ] ]
+  assert_rows "a later plain value position compares the raw lookup vector"
+    [ [ Result_entity 3; Result_entity 2 ] ]
     (q_string db {|[:find ?e ?x :where [?x :uid "Ada"] [?e :saved ?x]]|});
+  assert_rows "a negated plain value does not resolve lookup refs"
+    [[Result_entity 2]]
+    (q_string db {|[:find ?x :where [?x :uid "Ada"] (not [1 :saved ?x])]|});
+  assert_rows "a negated entity position resolves lookup refs" []
+    (q_string db {|[:find ?x :where [1 :saved ?x] (not [?x :uid "Ada"])]|});
   assert_rows "dynamic attribute resolves a stored lookup ref"
     [ [ Result_value (String "Ada Lovelace") ] ]
     (q_string db "[:find ?v :where [?x :saved ?e] [?x :prop ?p] [?e ?p ?v]]");
-  assert_rows "dynamic wildcard retains lookup context for later joins"
-    [ [ Result_entity 1 ]; [ Result_entity 3 ] ]
+  assert_rows "a dynamic entity lookup does not affect the next plain value position"
+    [ [ Result_entity 1 ] ]
     (q_string db "[:find ?y :where [?x :saved ?e] [?x :prop ?p] [?e ?p _] [?y :saved ?e]]")
 
 let test_integral_float_join_keys () =
@@ -135,10 +140,17 @@ let test_join_filters_the_bound_entity () =
       ; datom ~e:1 ~a:"saved" ~v:(Vector [ Keyword "uid"; String "Ada" ]) ()
       ; datom ~e:2 ~a:"uid" ~v:(String "Ada") ()
       ; datom ~e:1 ~a:"val" ~v:(Int64 3L) ()
+      ; datom ~e:3 ~a:"friend" ~v:(Ref 2) ()
+      ; datom ~e:3 ~a:"saved" ~v:(Float 2.) ()
+      ; datom ~e:3 ~a:"val" ~v:(Int64 3L) ()
       ]
   in
-  assert_rows "range predicate uses the bound entity, not its lookup vector"
-    [[Result_entity 1; Result_entity 2]]
+  assert_rows "a later ref attribute resolves the vector and preserves its original value"
+    [[Result_entity 1; Result_value (Vector [Keyword "uid"; String "Ada"])];
+     [Result_entity 3; Result_value (Float 2.)]]
+    (q_string db "[:find ?e ?x :where [?e :saved ?x] [?e :friend ?x]]");
+  assert_rows "a plain attribute matches only the numeric id bound by the ref"
+    [[Result_entity 3; Result_entity 2]]
     (q_string db "[:find ?e ?x :where [?e :friend ?x] [?e :saved ?x] [?e :val 3] [(> ?x 0)]]")
 
 let rules_of_string s = Parser.parse_rules (Parser.read_edn s)
